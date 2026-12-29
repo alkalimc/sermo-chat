@@ -151,11 +151,12 @@ def budget(mat: Material, items: list[Item], story: list[Line], p: Persona,
     if not mat.story and story_limit:
         # A single huge scene title must not crowd out all short, useful replies.
         fragment = Material(mat.subject, mat.display, mat.forms)
+        separator = "\n\n" if mat.items else ""
         for candidate in story:
             if candidate.tokens > story_limit:
                 continue
             fragment.story = [candidate]
-            if count(fragment.render(gen, sep)) > story_limit:
+            if count(separator + fragment.render(gen, sep)) > story_limit:
                 continue
             mat.story = [candidate]
             attempt = count(mat.render(gen, sep))
