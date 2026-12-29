@@ -76,7 +76,8 @@ def register(app: typer.Typer, *, resolve: Callable[[str, Path | None], tuple[Pa
         if found is not None:
             console.print(f"stale {len(found.stale)} · new material only "
                           f"{len(found.new_only)} · never generated {len(found.never)} · "
-                          f"no source record {len(found.no_record)} · up to date {found.current}")
+                          f"no source record {len(found.no_record)} · up to date {found.current} · "
+                          f"no longer eligible {len(found.retired)}")
             if not regenerate:
                 console.print(f"[cyan]{result.written[0]}[/cyan]")
                 return

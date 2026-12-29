@@ -147,20 +147,22 @@ def resolve_subject(db: sqlite3.Connection, name: str) -> str | None:
     return row[0] if row else None
 
 
-def ineligible(db: sqlite3.Connection, p: Persona) -> dict[str, str]:
+def ineligible(db: sqlite3.Connection, p: Persona, gen: Generator | None = None,
+               sep: str = "") -> dict[str, str]:
     """Roster persons below `persona.min_own_units`, each with the reason."""
-    units = speech_units(db)
+    units = speech_units(db, gen, sep)
     return {person: (f"{units.get(person, 0)} voice or dialogue unit(s) of their own, fewer "
                      f"than persona.min_own_units {p.min_own_units}")
             for person in roster(db) if units.get(person, 0) < p.min_own_units}
 
 
-def probe_set(db: sqlite3.Connection, p: Persona) -> list[str]:
+def probe_set(db: sqlite3.Connection, p: Persona, gen: Generator | None = None,
+              sep: str = "") -> list[str]:
     """Among eligible persons, the thickest three by material, then the thinnest two by
     `persona_confidence`. The thin end is where prescriptive phrasing shows up first: the
     less a generator has, the more it reaches for "you talk little".
     """
-    skip = ineligible(db, p)
+    skip = ineligible(db, p, gen, sep)
     ranked = [r[0] for r in db.execute(
         "SELECT person_id FROM persons WHERE material > 0 "
         "ORDER BY material DESC, person_id")]
@@ -271,6 +273,9 @@ def prepare(ctx: Context, subject: str, lex: gates.Lexicons,
         return Outcome(subject, ERROR, reasons=[str(exc)])
     limits = ctx.params
     if local and mat:
+        if mat.speech_units is not None and mat.speech_units < limits.min_own_units:
+            store.remove(ctx.db, subject, fields)
+            return Outcome(subject, SKIPPED, reasons=["insufficient attributed speech before budgeting"])
         available = mat.speech_count
         if not available and limits.min_own_units:
             return Outcome(subject, SKIPPED, reasons=["no attributed speech fits the material budget"])
@@ -419,7 +424,7 @@ def run(ctx: Context, subjects: list[str], counter_name: str) -> Report:
     rep = Report(version=ctx.version, counter=counter_name, placeholder=ctx.placeholder,
                  host_version=ctx.host_version)
     lex = gates.Lexicons(ctx.gen, ctx.placeholder)
-    skip = ineligible(ctx.db, ctx.params)
+    skip = ineligible(ctx.db, ctx.params, ctx.gen, ctx.sep)
     done = 0
 
     def finish(out: Outcome) -> None:

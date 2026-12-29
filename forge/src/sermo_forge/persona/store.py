@@ -96,6 +96,13 @@ def write(db: sqlite3.Connection, subject: str, output: dict[str, Any],
             [(subject, slot, body, version) for slot, body in rows])
 
 
+def stored_subjects(db: sqlite3.Connection, fields: tuple[str, ...]) -> set[str]:
+    """Any managed slot, including orphaned examples. Leave extension slots alone."""
+    slots = [SLOTS[name] for name in fields] + [LINES]
+    return {row[0] for row in db.execute(
+        f"SELECT DISTINCT subject FROM prompts WHERE slot IN ({','.join('?' * len(slots))})", slots)}
+
+
 def remove(db: sqlite3.Connection, subject: str, fields: tuple[str, ...]) -> None:
     """Drop a subject's rows: a person whose current output fails is shown as missing,
     not as an older persona."""
@@ -159,7 +166,7 @@ class RawCache:
 
     def save(self, subject: str, version: str, output: dict[str, Any],
              raw: dict[str, Any], usage: dict[str, int],
-             source: dict[str, list[str]] | None = None,
+             source: dict[str, list[str] | dict[str, list[str]]] | None = None,
              lines: list[str] | None = None) -> Path:
         self.root.mkdir(parents=True, exist_ok=True)
         path = self.path(subject)

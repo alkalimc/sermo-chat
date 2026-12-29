@@ -81,6 +81,10 @@ class Material:
     #: not sent to the generator.
     examples: list[Example] = field(default_factory=list)
     rendered_tokens: int | None = None
+    #: Labels suppressed in an otherwise shared dialogue unit, keyed by content id.
+    omitted: dict[str, list[str]] = field(default_factory=dict)
+    #: Count before budgeting. Losing the last voice differs from clipping a long line.
+    speech_units: int | None = None
 
     @property
     def empty(self) -> bool:

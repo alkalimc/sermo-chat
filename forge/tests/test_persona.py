@@ -295,7 +295,7 @@ def test_material_is_the_union_over_forms_tagged_by_form(paths):
     assert text.index("## Identity card") < text.index("## Voice lines")
 
 
-def test_story_lines_carry_what_they_answer(paths):
+def test_story_lines_carry_what_they_answer(paths, tmp_path):
     db = open_db(paths)
     mat = for_person(db, "Alice", GEN, Persona(), estimate_tokens, ": ")
     before = {s.text: s.before for s in mat.story}
@@ -322,6 +322,13 @@ def test_story_lines_carry_what_they_answer(paths):
     filtered = for_person(db, "Alice", borrowed, Persona(), estimate_tokens, ": ")
     assert not any("boats are late" in s.text for s in filtered.story)
     assert any("boats are late" in s.before for s in filtered.story)
+    cache = RawCache(tmp_path / "mixed")
+    current = stale_mod.current_material(db, borrowed, ": ")
+    cache.save("Alice", "v1", {}, {}, {}, stale_mod.source_of(for_person(
+        db, "Alice", GEN, Persona(), estimate_tokens, ": ")))
+    assert stale_mod.check(db, cache, "v1", ["Alice"], current).stale[0].changed == 1
+    cache.save("Alice", "v1", {}, {}, {}, stale_mod.source_of(filtered))
+    assert stale_mod.check(db, cache, "v1", ["Alice"], current).current == 1
 
 
 def test_line_drops_remove_matching_lines_only(paths):
@@ -882,6 +889,16 @@ def test_a_skipped_person_loses_rows_an_older_rule_wrote(toy, paths, endpoints_f
     rep = run(toy, paths, endpoints_file, ep, gen=DEFAULT).report
     assert {o.subject: o.status for o in rep.outcomes}["Erin"] == SKIPPED
     assert not any(s == "Erin" for s, _sl in rows(paths)) and len(ep.requests) == 6  # Erin once, then 5 eligible
+    with open_db(paths) as db:
+        db.execute("DELETE FROM unit_persons WHERE person_id='Alice' AND chunk_id NOT IN "
+                   "(SELECT id FROM chunks WHERE text LIKE '%boats are late%')")
+        db.execute("UPDATE chunks SET span_of='borrowed' WHERE text LIKE '%boats are late%'")
+    excluded = replace(DEFAULT, excluded_speakers={"borrowed": ("Alice",)})
+    preview = run(toy, paths, endpoints_file, ep, gen=excluded, stale=True, only=["Alice"])
+    assert preview.stale.retired == ["Alice"] and ("Alice", "system") in rows(paths)
+    rep = run(toy, paths, endpoints_file, ep, gen=excluded, stale=True, regenerate=True).report
+    assert rep.outcomes[0].status == SKIPPED and ("Alice", "lines") not in rows(paths)
+    assert len(ep.requests) == 6
 
 
 def test_the_default_generator_without_host_skips_it(toy, paths, endpoints_file):
@@ -1148,6 +1165,8 @@ def test_material_picks_examples_from_the_folio_and_counts_their_units_as_sent(p
     sparse = replace(GEN, example_ends=".!?", listener_terms=(PLACEHOLDER,))
     mat = for_person(db, "Alice", sparse, Persona(example_min_tokens=1), estimate_tokens, ": ")
     assert [(e.unit, e.text) for e in mat.examples] == [("voice:0004", "The lamp is lit.")]
+    blocked = replace(sparse, example_drops=(r"The lamp.*",))
+    assert not for_person(db, "Alice", blocked, Persona(), estimate_tokens, ": ").examples
 
 
 def test_lines_are_stored_with_the_rows_and_restored_from_the_cache(toy, paths, endpoints_file):

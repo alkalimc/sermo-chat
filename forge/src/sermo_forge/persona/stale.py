@@ -33,8 +33,11 @@ from .store import RawCache
 _ALL = Persona(material_tokens=10**9, story_tokens=10**9)
 
 
-def source_of(mat: Material) -> dict[str, list[str]]:
-    return {"sent": sorted(mat.prompt_units), "attributed": sorted(mat.attributed)}
+def source_of(mat: Material) -> dict[str, list[str] | dict[str, list[str]]]:
+    sent = mat.prompt_units
+    omitted = {uid: labels for uid, labels in mat.omitted.items() if uid in sent}
+    return {"sent": sorted(sent), "attributed": sorted(mat.attributed),
+            **({"omitted": omitted} if omitted else {})}
 
 
 def current_material(db: sqlite3.Connection, gen: Generator, sep: str
@@ -63,6 +66,8 @@ class Result:
     no_record: list[str] = field(default_factory=list)
     older_version: int = 0
     current: int = 0
+    #: Existing rows that lost eligibility. The next write clears them offline.
+    retired: list[str] = field(default_factory=list)
 
     @property
     def to_regenerate(self) -> list[str]:
@@ -90,8 +95,18 @@ def check(db: sqlite3.Connection, cache: RawCache, version: str, subjects: Itera
             res.no_record.append(subject)
             continue
         sent, before = set(source["sent"]), set(source["attributed"])
-        current = material_of(subject).attributed
-        row = Row(subject, len(sent), len(sent - current), len(current - before))
+        material = material_of(subject)
+        current = material.attributed
+        omitted = source.get("omitted", {})
+        if not isinstance(omitted, dict):
+            res.no_record.append(subject)
+            continue
+        # The chunk id is unchanged when another voice in the same turn is
+        # reattributed. Compare only affected units that the model actually saw.
+        changed = sent - current
+        if omitted or material.omitted:
+            changed.update(uid for uid in sent if omitted.get(uid) != material.omitted.get(uid))
+        row = Row(subject, len(sent), len(changed), len(current - before))
         if row.changed:
             res.stale.append(row)
         elif row.new:
@@ -122,6 +137,10 @@ def markdown(res: Result) -> str:
         "`forge persona --stale --regenerate` calls the endpoint again for these.", "",
     ]
     out += _table(res.stale) if res.stale else ["None."]
+    if res.retired:
+        out += ["", "## No longer eligible", "",
+                "With --regenerate these stored voices are removed without a model call.", ""]
+        out += [f"- {s}" for s in res.retired]
     out += ["", "## New material only", "",
             "Every sent unit is unchanged; units attributed to the person now were not "
             "when the persona was written. Regenerate one with "

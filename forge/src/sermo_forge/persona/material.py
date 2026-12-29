@@ -37,7 +37,8 @@ def _shapes(db: sqlite3.Connection) -> dict[str, str]:
     return json.loads(row[0]) if row else {}
 
 
-def speech_units(db: sqlite3.Connection) -> dict[str, int]:
+def speech_units(db: sqlite3.Connection, gen: Generator | None = None,
+                 sep: str = "") -> dict[str, int]:
     """Per person, the voice and dialogue units attributed to them. A dialogue unit is
     attributed to every speaker in it, so each one counted holds at least a line of theirs.
     Templates are matched by their declared shape, as everywhere in this module."""
@@ -47,9 +48,20 @@ def speech_units(db: sqlite3.Connection) -> dict[str, int]:
     if not templates:
         return {}
     marks = ",".join("?" * len(templates))
-    return dict(db.execute(
+    counts = dict(db.execute(
         "SELECT u.person_id, COUNT(*) FROM unit_persons u JOIN chunks c ON c.id = u.chunk_id "
         f"WHERE c.template IN ({marks}) GROUP BY u.person_id", templates))
+    # Only the few affected people need a full attribution pass. Keep the
+    # fast count for everyone else and never count a rejected label twice.
+    if gen and gen.excluded_speakers and sep:
+        scenes = tuple(gen.excluded_speakers)
+        affected = db.execute(
+            "SELECT DISTINCT u.person_id FROM unit_persons u JOIN chunks c ON c.id=u.chunk_id "
+            f"WHERE c.span_of IN ({','.join('?' * len(scenes))})", scenes)
+        source = Source(db, gen, Persona(), lambda _: 0, sep, attribution_only=True)
+        for (person,) in affected:
+            counts[person] = source.read(person).speech_units or 0
+    return counts
 
 
 def _kind(shape: str, span_of: str | None) -> str | None:
@@ -152,6 +164,7 @@ class _Speech:
         self.scenes: list[str] = []
         self.seen: set[tuple[str, str]] = set()
         self.examples = examples
+        self.omitted: dict[str, list[str]] = {}
 
     def add_example(self, uid: str, form: str, kind: str, scene: str, text: str) -> None:
         if self.examples and not self.source.attribution_only:
@@ -163,7 +176,12 @@ class _Speech:
 
     def dialogue(self, uid: str, scene: str, text: str, names: set[str], span: str | None) -> None:
         if span and (excluded := self.source.gen.excluded_speakers.get(span)):
-            names = names.difference(excluded)
+            overlap = names.intersection(excluded)
+            if overlap:
+                present = {label for label, _, _ in _speaker_lines(text, overlap, self.source.sep)}
+                if present:
+                    self.omitted[uid] = sorted(present)
+                names = names.difference(overlap)
         for speaker, words, before in _speaker_lines(text, names, self.source.sep):
             if not self.examples and any(rx.fullmatch(words) for rx in self.source.rules.drops):
                 continue
@@ -188,7 +206,8 @@ class _Speech:
                 match = next((ex for ex in self.candidates if text and text in ex.text), None)
                 if not match:
                     raise ValueError(f"{subject}: example has no attributed source")
-                if any(term in text for term in gen.listener_terms):
+                if (any(term in text for term in gen.listener_terms)
+                        or any(rx.fullmatch(text) for rx in self.source.rules.example_drops)):
                     continue
                 size = self.source.count(text)
                 if size <= remaining and len(picked) < params.example_lines:
@@ -215,7 +234,8 @@ class _Speech:
                     continue
                 excerpts.append(replace(ex, text=text, tokens=self.source.count(text)))
                 scenes.append(scene)
-        return select_examples(excerpts, scenes, self.rank, params, drops,
+        return select_examples(excerpts, scenes, self.rank, params,
+                               [*drops, *self.source.rules.example_drops],
                                exclude=gen.listener_terms, prefer=self.source.rules.example_titles)
 
 
@@ -262,8 +282,11 @@ def _person(src: Source, person_id: str) -> Material:
         items.append(Item(kind, form, shown, body, src.count(shown + body), uid))
         if kind == "voice":
             speech.add_example(uid, form, "voice", title or "", body)
+    mat = Material(person_id, display, forms, attributed=speech.attributed, omitted=speech.omitted,
+                   speech_units=len(speech.attributed) - sum(i.kind != "voice" for i in items))
     if src.attribution_only:
-        return Material(person_id, display, forms, items, speech.story, attributed=speech.attributed)
+        mat.items, mat.story = items, speech.story
+        return mat
     if src.gen.identity_fields and len(speech.story) < src.params.tone_rules[0]:
         # A handful of first-person lines can be swamped by unattributed dialogue
         # from a dossier. Keep narration, but do not borrow another person's voice.
@@ -282,7 +305,6 @@ def _person(src: Source, person_id: str) -> Material:
         keyed.append(((k, rank.get(i.form_page, len(rank))), i))
     items = [i for _, i in sorted(keyed, key=lambda t: t[0])]
 
-    mat = Material(subject=person_id, display=display, forms=forms, attributed=speech.attributed)
     budget(mat, items, speech.story, src.params, src.gen, src.count, src.sep)
     mat.examples = speech.references(person_id)
     return mat
@@ -329,7 +351,8 @@ def _host(source: Source, src: HostSource) -> Material:
         if body:
             speech.attributed.add(uid)
             items.append(Item(kind, page, title, body, count(title + body), uid))
-    mat = Material(subject=HOST, display=display, forms=list(src.names), attributed=speech.attributed)
+    mat = Material(subject=HOST, display=display, forms=list(src.names), attributed=speech.attributed,
+                   omitted=speech.omitted)
     if source.attribution_only:
         mat.items, mat.story = ([brief] if brief else []) + items, speech.story
         return mat

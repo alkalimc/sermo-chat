@@ -131,13 +131,25 @@ def test_other_failures_still_count_as_attempts():
     assert reply.attempts == 2  # the 503 and the success; the 429 is free
 
 
-def test_a_gate_holds_every_thread():
+def test_a_gate_holds_every_thread(monkeypatch):
     clock = Clock()
     gate = Gate(clock, clock.sleep)
     gate.hold(45.0)  # another worker met a 429
     h = sequence(ok())
     call(client(h, clock, gate=gate))
     assert clock.slept == [45.0] and len(h.seen) == 1
+
+    # Simulate a sibling response while waiting for a shared process slot.
+    actions = iter([lambda: gate.hold(10), lambda: gate.record(401, 1)])
+
+    def queued():
+        next(actions)()
+        return capacity.request_slot()
+
+    monkeypatch.setattr("sermo_forge.persona.client.request_slot", queued)
+    with pytest.raises(CallError, match="HTTP 401"):
+        call(client(h, clock, gate=gate))
+    assert clock.slept == [45.0, 10.0] and len(h.seen) == 1
 
 
 def test_a_429_in_one_thread_pauses_a_sibling():

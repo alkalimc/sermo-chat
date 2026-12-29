@@ -100,16 +100,16 @@ class Gate:
         with self._lock:
             self._until = max(self._until, self.clock() + seconds)
 
+    def remaining(self, usage: Usage | None = None, attempts: int = 0) -> float:
+        with self._lock:
+            if self._stopped:
+                raise CallError(f"requests suspended for this run after {self._stopped}",
+                                usage=usage, attempts=attempts)
+            return max(0.0, self._until - self.clock())
+
     def wait(self, usage: Usage | None = None, attempts: int = 0) -> None:
-        while True:
-            with self._lock:
-                if self._stopped:
-                    raise CallError(f"requests suspended for this run after {self._stopped}",
-                                    usage=usage, attempts=attempts)
-                left = self._until - self.clock()
-            if left <= 0:
-                return
-            self.sleep(left)
+        while delay := self.remaining(usage, attempts):
+            self.sleep(delay)
 
 
 @dataclass
@@ -177,35 +177,38 @@ class Client:
             if pause:
                 self.sleep((self.wait or llm.backoff)(attempts))
             self.gate.wait(wasted, attempts)
-            try:
-                # One attempt at a time: attempts and rate-limit waits are counted here.
-                with request_slot():
-                    resp = llm.complete(self._target.endpoint, req, transport=self.transport, retries=1)
-            except llm.LlmError as exc:
-                self.gate.record(exc.status, self.retries)
-                if exc.status == 429:
-                    now = self.clock()
-                    if not limited:
-                        first_limit = now
-                    limited += 1
-                    delay = exc.retry_after if exc.retry_after is not None else min(
-                        RATE_WAIT_CAP, RATE_WAIT_FIRST * 2 ** (limited - 1))
-                    if now - first_limit + delay > self.rate_limit_wait_s:
-                        raise CallError(
-                            f"rate limited (HTTP 429) for {now - first_limit:.0f} s, past "
-                            f"persona.rate_limit_wait_s {self.rate_limit_wait_s:.0f}: "
-                            f"{exc.reason}", exc.raw, wasted, attempts) from exc
-                    self.gate.hold(delay)
-                    if self.on_limit is not None:
-                        self.on_limit(f"rate limited (HTTP 429): every call waits {delay:.0f} s")
+            with request_slot():
+                # Another worker may have suspended calls while this one queued.
+                if self.gate.remaining(wasted, attempts):
                     pause = False
                     continue
-                attempts += 1
-                if not exc.retryable:
-                    raise CallError(str(exc), exc.raw, wasted, attempts) from exc
-                last, pause = _Transient(exc.reason, exc.raw), True
-                continue
-            self.gate.record(200, self.retries)
+                try:
+                    resp = llm.complete(self._target.endpoint, req, transport=self.transport, retries=1)
+                except llm.LlmError as exc:
+                    self.gate.record(exc.status, self.retries)
+                    if exc.status == 429:
+                        now = self.clock()
+                        if not limited:
+                            first_limit = now
+                        limited += 1
+                        delay = exc.retry_after if exc.retry_after is not None else min(
+                            RATE_WAIT_CAP, RATE_WAIT_FIRST * 2 ** (limited - 1))
+                        if now - first_limit + delay > self.rate_limit_wait_s:
+                            raise CallError(
+                                f"rate limited (HTTP 429) for {now - first_limit:.0f} s, past "
+                                f"persona.rate_limit_wait_s {self.rate_limit_wait_s:.0f}: "
+                                f"{exc.reason}", exc.raw, wasted, attempts) from exc
+                        self.gate.hold(delay)
+                        if self.on_limit is not None:
+                            self.on_limit(f"rate limited (HTTP 429): every call waits {delay:.0f} s")
+                        pause = False
+                        continue
+                    attempts += 1
+                    if not exc.retryable:
+                        raise CallError(str(exc), exc.raw, wasted, attempts) from exc
+                    last, pause = _Transient(exc.reason, exc.raw), True
+                    continue
+                self.gate.record(200, self.retries)
             attempts += 1
             pause = True
             usage = _usage(resp.usage)

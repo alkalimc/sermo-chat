@@ -27,7 +27,7 @@ from .endpoints import Endpoints, EndpointsError, KeyLookup, persona_target
 from .material import HOST, estimate_tokens
 from .params import Persona
 from .run import Context, Report, ineligible, probe_set, resolve_subject, roster, run
-from .store import RawCache
+from .store import RawCache, stored_subjects
 from .store import read as read_stored
 
 
@@ -139,21 +139,25 @@ def execute(
                           rate_limit_wait_s=params.rate_limit_wait_s, on_limit=progress)
 
         root = paths.pack_dir / "persona"
-        subjects = _subjects(db, gen, params, probe=probe, only=only)
+        sep = pack.chunking.sep("label")
+        subjects = _subjects(db, gen, params, probe=probe, only=only, sep=sep, stale=stale)
         found: stale_mod.Result | None = None
         listed: list[Path] = []
         if stale:
             # Comparing needs no key and no call; only regenerating does.
-            skip = ineligible(db, params)
+            skip = ineligible(db, params, gen, sep)
             found = stale_mod.check(
                 db, RawCache(root / "raw"), version, [s for s in subjects if s not in skip],
-                stale_mod.current_material(db, gen, pack.chunking.sep("label")),
+                stale_mod.current_material(db, gen, sep),
                 host_version=host_version)
+            if skip:
+                stored = stored_subjects(db, gen.fields(False))
+                found.retired = [s for s in subjects if s in skip and s in stored]
             listed = [stale_mod.write(found, root)]
             if not regenerate:
                 return Result(report=Report(version=version, counter=counter_name),
                               written=listed, stale=found)
-            subjects, force = found.to_regenerate, True
+            subjects, force = [*found.retired, *found.to_regenerate], True
         if adopt:
             if subjects == [HOST]:
                 raise UsageError("Only roster replies can be adopted")
@@ -190,9 +194,9 @@ def _adoptable(db: sqlite3.Connection, cache: RawCache, subjects: list[str], old
 
 
 def _subjects(db: sqlite3.Connection, gen: generator_mod.Generator, params: Persona, *,
-              probe: bool, only: list[str] | None) -> list[str]:
+              probe: bool, only: list[str] | None, sep: str = "", stale: bool = False) -> list[str]:
     if only:
-        skip = ineligible(db, params)
+        skip = {} if stale else ineligible(db, params, gen, sep)
         picked = []
         for name in only:
             subject = resolve_subject(db, name)
@@ -209,5 +213,5 @@ def _subjects(db: sqlite3.Connection, gen: generator_mod.Generator, params: Pers
                 picked.append(subject)
         return picked
     if probe:
-        return probe_set(db, params) + ([HOST] if gen.assistant_brief else [])
+        return probe_set(db, params, gen, sep) + ([HOST] if gen.assistant_brief else [])
     return roster(db) + ([HOST] if gen.host_system and gen.host is not None else [])
