@@ -136,14 +136,7 @@ fn fixture_window(wording: Value, chunks: &[(&str, &str)], low: bool, window: Op
 #[tokio::test]
 async fn corpus_cues_suppress_everyday_chinese_but_allow_explicit_lookups() {
     let e = fixture(
-        json!({
-            "harness.smalltalk": "你好|您好",
-            "harness.company": "陪我|坐一会",
-            "harness.preference": "我一直都喜欢|记得下次",
-            "harness.followup": "然后呢|接着讲",
-            "harness.switch": "换个话题",
-            "harness.lookup": "查一下|查证",
-        }),
+        json!({"locale": "zh-CN"}),
         &[("tea", "jasmine tea served at dawn")],
         false,
     );

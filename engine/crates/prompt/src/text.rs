@@ -1,8 +1,8 @@
 //! Model-visible wording and the user's name.
 //!
-//! Every sentence the harness puts in a session comes from the corpus's `wording`
-//! (keys `harness.*`); the neutral English below is only the fallback for a corpus that
-//! lacks a key. The corpus stores the user's name as a placeholder (manifest
+//! The software owns prompts, tool descriptions and reply checks. The source
+//! locale selects their catalog independently of the interface. A pack supplies
+//! only world vocabulary and stores the user's name as a placeholder (manifest
 //! `user_placeholder`); [`Names`] replaces it right before text enters a log, never in
 //! the corpus itself.
 
@@ -15,7 +15,7 @@ const DEFAULTS: &[(&str, &str)] = &[
     // What an endpoint answers instead of a reply, one rule per line, matched without
     // regard to case. `start`: how a reply opens (a scene in brackets before it does not
     // count). `any`: a phrase anywhere in a short reply, as a whole word. `whole`: the
-    // entire reply, with `*` for any run of characters. A corpus adds its own language.
+    // entire reply, with `*` for any run of characters.
     (
         "boilerplate.start",
         "as a large language model\n\
@@ -78,6 +78,13 @@ const DEFAULTS: &[(&str, &str)] = &[
     ("user.you", "you"),
     ("host.name", "Host"),
     ("host.alias", ""),
+    ("host.greeting", "Welcome. I am {host}."),
+    ("host.addressed", "{address}, {text}"),
+    ("harness.collective.person", "all {person}"),
+    (
+        "harness.opening.visit_place",
+        "You happen to run into {user} at {place}. You decide how to start the conversation.",
+    ),
     (
         "host.quota_exhausted",
         "The quota for this period is used up until {when}. The archive stays available.",
@@ -98,7 +105,7 @@ const DEFAULTS: &[(&str, &str)] = &[
     ),
     (
         "host.intro.terminal",
-        "Welcome. The terminal is maintained by alkalimc. You can talk to anyone here with \
+        "{greeting}\n\nYou can talk to anyone here with \
          /talk <name>, start a group with /group, \
          and ask me for anything: finding someone who knows a subject, or a summary of what \
          changed. Memories, saves and settings all have commands; /help lists them, \
@@ -106,19 +113,16 @@ const DEFAULTS: &[(&str, &str)] = &[
     ),
     (
         "host.intro.app",
-        "Welcome. The terminal is maintained by alkalimc. You can talk to anyone on the \
+        "{greeting}\n\nYou can talk to anyone on the \
          Roster, start a group, and ask me for anything: \
          finding someone who knows a subject, or a summary of what changed. Memories, \
          saves and settings each have a page; ask me and I will explain any of them.",
     ),
     (
         "harness.host.manner",
-        "You assist {user}. Your voice is warm, calm and brief. You have no body: your replies \
-         are speech only, with no scene lines of gesture or action. You lay out options and \
-         {user} picks; whether {user} acts, and when, is {user}'s alone and neither is better. \
-         You set no deadlines, count no time down, say nothing about how often {user} looks, \
-         and suspect no one: when records differ you describe what you see without guessing \
-         why. When nothing is new you say so in a line, or stay quiet.",
+        "You assist {user}. Choose how to respond to what is happening. The people involved \
+         decide what to do with a suggestion. When records disagree you can point out the \
+         difference and leave the cause open until you learn more.",
     ),
     (
         "harness.guide.intro",
@@ -375,7 +379,7 @@ const DEFAULTS: &[(&str, &str)] = &[
         "harness.claim_check",
         "For this claim give a brief verdict and only the directly established facts. If unverified, state that you cannot confirm it. Leave out rumours, speculation and illustrative details, even when mentioned in a source. An incomplete record cannot establish that something never happened.",
     ),
-    ("harness.past_cues", ""),
+    ("harness.past_cues", "about your past"),
     (
         "harness.low_match",
         "These passages may be unrelated to the question. Use one only if it really fits.",
@@ -862,24 +866,72 @@ const DEFAULTS: &[(&str, &str)] = &[
     ("harness.remembered", "Noted."),
 ];
 
-/// The corpus's wording with the harness fallbacks under it.
-#[derive(Debug, Clone, Default)]
+type Words = BTreeMap<String, String>;
+static CHINESE: std::sync::LazyLock<Words> = std::sync::LazyLock::new(|| {
+    serde_json::from_str(include_str!("zh.json")).expect("prompt catalog")
+});
+
+/// Keep the large immutable catalog shared across sessions.
+#[derive(Debug, Clone)]
 pub struct Wording {
-    entries: BTreeMap<String, String>,
+    entries: Words,
+    catalog: Option<&'static Words>,
+}
+
+mod composition;
+
+impl Default for Wording {
+    fn default() -> Self {
+        Self::new(&Words::new())
+    }
 }
 
 impl Wording {
-    pub fn new(corpus: &BTreeMap<String, String>) -> Self {
+    pub fn new(corpus: &Words) -> Self {
+        let zh = api::vocabulary::chinese(corpus);
+        let mut result = Self {
+            entries: api::vocabulary::content(corpus),
+            catalog: zh.then(|| &*CHINESE),
+        };
+        result.compose();
+        result
+    }
+
+    /// Reply checks follow the source locale. Legacy packs without a
+    /// locale can supply evidence in their source fields or segmenter.
+    pub fn uses_cjk(&self, segmenter: &str) -> bool {
+        if let Some(tag) = self.entries.get("locale") {
+            let language = api::vocabulary::language(tag);
+            return language.eq_ignore_ascii_case("zh") || language.eq_ignore_ascii_case("ja");
+        }
+        segmenter == "jieba"
+            || self
+                .entries
+                .values()
+                .any(|text| text.chars().any(crate::assemble::is_cjk))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_templates(entries: &Words) -> Self {
         Self {
-            entries: corpus.clone(),
+            entries: entries.clone(),
+            catalog: None,
         }
     }
 
-    /// The corpus's value, else the fallback, else the key itself (so a missing key is
-    /// visible in a log rather than silently empty).
+    pub fn descriptions(&self) -> api::tools::Descriptions {
+        self.catalog
+            .into_iter()
+            .flatten()
+            .filter(|(k, _)| k.starts_with("tool."))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
+    }
+
     pub fn get<'a>(&'a self, key: &'a str) -> &'a str {
         self.entries
             .get(key)
+            .or_else(|| self.catalog.and_then(|c| c.get(key)))
             .map(String::as_str)
             .or_else(|| DEFAULTS.iter().find(|(k, _)| *k == key).map(|(_, v)| *v))
             .unwrap_or(key)
@@ -952,7 +1004,7 @@ impl Names {
         let user = name
             .map(str::trim)
             .filter(|n| !n.is_empty())
-            .or(you)
+            .or(you.filter(|value| !value.trim().is_empty()))
             .unwrap_or("you");
         Self::fixed(placeholder, user)
     }
@@ -1000,7 +1052,7 @@ mod tests {
     use super::*;
 
     fn wording(pairs: &[(&str, &str)]) -> Wording {
-        Wording::new(
+        Wording::from_templates(
             &pairs
                 .iter()
                 .map(|(k, v)| (k.to_string(), v.to_string()))

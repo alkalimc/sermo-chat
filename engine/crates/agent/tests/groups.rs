@@ -406,7 +406,7 @@ async fn a_host_tool_runs_in_a_group_on_the_users_say_so() {
     let log = log_bytes(&e.agent, g);
     let calls = e.fake.json();
     assert_eq!(calls.len(), 4);
-    assert!(calls[0].to_string().contains("Your voice is warm"));
+    assert!(calls[0].to_string().contains("You assist Doc."));
     assert!(
         calls[3]
             .to_string()
@@ -420,7 +420,7 @@ async fn a_host_tool_runs_in_a_group_on_the_users_say_so() {
     assert!(next.contains("Done."), "{next}");
     for secret in [
         "tea at five",
-        "Your voice is warm",
+        "You assist Doc.",
         "Nobody suitable is available",
         "target_kind",
     ] {

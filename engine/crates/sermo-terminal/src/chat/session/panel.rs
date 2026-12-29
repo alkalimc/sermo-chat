@@ -50,6 +50,7 @@ pub enum Field {
 #[derive(Default)]
 pub struct Preferences {
     pub account: Option<Settings>,
+    pub quiet: Option<QuietHours>,
     pub language: Option<InterfaceLanguage>,
     pub tier: Option<Tier>,
     pub roles: Option<RolesView>,
@@ -270,6 +271,7 @@ impl Session {
     pub async fn preferences(&self) -> Preferences {
         let mut prefs = Preferences {
             account: self.engine.settings().await.ok(),
+            quiet: self.engine.quiet_hours().await.ok().filter(|h| h.enabled),
             language: self.engine.interface_language().await.ok(),
             tier: self.engine.quota().await.ok().map(|q| q.tier),
             ..Preferences::default()

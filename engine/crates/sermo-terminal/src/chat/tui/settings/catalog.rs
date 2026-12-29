@@ -140,6 +140,11 @@ pub(super) const fn destination(page: Page) -> Destination {
                     InterfaceLanguage::English,
                     "/lang en",
                 ),
+                Language(
+                    ("lang.chinese", "简体中文", "简体中文"),
+                    InterfaceLanguage::Chinese,
+                    "/lang zh",
+                ),
             ],
         }),
         Page::About => Run(("settings.page.about", "About", "关于"), "/about"),

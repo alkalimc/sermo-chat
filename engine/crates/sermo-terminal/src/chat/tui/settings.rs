@@ -105,7 +105,7 @@ impl State {
     fn bind(&self, row: Row) -> Option<Item> {
         let prefs = &self.preferences;
         let account = prefs.account.as_ref();
-        let quiet = account.and_then(|s| s.quiet_hours.as_ref());
+        let quiet = prefs.quiet.as_ref();
         let enabled = |on| self.text(if on { catalog::ON } else { catalog::OFF });
         let link = |route| Item::new(self.title(route), Intent::Go(route));
         let command = |label, cmd| Item::command(self.text(label), cmd);

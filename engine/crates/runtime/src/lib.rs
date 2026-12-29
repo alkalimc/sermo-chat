@@ -16,6 +16,27 @@ pub use model_service::Services;
 
 pub use agent_bridge::{AgentBridge, Frontend, diag};
 
+/// Apply device policy to notification candidates from either interface.
+struct DeviceEvents {
+    engine: std::sync::OnceLock<std::sync::Weak<Engine>>,
+    inner: Arc<dyn Sink>,
+}
+
+impl Sink for DeviceEvents {
+    fn emit(&self, event: api::port::Event) {
+        if let api::port::Event::Notification(note) = &event
+            && !self
+                .engine
+                .get()
+                .and_then(std::sync::Weak::upgrade)
+                .is_some_and(|engine| engine.may_notify_channel(&note.channel).unwrap_or(false))
+        {
+            return;
+        }
+        self.inner.emit(event);
+    }
+}
+
 /// Everything a front end holds: the engine it issues commands to, and, when a corpus is
 /// open, the bridge that runs the model-driven work behind it.
 pub struct Runtime {
@@ -64,7 +85,7 @@ impl Runtime {
         let (params, agent_params) = configuration(&home, staging || folio.is_some())?;
         let services = match options.services {
             Some(services) => services,
-            None => model_service::connect(None, &home.network())?,
+            None => model_service::connect_with_logs(None, &home.network(), Some(home.logs()))?,
         };
         let plugins = Arc::new(plugin::Host::for_home(
             home.root().to_owned(),
@@ -72,8 +93,12 @@ impl Runtime {
             matches!(options.frontend, Frontend::Terminal),
         ));
         let seen = Arc::new(Seen::default());
-        let sink: Arc<dyn Sink> = Arc::new(Tracking {
+        let delivery = Arc::new(DeviceEvents {
+            engine: Default::default(),
             inner: sink,
+        });
+        let sink: Arc<dyn Sink> = Arc::new(Tracking {
+            inner: delivery.clone(),
             seen: seen.clone(),
         });
         let mut ports = Ports {
@@ -102,6 +127,11 @@ impl Runtime {
         });
         let bridge = selection.agent_source().map(|open_corpus| {
             let (controls, port) = AgentBridge::connect(BridgeParts {
+                schedule: Some(Arc::new({
+                    let home = home.clone();
+                    let default = params.world.seed.quiet_hours.clone();
+                    move || home.schedule(&default)
+                })),
                 open_corpus: Arc::new(open_corpus),
                 config: Config {
                     frontend: options.frontend,
@@ -126,6 +156,10 @@ impl Runtime {
             options.password,
             params,
         )?);
+        delivery
+            .engine
+            .set(Arc::downgrade(&engine))
+            .expect("new sink");
         plugins.attach(Arc::<Engine>::downgrade(&engine));
         if !staging {
             engine.start_plugins();

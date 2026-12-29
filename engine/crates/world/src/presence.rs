@@ -297,6 +297,7 @@ pub fn on_presence(
     news.items.retain(|w| !w.activity.is_arrival());
     // Away, the host's line waits like everything unprompted.
     if !news.is_empty()
+        && !crate::clock::in_quiet_hours(&params.seed.quiet_hours, now)
         && !away::is_away(conn)?
         && quota::can_call(conn, tier, CallKind::HostLine, now, &params.quota)?.allowed()
     {

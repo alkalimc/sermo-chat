@@ -1,0 +1,28 @@
+{
+  "identity": [
+    "host.name",
+    "org.name",
+    "user.title"
+  ],
+  "localized": [
+    "user.you",
+    "person.noun",
+    "person.noun_plural",
+    "host.role",
+    "host.summary",
+    "clock.in_world"
+  ],
+  "world": [
+    "host.manner",
+    "host.address",
+    "host.greeting",
+    "world.meeting"
+  ],
+  "source": [
+    "locale",
+    "gender.facet",
+    "gender.female",
+    "gender.male",
+    "host.alias"
+  ]
+}

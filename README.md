@@ -97,9 +97,13 @@ Run `sermo config` to locate your settings. `sermo config --init` creates an ann
 
 | Follows | Contents |
 | --- | --- |
-| A save | Profile, past names, avatar, contacts, conversations, drafts, pins, memories, usage history, intensity, quiet hours, muted chats, notification preference and commitments made in conversations |
-| A Sermo home | Theme, language, shortcuts, send key, appearance, screenshot preferences, model profiles, billing method, proxy, diagnostics, update checks, plugin permissions, notification previews, tray icon and badge, macOS quit warning, desktop lock, background operation, spelling and calibration settings |
+| A save | Profile, past names, avatar, contacts, conversations, drafts, pins, memories, usage history, intensity, away state, muted chats and commitments made in conversations |
+| A Sermo home | Theme, language, shortcuts, send key, appearance, screenshot preferences, model profiles, billing method, proxy, diagnostics, update checks, plugin permissions, quiet hours, the notification switch, notification previews, tray icon and badge, macOS quit warning, desktop lock, background operation, spelling and calibration settings |
 | The operating system | Passwords, API keys and delivery permission for native notifications |
+
+**Settings → Notifications** and `/quiet` share one local schedule across saves. A range can cross midnight. Turning it off keeps the interval for next time. During quiet hours you can still start conversations. On upgrade, an existing local setting wins over the previous startup save. Import and export strip the old device preferences from the portable copy.
+
+Choose **Follow corpus language**, **English** or **简体中文** in Settings → Language, or use `/lang corpus`, `/lang en` or `/lang zh`. The interface changes immediately. Characters keep speaking the source language. A corpus can supply localized names, titles and other world terms.
 
 If the current save has a password, **⌘L** on macOS or **Ctrl+L** elsewhere locks the desktop window. Unlock with that same save password. Open **Settings → Privacy and security → Password → Auto-lock** to set the local idle interval (`auto_lock_minutes`, default 15 minutes). Choose 1 or 5 minutes, 1 or 5 hours, or enter a duration between 0:01 and 23:59. **Never** disables the timer while keeping manual locking available. On a compatible Mac, enable Touch ID after opening the save with its password. This permission ends with the current protected session. With the window locked, background replies still run and new notifications hide names, pictures and message text. The running process still has access to the open database. Log out to close the save and forget cached passwords, or quit to stop the process. Each full-screen client tracks its own activity. The desktop and terminal share the saved interval at launch. Plain line input and pipes have no screen lock.
 
@@ -172,10 +176,10 @@ In the desktop app, use the message menu to copy a complete message or select se
 
 In a group, explicit mentions choose the first speakers in order. A quoted reply selects its author when there are no explicit mentions. A guest invited for a single answer receives the current question, their role and general context. The guest leaves after that answer. A group host keeps its tool work separate from the conversation and cannot browse private chats there.
 
-- **Network settings** control remote connections. Choose direct, system proxy or custom proxy in **Settings → Network**. Connections to `localhost`, `127.0.0.1` and `::1` bypass proxies.
+- **Network settings** control remote connections. The default follows the system proxy. The connectivity check uses the same route as requests. Choose a direct connection or a custom proxy in network settings. Connections to `localhost`, `127.0.0.1` and `::1` bypass proxies.
 - **Usage and intensity** in Settings shows recent requests, token counts and a 7- or 30-day history by role, feature, model and conversation. The host and characters have separate rolling hours. Low, Middle and High allow 20, 40 and 80 requests per hour respectively. Ultra removes the hourly limit. Daily pacing still applies. User-initiated conversations always remain available. Daily totals, visit slots and both windows reset at **04:00 in the computer’s local time zone**.
 - **Billing** in each model editor lets you choose requests or tokens independently for each role. An existing shared `billing` value is used until the role has its own override. Local limits need no prices. Requests without usage data count once and appear as missing token counts. The provider determines actual charges.
-- **Diagnostics** in Settings → Privacy and Security lets you disable local logs, clear previous records or inspect an issue report. You can exclude the module list before copying. Review the report before posting it. Sermo never submits it automatically.
+- **Diagnostics** in Settings → Privacy and Security lets you disable local logs, clear previous records or inspect an issue report. Request events include the network policy, status code, timing, retry number and available token counts. They exclude message text, endpoint URLs and secrets. You can exclude the module list before copying. Review the report before posting it. Sermo never submits it automatically.
 
 ## Running the clients
 
@@ -273,6 +277,8 @@ Search defaults to local Auto ranking. On normalized Jieba corpora it combines w
 ## Saves and version upgrades
 
 Each save is a SQLite file in `$SERMO_HOME/saves/`. SQLCipher encryption is optional. Keep the password safe because it cannot be recovered. Format 11 keeps the transcript, attachments, model summaries, memories, relationships, events, settings and session data. The prompt, tool definitions and raw model requests live only in memory. Reopening a chat uses the installed corpus and current tools even if the pack version has stayed the same.
+
+The last app version is a history entry. The save declares its reader requirements separately. Compatible software upgrades keep the same file and data revision. The client may ask you to confirm a change in software or corpus. This confirmation does not convert the save.
 
 The reader skips optional fields it does not understand. An incompatible database layout still requires conversion. A withdrawal leaves the transcript readable but prevents earlier messages and summaries in affected chats from being used to rebuild model context. Earlier formats lack withdrawal timestamps, so conversion applies this precaution to all existing messages in those chats.
 

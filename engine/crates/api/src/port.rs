@@ -287,7 +287,7 @@ pub trait NetPort: Send + Sync + 'static {
     /// GET a URL. `Ok(None)`: the server answered without the file; `Err`: no answer
     /// (offline, timed out), worth trying again later.
     async fn get(&self, url: &str) -> Result<Option<Vec<u8>>, String>;
-    /// Whether a connection to the endpoint's host can be opened. Sends nothing.
+    /// Probe the origin through the configured route, without sending credentials or API paths.
     async fn reachable(&self, base_url: &str) -> bool;
     /// Make later requests (model calls included, when they share this transport) leave
     /// the machine the way `setting` says. The proxy password, if any, is in the keychain

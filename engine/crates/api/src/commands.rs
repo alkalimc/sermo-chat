@@ -296,6 +296,9 @@ commands! {
     /// Turn away mode on or off. Turning it off says in the host's channel, in one line,
     /// what fell due meanwhile; the user's own message turns it off too (`AwayChanged`).
     fn set_away(away: bool) -> ();
+    /// Device schedule. Changing it has no effect on the selected profile.
+    fn quiet_hours() -> QuietHours;
+    fn set_quiet_hours(hours: QuietHours) -> QuietHours;
     fn settings() -> Settings = Ok(Settings::default());
     fn update_settings(settings: Settings) -> ();
     /// Commit the edited profile and picture together. A missing image restores the
@@ -460,7 +463,7 @@ mod tests {
     fn stub_boots_in_library_form() {
         assert_eq!(now(Stub.app_status()).unwrap().form, AppForm::Library);
         assert!(!now(Stub.endpoints()).unwrap().presets.is_empty());
-        assert!(now(Stub.settings()).unwrap().notifications);
+        assert_eq!(now(Stub.settings()).unwrap(), Settings::default());
         assert!(now(Stub.coldstart()).unwrap().is_empty());
         assert_eq!(now(Stub.clock()), Err(ApiError::NotImplemented));
         assert_eq!(

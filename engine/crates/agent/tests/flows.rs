@@ -770,7 +770,12 @@ async fn a_repeated_refusal_fails_the_turn_and_leaves_a_line_in_the_log() {
         .filter(|row| row["operation"] == "model_request")
         .collect();
     assert_eq!(requests.len(), 2);
-    assert!(requests.iter().all(|row| row["elapsed_ms"].is_u64()));
+    assert_eq!(requests[0]["turn"], requests[1]["turn"]);
+    for (i, row) in requests.iter().enumerate() {
+        assert_eq!(row["calls"], i + 1);
+        assert!(row["elapsed_ms"].is_u64() && row["first_event_ms"].is_u64());
+        assert!(row["messages"].as_u64().unwrap() > 0 && row["streaming"].is_boolean());
+    }
     assert!(!log.contains(r#""ann""#) && !log.contains("model-a"));
     assert!(!log.contains("hard time") && !log.contains("encountered an error"));
     assert!(!log.contains("brew tea"));
@@ -2307,7 +2312,28 @@ async fn a_wrapup_writes_facts_plans_and_events_and_only_a_fact_about_the_user_i
 
 #[tokio::test]
 async fn a_due_plan_opens_on_its_own_log_even_for_a_frozen_person() {
-    let e = env(WireApi::Chat);
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    let mut e = env(WireApi::Chat);
+    let quiet = Arc::new(AtomicBool::new(true));
+    let enabled = quiet.clone();
+    e.agent = Arc::new(
+        Arc::into_inner(e.agent)
+            .unwrap()
+            .with_schedule(Some(Arc::new(move || {
+                Ok(world::params::QuietHours {
+                    from: "23:00".into(),
+                    to: if enabled.load(Ordering::Relaxed) {
+                        "13:00"
+                    } else {
+                        "23:00"
+                    }
+                    .into(),
+                })
+            }))),
+    );
     let ch = direct(&e, "ann");
     e.agent.with_world(|w| {
         let new = NewFact::plan(
@@ -2319,6 +2345,9 @@ async fn a_due_plan_opens_on_its_own_log_even_for_a_frozen_person() {
         );
         fact::write(w, &new, T0 - 3_600_000).unwrap();
     });
+    assert_eq!(e.agent.tick(true).await.unwrap(), None);
+    assert!(e.fake.json().is_empty(), "no automatic turn in quiet hours");
+    quiet.store(false, Ordering::Relaxed);
     e.fake.push([say("It is noon, Dr.Doc. Tea?")]);
     let opened = e.agent.on_event().await.unwrap();
     assert_eq!(opened, Some((p("ann"), ch)));
@@ -3856,7 +3885,10 @@ async fn a_new_save_opens_with_the_hosts_welcome_once_and_without_a_model_call()
         .await
         .unwrap();
     let first = body_text(&e.fake.bodies()[0]);
-    assert!(first.contains("I am Hostess. Try /talk"), "{first}");
+    assert!(
+        first.contains("I am Hostess.") && first.contains("/talk"),
+        "{first}"
+    );
     assert!(
         first.contains("You assist Doc."),
         "the host's manner is in its own session"

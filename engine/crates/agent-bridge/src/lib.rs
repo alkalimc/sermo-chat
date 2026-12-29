@@ -24,6 +24,7 @@ type CorpusSource = dyn Fn() -> ApiResult<(index::Index, Arc<Personas>)> + Send 
 /// Immutable inputs. The selected save and credentials are kept separately and
 /// replaced together so a switch cannot reuse the previous file's password.
 pub struct BridgeParts {
+    pub schedule: Option<agent::agent::Schedule>,
     /// Supplied by the selected corpus. A path alone cannot identify its build.
     pub open_corpus: Arc<CorpusSource>,
     pub config: Config,
@@ -89,7 +90,8 @@ impl BridgeParts {
             models: self.models.clone(),
             sink: self.sink.clone(),
             clock: self.clock.clone(),
-        })?;
+        })?
+        .with_schedule(self.schedule.clone());
         Ok(match &self.plugins {
             Some(host) => agent.with_plugins(host.clone()),
             None => agent,
@@ -279,6 +281,7 @@ mod tests {
 
     fn parts(file: &std::path::Path) -> BridgeParts {
         BridgeParts {
+            schedule: None,
             open_corpus: {
                 let path = file.to_owned();
                 Arc::new(move || {

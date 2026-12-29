@@ -256,7 +256,7 @@ mod tests {
             ),
             ("harness.context", "[{date} {weekday} {time}\u{ff0c}{part}]"),
         ];
-        Wording::new(
+        Wording::from_templates(
             &pairs
                 .iter()
                 .map(|(k, v)| (k.to_string(), v.to_string()))

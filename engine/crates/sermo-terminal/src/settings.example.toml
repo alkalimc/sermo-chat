@@ -1,9 +1,11 @@
 # Sermo · settings.toml
 # 退出客户端后编辑，保存后运行 config --check。去掉行首 # 即可启用。
-# 身份、头像、置顶、安静时段和强度随存档。密钥与代理密码只放系统钥匙串。
+# 身份、头像、置顶和强度随存档。密钥与代理密码只放系统钥匙串。
 # 根设置写在第一个 [分组] 之前。
-# language = "corpus"   # corpus 跟随语料，en 英语
+# language = "corpus"   # corpus 跟随语料，zh 简体中文，en 英语
 # theme = "system"      # system / light / dark，TUI 和桌面共用
+# notifications = true         # 本机所有存档的系统通知总开关
+# quiet_hours = { enabled = true, from = "23:00", to = "09:00" } # 全部存档共用
 # notification_preview = true  # 关闭时隐藏通知中的头像、姓名和正文
 # unread_badge = true          # 托盘未读数
 # run_in_background = true     # 关闭窗口后继续运行

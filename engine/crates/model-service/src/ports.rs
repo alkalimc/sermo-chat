@@ -12,11 +12,9 @@ use async_trait::async_trait;
 use llm::Transport;
 use llm::transport::{HttpRequest, Method};
 
-use crate::http::{Http, Network, Proxy, host_port};
+use crate::http::{Http, Network, Proxy};
 use crate::keychain::{Cached, Store, System};
 
-/// How long a reachability probe waits for the endpoint's host.
-const PROBE: Duration = Duration::from_millis(1500);
 /// How long an endpoint test waits for a reply before calling it a timeout.
 const TEST_LIMIT: Duration = Duration::from_secs(30);
 /// Output budget of the endpoint test: enough for a word, small enough to cost nothing.
@@ -239,8 +237,7 @@ fn classify(e: &llm::Error) -> TestFailure {
     }
 }
 
-/// Reachability is a TCP connect to the endpoint's host: nothing is sent. Plain fetches
-/// (avatars) go through the shared client.
+/// Probes, model calls and public downloads use the same live network configuration.
 pub(crate) enum Net {
     /// The system client can be reconfigured while requests are in flight.
     Http(Arc<Http>, Arc<Keys>),
@@ -289,17 +286,10 @@ impl NetPort for Net {
     async fn reachable(&self, base_url: &str) -> bool {
         // A custom transport need not be backed by TCP. Never open a side
         // connection outside it, including from an offline test runtime.
-        if matches!(self, Self::External(_)) {
-            return false;
+        match self {
+            Self::Http(http, _) => http.reachable(base_url).await,
+            Self::External(_) => false,
         }
-        let Some((host, port)) = host_port(base_url) else {
-            return false;
-        };
-        matches!(
-            tokio::time::timeout(PROBE, tokio::net::TcpStream::connect((host.as_str(), port)))
-                .await,
-            Ok(Ok(_))
-        )
     }
 }
 

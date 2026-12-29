@@ -401,7 +401,7 @@ mod tests {
             .iter()
             .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
             .collect();
-        Rules::new(&Wording::new(&map))
+        Rules::new(&Wording::from_templates(&map))
     }
 
     #[test]

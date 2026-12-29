@@ -414,16 +414,15 @@ async fn status_clock_and_wording() {
     assert_eq!(c.local_time, "12:00");
     let w = e.wording().await.unwrap();
     assert_eq!(w.entries["host.name"], "Host");
-    assert_eq!(w.entries["menu.app"], "Sermo");
-    assert_eq!(w.entries["cli.about.title"], "Sermo {version}");
-    // Preserve the pack's spelling and capitalization, including placeholders.
-    assert_eq!(w.entries["cli.banner"], "sermo {version} by {author}");
-    assert_eq!(w.entries["location.source.fixed"], "Use SERMO_HOME");
-    assert_eq!(w.entries["custom"], "Sermo");
-    assert_eq!(
-        e.corpus.as_ref().unwrap().conversation.wording["menu.app"],
-        "Sermo"
-    );
+    for key in [
+        "menu.app",
+        "cli.about.title",
+        "cli.banner",
+        "location.source.fixed",
+        "custom",
+    ] {
+        assert!(!w.entries.contains_key(key));
+    }
 }
 
 #[tokio::test]
@@ -440,7 +439,7 @@ async fn interface_language_is_the_homes_and_applies_at_once() {
         .unwrap();
     // Built-in defaults take over; the corpus's names stay.
     let w = e.wording().await.unwrap();
-    assert!(!w.entries.contains_key("user.you"));
+    assert_eq!(w.entries["user.you"], "Doc");
     assert_eq!(w.entries["host.name"], "Host");
     assert_eq!(
         e.home.interface_language(),
@@ -453,41 +452,65 @@ async fn interface_language_is_the_homes_and_applies_at_once() {
 }
 
 #[test]
-fn english_keeps_names_and_gender_labels() {
-    let all: BTreeMap<String, String> = [
-        ("host.name", "H"),
-        ("org.name", "O"),
-        ("user.title", "Mx {name}"),
-        ("lang.corpus", "L"),
-        ("gender.facet", "g"),
-        ("harness.x", "m"),
-        ("host.alias", "terminal"),
-        ("harness.collective", "everyone"),
-        ("harness.joined", "{name} joined"),
-        ("tool.search", "t"),
-        ("nav.chats", "c"),
-        ("host.role", "r"),
-        ("locale", "z"),
+fn localized_terms_never_change_protocol_or_application_labels() {
+    let all = [
+        ("locale", "zh-CN"),
+        ("host.name", "Guide"),
+        ("i18n.zh-cn.host.name", "   "),
+        ("i18n.zh.host.name", "向导"),
+        ("host.alias", "   "),
+        ("i18n.en.user.you", "   "),
+        ("user.you", "原称呼"),
+        ("person.noun", "成员"),
+        ("i18n.en.person.noun", "Member"),
+        ("i18n.zh.person.noun", "人"),
+        ("i18n.zh-cn.person.noun", "队员"),
+        ("i18n.en.menu.app", "Forbidden"),
+        ("cli.banner", "Forbidden"),
+        ("harness.joined", "Forbidden"),
+        ("tool.search", "Forbidden"),
+        ("harness.rules", "Forbidden"),
+        ("future.option", "unknown"),
     ]
     .into_iter()
     .map(|(k, v)| (k.to_owned(), v.to_owned()))
     .collect();
-    let kept: Vec<_> = interface_entries(&all, InterfaceLanguage::English)
-        .into_keys()
-        .collect();
-    assert_eq!(
-        kept,
-        [
-            "gender.facet",
-            "host.alias",
-            "host.name",
-            "lang.corpus",
-            "org.name",
-            "service.collective",
-            "service.joined",
-            "user.title"
-        ]
-    );
+    for (language, noun, host) in [
+        (InterfaceLanguage::Corpus, "队员", "向导"),
+        (InterfaceLanguage::Chinese, "队员", "向导"),
+        (InterfaceLanguage::English, "Member", "Guide"),
+    ] {
+        let w = interface_entries(&all, language);
+        assert_eq!(w["person.noun"], noun);
+        assert_eq!(w["host.name"], host);
+        assert!(!w.contains_key("host.alias"));
+        assert_eq!(
+            w.contains_key("user.you"),
+            language != InterfaceLanguage::English
+        );
+        assert_eq!(w["service.joined"], "{name}加入了谈话。");
+        assert!(
+            !w.values()
+                .any(|s| matches!(s.as_str(), "Forbidden" | "unknown"))
+        );
+    }
+    let model = prompt::text::Wording::new(&all);
+    assert_eq!(model.get("host.name"), "Guide");
+    assert_eq!(model.get("host.alias"), "助手");
+    assert_ne!(model.get("harness.rules"), "Forbidden");
+    assert_ne!(model.descriptions()["tool.search"], "Forbidden");
+    assert!(model.uses_cjk("plain"));
+
+    // An English source can translate names into Chinese without changing
+    // which replies count as boilerplate. Older packs may omit the locale.
+    let mut english = all;
+    english.insert("locale".into(), "en-US".into());
+    assert!(!prompt::text::Wording::new(&english).uses_cjk("jieba"));
+    english.retain(|key, _| key.starts_with("i18n.") || key == "host.name");
+    english.insert("menu.app".into(), "旧界面".into());
+    let legacy = prompt::text::Wording::new(&english);
+    assert!(!legacy.uses_cjk("plain"));
+    assert!(legacy.uses_cjk("jieba"));
 }
 
 #[tokio::test]
@@ -1117,46 +1140,11 @@ async fn settings_and_quota_round_trip() {
     let r = rig();
     let e = &r.engine;
     let mut s = e.settings().await.unwrap();
-    assert!(s.notifications && s.quiet_hours.is_some());
     s.user_name = Some("Ada".into());
     s.birthday = Some(MonthDay { month: 2, day: 29 });
-    s.quiet_hours = None;
-    s.notifications = false;
     e.update_settings(s.clone()).await.unwrap();
     assert_eq!(e.settings().await.unwrap(), s);
     assert!(!e.app_status().await.unwrap().needs_setup);
-    assert!(!e.may_notify().unwrap());
-
-    s.quiet_hours = Some(QuietHours {
-        from: "25:00".into(),
-        to: "07:00".into(),
-    });
-    assert_eq!(
-        e.update_settings(s.clone()).await,
-        Err(ApiError::Invalid {
-            field: "quiet_hours".into()
-        })
-    );
-    // A time without its leading zero is read, and stored in the one form.
-    s.quiet_hours = Some(QuietHours {
-        from: "9:05".into(),
-        to: "10\u{ff1a}30".into(),
-    });
-    e.update_settings(s.clone()).await.unwrap();
-    assert_eq!(
-        e.settings().await.unwrap().quiet_hours,
-        Some(QuietHours {
-            from: "09:05".into(),
-            to: "10:30".into(),
-        })
-    );
-    s.quiet_hours = Some(QuietHours {
-        from: "12:00".into(),
-        to: "13:00".into(),
-    });
-    s.notifications = true;
-    e.update_settings(s).await.unwrap();
-    assert!(!e.may_notify().unwrap(), "inside quiet hours at noon");
 
     e.set_tier(Tier::High).await.unwrap();
     let q = e.quota().await.unwrap();
@@ -1168,42 +1156,73 @@ async fn settings_and_quota_round_trip() {
 async fn notifications_pass_when_on_and_outside_quiet_hours() {
     let r = rig();
     let e = &r.engine;
-    // Fresh home at noon: the switch defaults on and the default quiet hours are overnight.
-    assert!(e.may_notify().unwrap());
-
-    let mut s = e.settings().await.unwrap();
-    let mut set = |quiet: Option<(&str, &str)>, on: bool| {
-        s.quiet_hours = quiet.map(|(from, to)| QuietHours {
-            from: from.into(),
-            to: to.into(),
-        });
-        s.notifications = on;
-        s.clone()
+    let range = |from: &str, to: &str, enabled| QuietHours {
+        from: from.into(),
+        to: to.into(),
+        enabled,
     };
-    // Quiet hours off entirely: only the switch matters.
-    e.update_settings(set(None, true)).await.unwrap();
     assert!(e.may_notify().unwrap());
-    e.update_settings(set(None, false)).await.unwrap();
-    assert!(!e.may_notify().unwrap());
-    // The window is [from, to): noon is outside one that ends at noon, inside one that
-    // starts at noon, and inside one that spans midnight through the afternoon.
-    e.update_settings(set(Some(("10:00", "12:00")), true))
+    let legacy = world::World::in_memory().unwrap();
+    legacy.execute_batch("INSERT INTO settings(key,value) VALUES ('quiet_hours','null'),('notifications','false')").unwrap();
+    let default = &e.params.world.seed.quiet_hours;
+    e.home.adopt_local_schedule(&legacy, default).unwrap();
+    assert!(!e.may_notify().unwrap() && !e.quiet_hours().await.unwrap().enabled);
+    e.set_device_setting("notifications".into(), "true".into())
         .await
         .unwrap();
     assert!(e.may_notify().unwrap());
-    e.update_settings(set(Some(("12:00", "13:00")), true))
+    assert_eq!(
+        e.set_quiet_hours(range("25:00", "09:00", true)).await,
+        Err(ApiError::Invalid {
+            field: "quiet_hours".into()
+        })
+    );
+    for (hours, allowed) in [
+        (range("9:05", "10：30", true), true),
+        (range("10:00", "12:00", true), true),
+        (range("12:00", "13:00", true), false),
+        (range("22:00", "13:00", false), true),
+        (range("22:00", "13:00", true), false),
+    ] {
+        let saved = e.set_quiet_hours(hours).await.unwrap();
+        e.home.adopt_local_schedule(&legacy, default).unwrap();
+        assert_eq!(saved, e.quiet_hours().await.unwrap());
+        if saved.from == "09:05" {
+            assert_eq!(saved.to, "10:30");
+        }
+        assert_eq!(e.may_notify().unwrap(), allowed);
+    }
+    e.set_device_setting("notifications".into(), "false".into())
+        .await
+        .unwrap();
+    e.update_settings(Settings {
+        user_name: Some("Ada".into()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    for key in ["notifications", "quiet_hours"] {
+        assert!(
+            world::settings::get::<serde_json::Value>(&e.w(), key)
+                .unwrap()
+                .is_none()
+        );
+    }
+    e.new_save("independent".into()).await.unwrap();
+    e.switch_save("independent".into()).await.unwrap();
+    assert_eq!(e.settings().await.unwrap().user_name, None);
+    assert_eq!(
+        e.quiet_hours().await.unwrap(),
+        range("22:00", "13:00", true)
+    );
+    e.set_quiet_hours(range("22:00", "13:00", false))
         .await
         .unwrap();
     assert!(!e.may_notify().unwrap());
-    e.update_settings(set(Some(("22:00", "13:00")), true))
+    e.set_device_setting("notifications".into(), "true".into())
         .await
         .unwrap();
-    assert!(!e.may_notify().unwrap());
-    // Off beats a window that does not cover now.
-    e.update_settings(set(Some(("22:00", "07:00")), false))
-        .await
-        .unwrap();
-    assert!(!e.may_notify().unwrap());
+    assert!(e.may_notify().unwrap());
 }
 
 #[tokio::test]
@@ -5537,8 +5556,6 @@ async fn failed_settings_save_keeps_the_entire_previous_snapshot_and_does_not_re
     after.user_name = Some("Ada".into());
     after.bio = Some("Hello".into());
     after.birthday = Some(MonthDay { month: 2, day: 29 });
-    after.notifications = !after.notifications;
-    after.quiet_hours = None;
     assert!(e.update_settings(after).await.is_err());
     assert_eq!(e.settings().await.unwrap(), before);
     assert!(!r.spy.calls.lock().unwrap().iter().any(|c| c == "rename"));

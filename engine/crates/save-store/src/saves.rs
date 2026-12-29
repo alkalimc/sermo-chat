@@ -553,8 +553,15 @@ pub fn export(home: &Home, name: &str, dest: &Path, key: Option<&str>) -> ApiRes
     // publish that as a portable save. Preserve the existing destination.
     world::check_file(&src, key).map_err(|e| open_err(&src, e))?;
     let part = StagedDatabase::new(dest).map_err(io)?;
-    world::copy_file(&src, part.path(), key).map_err(world_err)?;
+    portable_copy(&src, part.path(), key).map_err(world_err)?;
     part.replace().map_err(io)
+}
+
+fn portable_copy(source: &Path, part: &Path, key: Option<&str>) -> world::Result<()> {
+    world::copy_file(source, part, key)?;
+    world::check_file(part, key)?;
+    let copy = world::World::open_existing(part, key)?;
+    world::settings::strip_device_preferences(&copy)
 }
 
 /// Bring a world database from `file` in as a new save; it must be at this build's schema.
@@ -590,10 +597,7 @@ pub fn import(
         other => world_err(other),
     })?;
     publish_new(home, &name, |part| {
-        world::copy_file(file, part, password)
-            .and_then(|()| world::check_file(part, password))
-            .and_then(|()| world::World::open_with(part, password).map(drop))
-            .map_err(world_err)
+        portable_copy(file, part, password).map_err(world_err)
     })?;
     Ok(name)
 }
@@ -935,10 +939,21 @@ mod tests {
         let h = home("io");
         create(&h, "one").unwrap();
         marker(&h, "one", "Doc");
+        let legacy = world::World::open(h.save_path("one")).unwrap();
+        legacy.execute_batch("INSERT INTO settings(key,value) VALUES ('quiet_hours','null'),('notifications','false')").unwrap();
+        drop(legacy);
         let out = h.root().join("out.sqlite");
         std::fs::write(&out, b"old").unwrap();
         export(&h, "one", &out, None).unwrap();
         assert!(!h.root().join("out.sqlite.part").exists());
+        for (path, original) in [(&out, false), (&h.save_path("one"), true)] {
+            let w = world::World::open(path).unwrap();
+            assert_eq!(
+                world::settings::legacy_quiet_hours(&w).unwrap().is_some(),
+                original
+            );
+            assert_ne!(world::settings::legacy_notifications(&w).unwrap(), original);
+        }
         assert_eq!(export(&h, "one", h.root(), None), Err(invalid("path")));
         for dest in [h.save_path("other"), h.saves().join(".catalog.lock")] {
             assert_eq!(export(&h, "one", &dest, None), Err(invalid("path")));

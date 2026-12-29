@@ -46,6 +46,12 @@ class ArchitectureTest(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "Platform branch"):
                         check_platform_boundaries(engine)
 
+            from check_architecture import check_network_boundary
+            for code in ("use std::net::TcpStream;", "reqwest::Client::new();"):
+                file.write_text(code, encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "Network access"):
+                    check_network_boundary(engine)
+
     def test_real_edges_cannot_open_test_only_apis(self):
         manifest = toml(ENGINE / "crates/agent-bridge/Cargo.toml")
         manifest["dependencies"]["agent"]["features"] = ["test-support"]

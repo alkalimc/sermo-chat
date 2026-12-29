@@ -27,6 +27,7 @@ pub mod screen;
 pub mod tools;
 pub mod types;
 pub mod views;
+pub mod vocabulary;
 
 pub use commands::{Api, COMMANDS, Stub};
 pub use error::{ApiError, ApiResult};

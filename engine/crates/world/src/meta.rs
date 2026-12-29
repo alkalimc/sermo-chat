@@ -13,6 +13,19 @@ use rusqlite::Connection;
 use crate::{Result, cipher};
 
 const APP: &str = "app_version";
+// An additive data revision is independent of both the SQLite layout and
+// the last app to open the save. Only an explicit host policy retires one.
+const REVISION: &str = "data_revision";
+const LEGACY_REVISION: u32 = 1;
+const NEW_SAVE_REVISION: u32 = 1;
+const MIN_READABLE_REVISION: u32 = 1;
+const _: () = assert!(MIN_READABLE_REVISION > 0 && NEW_SAVE_REVISION >= MIN_READABLE_REVISION);
+
+pub(crate) fn initialize(conn: &Connection) -> Result<()> {
+    put(conn, REVISION, &NEW_SAVE_REVISION.to_string())?;
+    write(conn, APP_VERSION, None)
+}
+
 const READERS: &str = "requires_app";
 const REQUIRED: &str = "required_features";
 pub const READABLE_BY: &str = ">=1.7.1-rc1";
@@ -20,8 +33,20 @@ pub const READABLE_BY: &str = ">=1.7.1-rc1";
 /// Extra metadata is optional. A future writer must explicitly declare
 /// anything a reader must understand before it may safely open the file.
 pub(crate) fn validate_contract(conn: &Connection) -> Result<()> {
+    check_reader(conn, APP_VERSION, MIN_READABLE_REVISION)
+}
+
+fn check_reader(conn: &Connection, app: &str, minimum: u32) -> Result<()> {
+    let revision = get(conn, REVISION)?
+        .map(|s| s.parse::<u32>())
+        .transpose()
+        .map_err(|_| crate::Error::Incompatible)?
+        .unwrap_or(LEGACY_REVISION);
+    if revision < minimum {
+        return Err(crate::Error::Incompatible);
+    }
     if let Some(range) = get(conn, READERS)?
-        && !releases::accepts(&range, APP_VERSION)
+        && !releases::accepts(&range, app)
     {
         return Err(crate::Error::Incompatible);
     }
@@ -43,6 +68,7 @@ const PACK_FINGERPRINT: &str = "pack_fingerprint";
 /// Keys understood by this build. Future keys are left untouched.
 pub const KEYS: &[&str] = &[
     APP,
+    REVISION,
     PACK,
     PACK_VERSION,
     PACK_RANGE,
@@ -302,13 +328,24 @@ mod contracts {
     fn newer_additive_data_survives_and_required_changes_are_enforced() {
         let w = crate::World::in_memory().unwrap();
         assert_eq!(get(&w, READERS).unwrap().as_deref(), Some(READABLE_BY));
+        assert_eq!(get(&w, REVISION).unwrap().as_deref(), Some("1"));
+        w.execute("DELETE FROM save_meta WHERE key = ?1", [REVISION])
+            .unwrap();
+        check_reader(&w, "20.0.0", 1).unwrap();
+        assert!(check_reader(&w, "20.0.0", 2).is_err());
+        write_opened(&w, APP_VERSION, None).unwrap();
+        assert_eq!(get(&w, REVISION).unwrap(), None);
+        put(&w, REVISION, "10").unwrap();
         put(&w, "extension.future", "opaque").unwrap();
         write_opened(&w, APP_VERSION, None).unwrap();
         assert_eq!(
             get(&w, "extension.future").unwrap().as_deref(),
             Some("opaque")
         );
+        assert_eq!(get(&w, REVISION).unwrap().as_deref(), Some("10"));
         for (key, value) in [
+            (REVISION, "0"),
+            (REVISION, "unknown"),
             (READERS, ">=20.0.0"),
             (REQUIRED, r#"["future"]"#),
             (REQUIRED, "{}"),

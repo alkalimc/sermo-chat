@@ -25,6 +25,8 @@ use std::path::{Path, PathBuf};
 use crate::update::Checked;
 use api::views::{InterfaceLanguage, NetworkSetting};
 
+mod notifications;
+
 fn configured(key: &str) -> Option<std::ffi::OsString> {
     std::env::var_os(key).filter(|v| !v.is_empty())
 }
@@ -32,6 +34,7 @@ fn configured(key: &str) -> Option<std::ffi::OsString> {
 /// Read once per notification for every platform. Unreadable settings
 /// keep message content private and the process running.
 pub struct Desktop {
+    pub notifications: bool,
     pub preview: bool,
     pub badge: bool,
     pub background: bool,
@@ -46,6 +49,7 @@ impl Home {
                 .is_some_and(|doc| doc.get(k).is_none_or(|v| v.as_bool() == Some(true)))
         };
         Desktop {
+            notifications: enabled("notifications"),
             preview: enabled("notification_preview"),
             badge: enabled("unread_badge"),
             show_tray: enabled("show_tray"),
@@ -522,6 +526,7 @@ impl Home {
         {
             "corpus" => Some(InterfaceLanguage::Corpus),
             "en" => Some(InterfaceLanguage::English),
+            "zh" => Some(InterfaceLanguage::Chinese),
             _ => None,
         }
     }
@@ -532,6 +537,7 @@ impl Home {
             match language {
                 InterfaceLanguage::Corpus => "corpus",
                 InterfaceLanguage::English => "en",
+                InterfaceLanguage::Chinese => "zh",
             },
         )
     }
@@ -550,6 +556,7 @@ impl Home {
     pub fn set_auto_update_check(&self, auto: bool) -> io::Result<()> {
         config_file::set(&self.root, "update_check", &auto)
     }
+
     pub fn network(&self) -> NetworkSetting {
         config_file::get(&self.root, "network")
             .ok()

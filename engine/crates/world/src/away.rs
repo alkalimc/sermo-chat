@@ -75,14 +75,14 @@ pub fn end(conn: &Connection, now: Now, params: &Params) -> Result<Option<Vec<St
     let Some(since) = since(conn)? else {
         return Ok(None);
     };
-    let quiet = settings::quiet_hours(conn, &params.seed)?;
+    let quiet = &params.seed.quiet_hours;
     let mut spent: Spent = settings::get(conn, SPENT)?.unwrap_or_default();
     if spent.day != day_key(now) {
         spent = Spent::default();
     }
     spent.day = day_key(now);
     let pace = params.pacing.get(settings::intensity(conn)?);
-    let visits = Slots::new(quiet.as_ref(), now, pace.daily_total, 0);
+    let visits = Slots::new(Some(quiet), now, pace.daily_total, 0);
     let active_since = since.max(now.usage_boundary(0) - 1);
     spent.slots += visits.passed_since(now, active_since);
     if let Some(end) = visits.part_spent_since(now, active_since) {

@@ -53,10 +53,22 @@ pub fn connect(
     transport: Option<Arc<dyn Transport>>,
     network: &NetworkSetting,
 ) -> ApiResult<Services> {
+    connect_with_logs(transport, network, None)
+}
+
+/// Only the runtime supplies a diagnostics destination. Isolated callers stay silent.
+pub fn connect_with_logs(
+    transport: Option<Arc<dyn Transport>>,
+    network: &NetworkSetting,
+    logs: Option<std::path::PathBuf>,
+) -> ApiResult<Services> {
     let keys = Arc::new(Keys(keychain::Cached::new(keychain::System)));
     let net = match transport {
         Some(t) => Net::External(t),
-        None => Net::Http(Arc::new(http_for(network, &keys)?), keys.clone()),
+        None => Net::Http(
+            Arc::new(http_for(network, &keys)?.with_logs(logs)),
+            keys.clone(),
+        ),
     };
     Ok(Services::assemble(net, keys))
 }

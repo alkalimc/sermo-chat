@@ -97,7 +97,7 @@ async fn the_owners_boilerplate_replies_are_retried_and_a_server_room_is_not() {
 
 #[tokio::test]
 async fn the_corpus_rules_apply_in_its_own_language() {
-    // The test corpus lists the search engine's name and "scholar" as `boilerplate.any`.
+    // The built-in Chinese catalog supplies the boilerplate rules.
     let e = env_cjk(WireApi::Chat);
     let ch = direct(&e, "ann");
     let brand = "\u{6211}\u{53bb}\u{8c37}\u{6b4c}\u{67e5}\u{4e86}\u{4e00}\u{4e0b}\u{3002}";
@@ -192,7 +192,16 @@ async fn a_call_that_never_answers_ends_the_turn_as_timed_out() {
         "{shown}"
     );
     assert_eq!(replies(&e, ch), ["hello"]);
-    assert!(diagnostics(&e).contains(r#""event":"timed_out""#));
+    let logs = diagnostics(&e);
+    assert!(!logs.contains("hello") && !logs.contains("never seen"));
+    let attempt = logs
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .find(|row| row["operation"] == "model_request" && row["event"] == "timed_out")
+        .expect("failed attempts must have separate timings");
+    for key in ["messages", "turn", "elapsed_ms", "calls"] {
+        assert!(attempt[key].is_number(), "{key}");
+    }
     assert_eq!(meter(&e), 1);
     // The message is kept and a send again works.
     e.fake.push([say(PLAIN)]);

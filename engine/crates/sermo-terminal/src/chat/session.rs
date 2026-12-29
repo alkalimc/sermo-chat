@@ -2617,13 +2617,14 @@ impl Session {
         groups.join("\n\n")
     }
 
-    /// `/lang`: the words of the interface, the corpus's language or English. Applies at
+    /// `/lang`: the words of the interface, automatic, Chinese or English. Applies at
     /// once; the home keeps it for the app too.
     async fn lang(&self, arg: Option<&str>) {
         let chosen = match arg.map(|a| a.trim().to_lowercase()).as_deref() {
             None => None,
             Some("en" | "english") => Some(InterfaceLanguage::English),
             Some("corpus") => Some(InterfaceLanguage::Corpus),
+            Some("zh" | "chinese") => Some(InterfaceLanguage::Chinese),
             Some(_) => return self.term.line(&self.msg("cli.usage.lang")),
         };
         if let Some(language) = chosen {
@@ -2640,6 +2641,7 @@ impl Session {
         let name = match current {
             InterfaceLanguage::Corpus => self.names.word("lang.corpus", "corpus language"),
             InterfaceLanguage::English => "English".to_owned(),
+            InterfaceLanguage::Chinese => "简体中文".to_owned(),
         };
         self.term.note(&self.names.say(
             if chosen.is_some() {
@@ -2721,43 +2723,34 @@ impl Session {
     }
 
     async fn quiet(&self, arg: Option<&str>) {
-        let settings = match self.engine.settings().await {
+        let mut hours = match self.engine.quiet_hours().await {
             Ok(s) => s,
             Err(e) => return self.fail(&e),
         };
-        let mut quiet = match arg.map(|a| a.trim().to_lowercase()).as_deref() {
-            None => settings.quiet_hours.clone(),
-            Some("off") => None,
-            Some("on") => Some(
-                settings
-                    .quiet_hours
-                    .clone()
-                    .unwrap_or_else(|| self.engine.default_quiet_hours()),
-            ),
-            Some(range) => match range.split_once('-') {
-                Some((from, to)) => Some(QuietHours {
-                    from: from.trim().into(),
-                    to: to.trim().into(),
-                }),
-                None => return self.term.line(&self.msg("cli.usage.quiet")),
-            },
-        };
-        if arg.is_some() {
-            let next = Settings {
-                quiet_hours: quiet.clone(),
-                ..settings
+        if let Some(arg) = arg {
+            match arg.trim().to_lowercase().as_str() {
+                "off" => hours.enabled = false,
+                "on" => hours.enabled = true,
+                range => match range.split_once('-') {
+                    Some((from, to)) => {
+                        hours = QuietHours {
+                            enabled: true,
+                            from: from.trim().into(),
+                            to: to.trim().into(),
+                        }
+                    }
+                    None => return self.term.line(&self.msg("cli.usage.quiet")),
+                },
+            }
+            hours = match self.engine.set_quiet_hours(hours).await {
+                Ok(stored) => stored,
+                Err(api::ApiError::Invalid { .. }) => {
+                    return self.term.line(&self.msg("cli.quiet.invalid"));
+                }
+                Err(e) => return self.fail(&e),
             };
-            if let Err(e) = self.engine.update_settings(next).await {
-                return match e {
-                    api::ApiError::Invalid { .. } => self.term.line(&self.msg("cli.quiet.invalid")),
-                    e => self.fail(&e),
-                };
-            }
-            // Shown as stored, in `HH:MM`, not as typed.
-            if let (Ok(stored), Some(_)) = (self.engine.settings().await, &quiet) {
-                quiet = stored.quiet_hours;
-            }
         }
+        let quiet = hours.enabled.then_some(hours);
         self.term.note(&match quiet {
             Some(q) => self
                 .names

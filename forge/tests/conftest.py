@@ -23,7 +23,10 @@ from sermo_forge.config import Paths  # noqa: E402
 from sermo_forge.pack import load_pack  # noqa: E402
 
 @pytest.fixture
-def pack():
+def pack(monkeypatch):
+    # Keep CLI refreshes on the same root as this fixture, even when the
+    # developer's shell points Forge at a real adapter checkout.
+    monkeypatch.setenv("SERMO_PACKS", str(HERE / "toypack"))
     return load_pack("toy")
 
 

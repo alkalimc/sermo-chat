@@ -118,13 +118,22 @@ impl Names {
         self.corpus.as_ref()
     }
 
-    /// The corpus's wording for `key`, else `default`.
+    fn lookup(&self, key: &str) -> Option<String> {
+        let words = self.wording.read().unwrap_or_else(|e| e.into_inner());
+        super::text::lookup(&words, key).map(|text| {
+            if text.contains("{person}") {
+                text.replace(
+                    "{person}",
+                    super::text::lookup(&words, "person.noun").unwrap_or("person"),
+                )
+            } else {
+                text.to_owned()
+            }
+        })
+    }
+
     pub fn word(&self, key: &str, default: &str) -> String {
-        self.wording
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(key)
-            .map_or_else(|| default.to_owned(), Clone::clone)
+        self.lookup(key).unwrap_or_else(|| default.to_owned())
     }
 
     /// [`Self::word`] with its `{field}`s filled.
@@ -137,8 +146,7 @@ impl Names {
         fill(self.text(key), vars)
     }
 
-    /// One of the terminal's own sentences: the corpus's wording for `key`, else the
-    /// English default in [`super::text`]. `{host}` is the corpus's name for the host.
+    /// A terminal catalog sentence with the active world's host name.
     pub fn text(&self, key: &str) -> String {
         self.word(key, super::text::default(key))
             .replace("{host}", &self.host())
@@ -178,7 +186,7 @@ impl Names {
         }
     }
 
-    /// The status line for a running turn, in the corpus's wording when it has one.
+    /// The status line for a running turn in the selected language.
     pub fn working(&self, who: &str, what: Working) -> String {
         let (key, default) = match what {
             Working::Typing => ("typing.writing", "{name} is typing..."),
@@ -311,13 +319,8 @@ impl Names {
         match e {
             ApiError::Invalid { field } => {
                 let key = format!("error.invalid.{field}");
-                match self
-                    .wording
-                    .read()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .get(&key)
-                {
-                    Some(text) => text.clone(),
+                match self.lookup(&key) {
+                    Some(text) => text,
                     None => self.word_with("error.invalid", &e.to_string(), &[("field", field)]),
                 }
             }

@@ -230,12 +230,7 @@ async fn unlock_at_start(
         .ok()
         .map(|w| w.entries)
         .unwrap_or_default();
-    let word = |key| {
-        entries
-            .get(key)
-            .map(String::as_str)
-            .unwrap_or_else(|| text::default(key))
-    };
+    let word = |key| text::lookup(&entries, key).unwrap_or_else(|| text::default(key));
     let prompt = word("cli.password.for").replace("{name}", &name);
     for _ in 0..3 {
         let Some(password) = read(&prompt) else {

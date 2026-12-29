@@ -66,6 +66,10 @@ impl Edit {
             doc,
         })
     }
+    pub fn contains_key(&self, key: &str) -> bool {
+        self.doc.contains_key(key)
+    }
+
     pub fn original(&self) -> Option<&str> {
         self.original.as_deref()
     }

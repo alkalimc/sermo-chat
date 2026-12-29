@@ -2261,10 +2261,14 @@ impl Agent {
     /// and what fell due meanwhile is said once in one fixed line of the host's, with no
     /// model call. Returns whether it was on.
     pub fn end_away(&self, by_message: bool) -> Result<bool> {
+        if !self.away()? {
+            return Ok(false);
+        }
+        let schedule = self.scheduling()?;
         let said = {
             let conn = self.db();
             let now = self.now();
-            world::atomic(&conn, |c| world::away::end(c, now, &self.config.world))?
+            world::atomic(&conn, |c| world::away::end(c, now, &schedule))?
         };
         let Some(said) = said else { return Ok(false) };
         if !said.is_empty() {
@@ -2328,18 +2332,11 @@ impl Agent {
         let words = self.words_hits(now)?;
         let birthdays = self.birthdays()?;
         let topic = TopicHits { agent: self };
+        let schedule = self.scheduling()?;
         let planned = {
             let conn = self.db();
             let tier = settings::intensity(&conn)?;
-            world::presence::on_presence(
-                &conn,
-                now,
-                tier,
-                &self.config.world,
-                &birthdays,
-                &words,
-                &topic,
-            )?
+            world::presence::on_presence(&conn, now, tier, &schedule, &birthdays, &words, &topic)?
         };
         let has_endpoint = self.chat().is_ok();
         let mut out = PresenceOutcome {
@@ -2403,11 +2400,8 @@ impl Agent {
                 .collect()
         };
         for f in due {
-            let held = {
-                let conn = self.db();
-                settings::quiet_hours(&conn, &self.config.world.seed)?
-                    .is_some_and(|q| world::clock::in_quiet_hours(&q, now))
-            };
+            let now = self.now();
+            let held = world::clock::in_quiet_hours(&self.scheduling()?.seed.quiet_hours, now);
             if held || !self.decide(CallKind::HostLine)?.allowed() {
                 return Ok(());
             }
@@ -2473,6 +2467,14 @@ impl Agent {
     /// Event seeds outside presence (a plan fell due):
     /// at most one opening, within every limit.
     pub async fn on_event(&self) -> Result<Option<(PersonId, ChannelId)>> {
+        let schedule = self.scheduling()?;
+        self.plan_event(&schedule.seed).await
+    }
+
+    async fn plan_event(
+        &self,
+        seed: &world::params::Seed,
+    ) -> Result<Option<(PersonId, ChannelId)>> {
         let _plan = self.planner.lock().await;
         if self.chat().is_err() {
             return Ok(None);
@@ -2485,7 +2487,7 @@ impl Agent {
             let status = quota::status(&conn, tier, now, &self.config.world.quota)?;
             let pace = self.config.world.pacing.get(tier);
             let limits = seed::Limits {
-                seed: &self.config.world.seed,
+                seed,
                 pace: &pace,
                 session: &self.config.world.session,
                 quota: &status,
@@ -2547,9 +2549,11 @@ impl Agent {
             }
         }
         self.host_reminders().await?;
-        let mut opened = self.on_event().await?;
+        // Both passes of this tick use one snapshot, after any slow wrap-ups.
+        let schedule = self.scheduling()?;
+        let mut opened = self.plan_event(&schedule.seed).await?;
         if present && self.chat().is_ok() && opened.is_none() {
-            opened = self.on_daily().await?;
+            opened = self.plan_daily(&schedule.seed).await?;
         }
         if !ended.is_empty() {
             self.changed(vec![WorldChange::Digest]);
@@ -2561,6 +2565,14 @@ impl Agent {
     /// conversation: at most one opening, planned at most every `interval_min` of the tier
     /// minutes, within every limit.
     pub async fn on_daily(&self) -> Result<Option<(PersonId, ChannelId)>> {
+        let schedule = self.scheduling()?;
+        self.plan_daily(&schedule.seed).await
+    }
+
+    async fn plan_daily(
+        &self,
+        seed: &world::params::Seed,
+    ) -> Result<Option<(PersonId, ChannelId)>> {
         let _plan = self.planner.lock().await;
         if self.chat().is_err() {
             return Ok(None);
@@ -2573,8 +2585,7 @@ impl Agent {
             let status = quota::status(&conn, tier, now, &self.config.world.quota)?;
             status.band != Band::Open
                 || world::away::is_away(&conn)?
-                || settings::quiet_hours(&conn, &self.config.world.seed)?
-                    .is_some_and(|q| world::clock::in_quiet_hours(&q, now))
+                || world::clock::in_quiet_hours(&seed.quiet_hours, now)
                 || seed::in_conversation(&conn, now.ms, &self.config.world.session)?
         };
         if held {
@@ -2598,7 +2609,7 @@ impl Agent {
             let status = quota::status(&conn, tier, now, &self.config.world.quota)?;
             let pace = self.config.world.pacing.get(tier);
             let limits = seed::Limits {
-                seed: &self.config.world.seed,
+                seed,
                 pace: &pace,
                 session: &self.config.world.session,
                 quota: &status,
@@ -2775,7 +2786,9 @@ impl Agent {
         let Some(msg) = turn.message else {
             return none(false);
         };
-        if settings::notifications(&self.db())? {
+        // Delivery is a device decision owned by the runtime. The world only
+        // announces the opening after the message has committed.
+        {
             let text = message::get(&self.db(), msg)?.text;
             self.emit(Event::Notification(Notification {
                 person: view::person_id(&o.person),

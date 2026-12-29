@@ -50,7 +50,7 @@ fn audience(kind: LogKind) -> Audience {
 /// Allocated before prompt assembly. A tool call can precede the first message row.
 #[derive(Clone, Copy)]
 pub(crate) struct TurnTag {
-    id: u64,
+    pub(crate) id: u64,
     pub delta: u64,
 }
 

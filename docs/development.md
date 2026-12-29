@@ -185,13 +185,23 @@ SERMO_UPDATE_BINDINGS=1 cargo test --locked --manifest-path engine/Cargo.toml -p
 git -C frontend diff -- ui/src/api/gen.ts
 ```
 
-For intentional tool or wording changes regenerate the tool snapshot first, then the wording list, which also reads the snapshot.
+The API owns `engine/crates/api/src/content.json`. Its field groups control what the reader accepts from a corpus. Forge uses a packaged copy and the desktop uses a smaller projection. Terminal builds embed just the shared Chinese labels they use. The product tests compare these projections and check the catalogs against desktop keys, CLI keys, harness templates and tool schemas. Update the source catalogs before regenerating the projections. After a tool change, regenerate the tool snapshot first.
 
 ```sh
 UPDATE_SNAPSHOTS=1 cargo test --locked --manifest-path engine/Cargo.toml -p model --test tools
 (cd forge && UPDATE_SNAPSHOTS=1 .venv/bin/python -m pytest -q tests/test_wording_keys.py)
-git diff -- engine/crates/api/tests/tools.snapshot.json forge/src/sermo_forge/wording_keys.txt
+git diff -- engine/crates/api/tests/tools.snapshot.json forge/src/sermo_forge/content.json frontend/ui/src/config/content.json engine/crates/sermo-terminal/src/chat/shared.zh.json
 ```
+
+## Compatibility and setting ownership
+
+The reader enforces three distinct contracts.
+
+- SQLite `user_version` identifies the structural layout. Changing it requires a migration step. The current layout is 11.
+- `save_meta.requires_app` and `required_features` declare what a reader must support. New saves have a lower bound with no upper app limit. `app_version` records the last successful open. A save's `data_revision` is independent of that version. Missing means revision 1. Normal opens preserve this field, including unknown higher additive revisions. Raise `MIN_READABLE_REVISION` in `world::meta` only when the client must retire an older data contract. Keep `NEW_SAVE_REVISION` at least as high. Provide a conversion path when retiring existing data.
+- The folio format and chat requirements are separate. `chat_versions.app` gates chat. Saved pack identity and both declared pack ranges guard interchange. A changed fingerprint can prompt a review without changing the save layout.
+
+The profile API carries world identity. Intensity, away state and per-channel mutes are world state. `quiet_hours` and `notifications` are home preferences. The world rejects writes to these retired setting keys. The runtime supplies the current schedule when planning visits and reminders, and rechecks channel eligibility at delivery. The old startup save can supply missing settings during upgrade. Portable copies discard the two legacy keys. Keep new global switches on checked device commands and pass only the values needed by the scheduler.
 
 ## Local usage and data
 
@@ -199,7 +209,7 @@ The meter records completed calls. Character conversations, automatic visits, gr
 
 **TODO(calibration)** Re-measure representative character and host traffic after prompt assembly, retrieval and tool loops settle. The temporary `Quota::call_points` baseline is 3,000 raw tokens per request, giving 60,000 / 120,000 / 240,000 tokens per hour. Count uncached input, cached input and output once each. Sum before dividing. A request with unknown usage consumes one request equivalent without inventing token counts. Keep the 80 requests/hour High setting independent of this calibration.
 
-Local diagnostics use typed events and two rotating 512 KiB files. Collect versions, feature settings and module status through the report allowlist. Keep messages, prompts, server responses, credentials, URLs, save names, file paths and plugin stderr out of those records. The logging preference applies across saves. Clearing the logs is separate from disabling future writes.
+Local diagnostics use typed events and two rotating 512 KiB files. A turn number links model attempts, including retries, pre-stream errors and cancellations. Timings distinguish the first stream event, first visible text and total duration. HTTP records describe the selected routing policy and response headers. A system policy may bypass the proxy for a particular host. Successful fast reads of public assets are omitted. Collect versions, feature settings and module status through the report allowlist. Keep messages, prompts, server responses, credentials, URLs, save names, file paths and plugin stderr out of those records. The logging preference applies across saves. Clearing the logs is separate from disabling future writes.
 
 The media cache uses at most the configured budget and 5% of available space including reclaimable cache after a 512 MiB reserve. Eviction only targets managed cache entries. Save compatibility follows the schema version and the required database objects. Compatible extra fields with defaults or nullable fields and extension tables can share the current version. Breaking changes need an explicit migration.
 
@@ -243,7 +253,7 @@ Open the app from the desktop, then run the executable inside the installed app 
 
 Launch the built app in Finder and check the Sermo icon in the menu bar. Left-click it to restore the window. Right-click it to open the menu. Close the window, then repeat both checks. If macOS hides the item, the Dock should still offer a way to reopen Sermo. Check **System Settings → Menu Bar** for the app that launched Sermo as well as Sermo itself. A terminal or editor launch can have a different menu bar permission from a Finder launch.
 
-Switch between the corpus language and English. Check the tray labels and the unread tooltip. Open the paperclip and check the panel title, sidebar, Open and Cancel. Try canceling a replacement and confirm that both the first picture and the caption remain. The app declares its localizations in `engine/bins/sermo/Info.plist`. When AppKit's launch language differs, the picker runs in a separate process with its own language argument.
+Switch between automatic language selection, English and Simplified Chinese. Check the tray labels and the unread tooltip. Open the paperclip and check the panel title, sidebar, Open and Cancel. Try canceling a replacement and confirm that both the first picture and the caption remain. The app declares its localizations in `engine/bins/sermo/Info.plist`. When AppKit's launch language differs, the picker runs in a separate process with its own language argument.
 
 Set `SERMO_TRAY_TEST=1` for a debug build to print the status item position, window visibility and translated menu labels to standard error. Check the position again when closing the window, after macOS has placed the icon.
 

@@ -259,9 +259,9 @@ fn setup(conn: &mut Connection) -> Result<()> {
             let tx = conn.transaction()?;
             tx.execute_batch(SCHEMA)?;
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+            meta::initialize(&tx)?;
             tx.commit()?;
-            // A save made by this build says so; the pack is added when a corpus opens it.
-            meta::write(conn, meta::APP_VERSION, None)
+            Ok(())
         }
         found if found > SCHEMA_VERSION => Err(Error::TooNew {
             found,

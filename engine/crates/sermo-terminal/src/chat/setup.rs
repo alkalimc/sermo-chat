@@ -346,6 +346,7 @@ pub async fn first_run(engine: &Engine, names: &Names, ask: &mut dyn Ask) {
             .map(str::trim)
         {
             Some("2" | "en" | "english") => InterfaceLanguage::English,
+            Some("3" | "zh" | "chinese") => InterfaceLanguage::Chinese,
             _ => InterfaceLanguage::Corpus,
         };
         let reloaded = async {

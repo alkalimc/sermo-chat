@@ -35,6 +35,9 @@ use crate::request::{self, Call, Image};
 use crate::text::Names;
 use prompt::guard::{self, Guard, Verdict};
 
+mod measurement;
+use measurement::{Attempt, classify};
+
 /// Most citations a reply keeps, as the model is told.
 const CITES_MAX: usize = 3;
 
@@ -1267,10 +1270,12 @@ impl Agent {
                 first_by
             };
             turn.attempts = turn.attempts.saturating_add(1);
+            let mut attempt = Attempt::new(self, turn, started, &req, compacted);
             let mut events = match tokio::time::timeout_at(open_by, ep.stream(&req)).await {
                 Ok(Ok(events)) => events,
                 Ok(Err(e)) => {
                     let error = self.attachment_refusal(e, sent_picture, sent_document, &model_key);
+                    attempt.row.event = classify(&error);
                     // No response or tool side effect has been emitted yet.
                     if !size_retry
                         && !wrapup
@@ -1288,6 +1293,7 @@ impl Agent {
                     return Err(error);
                 }
                 Err(_) => {
+                    attempt.row.event = diag::Event::TimedOut;
                     self.record_usage(
                         turn,
                         seg,
@@ -1300,7 +1306,7 @@ impl Agent {
                 }
             };
             let mut began = !req.streams_deltas();
-            let mut first_text_ms = None;
+
             let mut done = None;
             let mut failure = None;
             // Text that may still turn out to be a canned refusal is held back, so a
@@ -1335,10 +1341,14 @@ impl Agent {
                     }
                 };
                 began = true;
-                if first_text_ms.is_none()
+                attempt
+                    .row
+                    .first_event_ms
+                    .get_or_insert_with(|| started.elapsed().as_millis() as u64);
+                if attempt.row.first_text_ms.is_none()
                     && matches!(&event, Ok(LlmEvent::TextDelta(s)) if !s.is_empty())
                 {
-                    first_text_ms = Some(started.elapsed().as_millis() as u64);
+                    attempt.row.first_text_ms = Some(started.elapsed().as_millis() as u64);
                 }
                 match event {
                     Ok(LlmEvent::TextDelta(delta))
@@ -1379,6 +1389,7 @@ impl Agent {
             let reply = match (failure, done) {
                 (None, Some(r)) => r,
                 (failure, _) => {
+                    attempt.row.event = failure.as_ref().map_or(diag::Event::StreamEnded, classify);
                     // Nothing reached the log; a message row with no text yet goes too.
                     if turn.text.is_empty() {
                         turn.discard_draft(&self.db())?;
@@ -1394,23 +1405,7 @@ impl Agent {
                     .unwrap_or_else(|e| e.into_inner())
                     .remove(&model_key);
             }
-            // Transport timing is per request (including each tool round).
-            // Never include the text, model IDs, tool names, arguments or routing keys.
-            let mut record = self.turn_record(turn, diag::Event::Completed);
-            record.operation = Some(diag::Operation::ModelRequest);
-            record.elapsed_ms = Some(started.elapsed().as_millis() as u64);
-            record.first_text_ms = first_text_ms;
-            let usage = reply.usage;
-            let input = usage
-                .uncached_in
-                .saturating_add(usage.cached_in)
-                .saturating_add(usage.cache_write_in);
-            if input > 0 || usage.output > 0 {
-                record.input_tokens = Some(input);
-                record.cache_read_tokens = Some(usage.cached_in);
-                record.output_tokens = Some(usage.output);
-            }
-            diag::record(&self.config.logs, record);
+            attempt.complete(&reply);
             // Validate the whole envelope before streaming any of its bytes.
             let mut reply = reply;
             let valid = turn.wrapup || mode.decode(&mut reply, &shape.tools, items.len(), last);
@@ -1523,6 +1518,7 @@ impl Agent {
             Shape::Wrapup => diag::Area::Wrapup,
         };
         let mut row = diag::Record::new(self.now().ms, area, event);
+        row.turn = Some(turn.tag.id);
         row.calls = Some(turn.attempts);
         row.elapsed_ms = Some(
             turn.started
@@ -1865,16 +1861,7 @@ impl Agent {
             Err(e) => {
                 // A refusal already left its own line, with the words.
                 if !matches!(e, Error::Refused | Error::TimedOut { .. }) && !turn.wrapup {
-                    let event = match e {
-                        Error::RateLimited { .. } => diag::Event::RateLimited,
-                        Error::DocumentRejected => diag::Event::UnsupportedDocument,
-                        Error::ImageRejected { .. } => diag::Event::UnsupportedImage,
-                        Error::Endpoint { detail } if context_exceeded(detail) => {
-                            diag::Event::ContextExceeded
-                        }
-                        Error::Endpoint { .. } => diag::Event::Endpoint,
-                        _ => diag::Event::Failed,
-                    };
+                    let event = classify(e);
                     self.diagnose(turn, event, None);
                 }
                 ActivityState::Failed { reason: failure(e) }

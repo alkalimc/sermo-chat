@@ -1,8 +1,9 @@
 //! Shared HTTP transport with one direct client for local services.
 
+use diagnostics::{Area, Event, Operation, Record, Route};
 use std::fmt;
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime};
 
 use async_trait::async_trait;
 use futures::StreamExt;
@@ -57,7 +58,8 @@ impl fmt::Debug for Proxy {
 #[derive(Clone)]
 pub struct Http {
     /// Behind a lock so a change of network applies to every clone at once.
-    client: Arc<RwLock<reqwest::Client>>,
+    client: Arc<RwLock<(reqwest::Client, Route)>>,
+    logs: Option<std::path::PathBuf>,
     /// For addresses on this computer (a local model server). No proxy can reach this
     /// machine's loopback, and the system proxy's own exclusion list is not read, so these
     /// always go direct whatever the network choice.
@@ -71,7 +73,7 @@ impl fmt::Debug for Http {
 }
 
 /// The client for a network choice.
-fn build(network: &Network) -> Result<reqwest::Client> {
+fn build(network: &Network) -> Result<(reqwest::Client, Route)> {
     let builder = reqwest::Client::builder()
         // Sites that serve public files (avatars) expect a client that names itself.
         .user_agent(concat!(
@@ -86,11 +88,11 @@ fn build(network: &Network) -> Result<reqwest::Client> {
         // Between chunks, not for the whole call: a thinking model can be silent for
         // minutes before its first byte.
         .read_timeout(Duration::from_secs(600));
-    let builder = match network {
+    let (builder, route) = match network {
         // A client picks up the proxy environment variables on its own; asking for no
         // proxy is what turns that off.
-        Network::Direct => builder.no_proxy(),
-        Network::System => builder,
+        Network::Direct => (builder.no_proxy(), Route::Direct),
+        Network::System => (builder, Route::System),
         Network::Manual(p) => {
             // The message never carries the address: it may hold a login.
             let bad = |_| Error::Invalid("the proxy address is not valid".into());
@@ -105,11 +107,12 @@ fn build(network: &Network) -> Result<reqwest::Client> {
             );
             // Adding a proxy also turns the system's off, so the exclusion list means
             // "go direct" and not "go to the system proxy".
-            builder.proxy(proxy)
+            (builder.proxy(proxy), Route::Manual)
         }
     };
     builder
         .build()
+        .map(|c| (c, route))
         .map_err(|e| Error::Transport(e.without_url().to_string()))
 }
 
@@ -122,7 +125,8 @@ impl Http {
     pub(crate) fn with_network(network: &Network) -> Result<Self> {
         Ok(Self {
             client: Arc::new(RwLock::new(build(network)?)),
-            local: build(&Network::Direct)?,
+            logs: None,
+            local: build(&Network::Direct)?.0,
         })
     }
 
@@ -132,19 +136,77 @@ impl Http {
         Ok(())
     }
 
-    fn client(&self) -> reqwest::Client {
-        self.client
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+    pub(crate) fn with_logs(mut self, logs: Option<std::path::PathBuf>) -> Self {
+        self.logs = logs;
+        self
     }
 
-    fn client_for(&self, url: &reqwest::Url) -> reqwest::Client {
+    fn client_for(&self, url: &reqwest::Url) -> (reqwest::Client, Route) {
         if is_local(url) {
-            self.local.clone()
+            (self.local.clone(), Route::Loopback)
         } else {
-            self.client()
+            self.client
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
         }
+    }
+
+    // A response (even 401, 404 or 405) establishes connectivity. Never send
+    // credentials, a gateway path or query, or follow a redirect for a probe.
+    pub(crate) async fn reachable(&self, base_url: &str) -> bool {
+        let Some(url) = http_url(base_url) else {
+            return false;
+        };
+        let Ok(origin) = reqwest::Url::parse(&url.origin().ascii_serialization()) else {
+            return false;
+        };
+        let (client, route) = self.client_for(&origin);
+        let probe = client.head(origin).timeout(Duration::from_secs(4));
+        self.headers(probe, route, Operation::HttpProbe)
+            .await
+            .is_ok_and(|r| r.status().as_u16() != 407)
+    }
+
+    async fn headers(
+        &self,
+        request: reqwest::RequestBuilder,
+        route: Route,
+        op: Operation,
+    ) -> Result<reqwest::Response> {
+        let started = Instant::now();
+        let result = request.send().await;
+        if let Some(dir) = &self.logs {
+            let status = result.as_ref().ok().map(|r| r.status().as_u16());
+            let elapsed = started.elapsed().as_millis() as u64;
+            // Skip fast cache fills so avatars cannot displace a failing turn.
+            if !matches!(op, Operation::HttpGet)
+                || elapsed >= 500
+                || !matches!(status, Some(200..=399))
+            {
+                let event = match &result {
+                    Err(e) if e.is_timeout() => Event::TimedOut,
+                    Err(e) if e.is_connect() => Event::ConnectFailed,
+                    Err(_) => Event::HeadersFailed,
+                    Ok(_) if status == Some(429) => Event::RateLimited,
+                    Ok(_) if matches!(op, Operation::HttpProbe) && status != Some(407) => {
+                        Event::Completed
+                    }
+                    Ok(_) if matches!(status, Some(400..)) => Event::Endpoint,
+                    Ok(_) => Event::Completed,
+                };
+                let at = SystemTime::now()
+                    .duration_since(SystemTime::UNIX_EPOCH)
+                    .unwrap_or_default();
+                let mut row = Record::new(at.as_millis() as i64, Area::Endpoint, event);
+                row.operation = Some(op);
+                row.route = Some(route);
+                row.http_status = status;
+                row.elapsed_ms = Some(elapsed);
+                diagnostics::record(dir, row);
+            }
+        }
+        result.map_err(transport_error)
     }
 
     async fn start(&self, req: HttpRequest) -> Result<reqwest::Response> {
@@ -154,7 +216,11 @@ impl Http {
             && req.headers.is_empty()
             && url.username().is_empty()
             && url.password().is_none();
-        let client = self.client_for(&url);
+        let (client, route) = self.client_for(&url);
+        let op = match req.method {
+            Method::Get => Operation::HttpGet,
+            Method::Post => Operation::HttpPost,
+        };
         let mut request = match req.method {
             Method::Get => client.get(url),
             Method::Post => client.post(url).body(req.body),
@@ -168,7 +234,7 @@ impl Http {
             value.set_sensitive(true);
             request = request.header(name, value);
         }
-        let mut response = request.send().await.map_err(transport_error)?;
+        let mut response = self.headers(request, route, op).await?;
         if !public {
             return Ok(response);
         }
@@ -177,12 +243,10 @@ impl Http {
                 return Ok(response);
             };
             // Resolve proxy bypass for each hop. No headers are copied across.
+            let (client, route) = self.client_for(&url);
             response = self
-                .client_for(&url)
-                .get(url)
-                .send()
-                .await
-                .map_err(transport_error)?;
+                .headers(client.get(url), route, Operation::HttpGet)
+                .await?;
         }
         if redirect_target(&response)?.is_some() {
             return Err(Error::Invalid("too many HTTP redirects".into()));
@@ -299,11 +363,6 @@ fn host(url: &reqwest::Url) -> Option<&str> {
             .trim_start_matches('[')
             .trim_end_matches(']'),
     )
-}
-
-pub(crate) fn host_port(url: &str) -> Option<(String, u16)> {
-    let parsed = http_url(url)?;
-    Some((host(&parsed)?.to_owned(), parsed.port_or_known_default()?))
 }
 
 #[cfg(test)]
@@ -545,25 +604,111 @@ mod tests {
         never.abort();
     }
 
+    // Use a child process so proxy variables cannot race other tests.
     #[test]
-    fn probe_parses_default_and_explicit_ports_for_both_ip_families() {
-        for (url, host, port) in [
-            ("http://[::1]/v1", "::1", 80),
-            ("https://[2001:db8::2]", "2001:db8::2", 443),
-            ("http://[::1]:8080?x=1", "::1", 8080),
-            ("HTTP://LOCALHOST:123/test", "localhost", 123),
-            ("https://user:pw@EXAMPLE.NET/v1", "example.net", 443),
-        ] {
-            assert_eq!(host_port(url), Some((host.into(), port)), "{url}");
+    fn system_proxy_is_shared_by_probes_and_requests() {
+        const CHILD: &str = "SERMO_TEST_PROXY_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let dir = std::env::temp_dir()
+                        .join(format!("sermo-test-proxy-{}", std::process::id()))
+                        .join("logs");
+                    std::fs::create_dir(dir.parent().unwrap()).unwrap();
+                    let http = Http::new().unwrap().with_logs(Some(dir.clone()));
+                    assert!(
+                        http.reachable(
+                            "http://user:secret@unresolved.invalid:8080/private?key=hidden"
+                        )
+                        .await
+                    );
+                    assert_eq!(
+                        http.send(get("http://unresolved.invalid/models".into()))
+                            .await
+                            .unwrap()
+                            .status,
+                        200
+                    );
+                    assert!(!http.reachable("http://unresolved.invalid/v1").await);
+                    let rows = diagnostics::recent(&dir);
+                    assert_eq!(rows.len(), 2);
+                    assert!(matches!(rows[0].route, Some(Route::System)));
+                    assert_eq!(rows[0].http_status, Some(407));
+                    assert!(matches!(rows[0].event, Event::Endpoint));
+                    assert_eq!(rows[1].http_status, Some(405));
+                    let raw = std::fs::read_to_string(dir.join("events.jsonl")).unwrap();
+                    for private in ["secret", "hidden", "unresolved", "private"] {
+                        assert!(!raw.contains(private));
+                    }
+                    std::fs::remove_dir_all(dir.parent().unwrap()).unwrap();
+                    http.set_network(&Network::Direct).unwrap();
+                    assert!(matches!(
+                        http.client_for(&http_url("http://unresolved.invalid").unwrap())
+                            .1,
+                        Route::Direct
+                    ));
+                });
+            return;
         }
-        for bad in [
-            "http://[::1",
-            "https://host:99999",
-            "ftp://host",
-            "not a url",
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy = format!("http://{}", server.local_addr().unwrap());
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        for key in [
+            "no_proxy",
+            "NO_PROXY",
+            "all_proxy",
+            "ALL_PROXY",
+            "REQUEST_METHOD",
         ] {
-            assert!(host_port(bad).is_none(), "{bad}");
+            child.env_remove(key);
         }
+        let proxy_task = std::thread::spawn(move || {
+            use std::io::{BufRead, BufReader, Write};
+            for (request, status) in [
+                (
+                    "HEAD http://unresolved.invalid:8080/ ",
+                    "405 Method Not Allowed",
+                ),
+                ("GET http://unresolved.invalid/models ", "200 OK"),
+                (
+                    "HEAD http://unresolved.invalid/ ",
+                    "407 Proxy Authentication Required",
+                ),
+            ] {
+                let (mut conn, _) = server.accept().unwrap();
+                conn.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let mut reader = BufReader::new(&conn);
+                let mut raw = String::new();
+                while !raw.ends_with("\r\n\r\n") {
+                    assert!(reader.read_line(&mut raw).unwrap() > 0);
+                }
+                assert!(
+                    raw.starts_with(request)
+                        && !raw.contains("secret")
+                        && !raw.contains("hidden")
+                        && !raw.to_lowercase().contains("authorization")
+                );
+                write!(
+                    conn,
+                    "HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+                .unwrap();
+            }
+        });
+        assert!(
+            child
+                .arg("system_proxy_is_shared_by_probes_and_requests")
+                .env(CHILD, "1")
+                .env("http_proxy", &proxy)
+                .env("HTTP_PROXY", proxy)
+                .status()
+                .unwrap()
+                .success()
+        );
+        proxy_task.join().unwrap();
     }
 
     #[test]

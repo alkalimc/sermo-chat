@@ -263,6 +263,8 @@ impl Engine {
         // Only the engine chooses the initial save. A locked or pending save must
         // never be opened independently by a background task.
         if !save.is_empty() && !locked {
+            home.adopt_local_schedule(&world, &params.world.seed.quiet_hours)
+                .map_err(io)?;
             ports.agent.switch_world(
                 &home.save_path(&save),
                 passwords.get(&save).map(|p| p.as_str()),
@@ -299,15 +301,6 @@ impl Engine {
 
     pub fn home(&self) -> &Home {
         &self.home
-    }
-
-    /// Quiet hours restored when notifications are limited again.
-    pub fn default_quiet_hours(&self) -> QuietHours {
-        let hours = &self.params.world.seed.quiet_hours;
-        QuietHours {
-            from: hours.from.clone(),
-            to: hours.to.clone(),
-        }
     }
 
     pub fn corpus_handle(&self) -> Option<Arc<Corpus>> {
@@ -359,15 +352,11 @@ impl Engine {
     /// notification.
     pub fn may_notify(&self) -> ApiResult<bool> {
         let now = self.now();
-        let w = self.w();
-        if !world::settings::notifications(&w).map_err(world_err)? {
-            return Ok(false);
-        }
-        if world::away::is_away(&w).map_err(world_err)? {
-            return Ok(false);
-        }
-        let quiet = world::settings::quiet_hours(&w, &self.params.world.seed).map_err(world_err)?;
-        Ok(!quiet.is_some_and(|q| world::clock::in_quiet_hours(&q, now)))
+        Ok(self
+            .home
+            .allows_notification(&self.params.world.seed.quiet_hours, now)
+            .map_err(io)?
+            && !world::away::is_away(&self.w()).map_err(world_err)?)
     }
 
     // ---- shared helpers ----
@@ -405,8 +394,8 @@ impl Engine {
     pub(crate) fn host_name(&self) -> String {
         self.corpus
             .as_ref()
-            .and_then(|c| c.conversation.wording.get("host.name").cloned())
-            .unwrap_or_else(|| HOST_MEMBER.to_owned())
+            .map_or(HOST_MEMBER, |c| c.host_name())
+            .to_owned()
     }
 
     /// How the user is named in corpus text right now.
@@ -499,7 +488,13 @@ impl Engine {
 
     fn wording_impl(&self) -> Wording {
         let Some(c) = &self.corpus else {
-            return Wording::default();
+            return Wording {
+                entries: api::vocabulary::interface(
+                    &BTreeMap::new(),
+                    self.home.interface_language().unwrap_or_default(),
+                ),
+                ..Wording::default()
+            };
         };
         Wording {
             entries: interface_entries(
@@ -582,8 +577,9 @@ impl ActiveSave<'_> {
             return self.ports.agent.end_away().await;
         }
         let ended = {
-            let w = self.w();
-            world::away::end(&w, self.now(), &self.params.world).map_err(world_err)?
+            let mut params = self.params.world.clone();
+            params.seed.quiet_hours = self.home.schedule(&params.seed.quiet_hours).map_err(io)?;
+            world::away::end(&self.w(), self.now(), &params).map_err(world_err)?
         };
         if ended.is_some() {
             self.emit(Event::AwayChanged(AwayChanged {
@@ -597,8 +593,7 @@ impl ActiveSave<'_> {
 
 impl Engine {
     fn settings_impl(&self) -> ApiResult<Settings> {
-        let values = world::settings::Preferences::read(&self.w(), &self.params.world.seed)
-            .map_err(world_err)?;
+        let values = world::settings::Preferences::read(&self.w()).map_err(world_err)?;
         Ok(Settings {
             user_name: values.user_name,
             birthday: values.birthday.map(|d| MonthDay {
@@ -606,11 +601,6 @@ impl Engine {
                 day: d.day,
             }),
             bio: values.bio,
-            quiet_hours: values.quiet_hours.map(|q| QuietHours {
-                from: q.from,
-                to: q.to,
-            }),
-            notifications: values.notifications,
         })
     }
 }
@@ -631,15 +621,6 @@ impl ActiveSave<'_> {
             ),
             None => None,
         };
-        // Either way of writing a time is read; it is stored as `HH:MM`.
-        let quiet = match &s.quiet_hours {
-            Some(q) => Some(world::params::QuietHours {
-                from: world::clock::normalize_hhmm(&q.from)
-                    .ok_or_else(|| invalid("quiet_hours"))?,
-                to: world::clock::normalize_hhmm(&q.to).ok_or_else(|| invalid("quiet_hours"))?,
-            }),
-            None => None,
-        };
         if s.bio
             .as_ref()
             .is_some_and(|b| b.trim().chars().count() > world::settings::BIO_MAX)
@@ -650,8 +631,6 @@ impl ActiveSave<'_> {
             user_name: s.user_name,
             birthday,
             bio: s.bio,
-            quiet_hours: quiet,
-            notifications: s.notifications,
         }
         .save_with_avatar(&self.w(), avatar)
         .map_err(world_err)?;
@@ -663,36 +642,23 @@ impl ActiveSave<'_> {
     }
 }
 
-/// The model reads its instructions directly from the manifest. English keeps
-/// the corpus's names, gender labels and the name of its language.
+/// Service messages are written in the source language, even when menus
+/// use another locale. Only expose the three values needed for routing.
 fn interface_entries(
     all: &BTreeMap<String, String>,
     language: InterfaceLanguage,
 ) -> BTreeMap<String, String> {
-    const KEEP: [&str; 5] = [
-        "host.name",
-        "host.alias",
-        "org.name",
-        "user.title",
-        "lang.corpus",
-    ];
-    all.iter()
-        .filter(|(k, _)| match language {
-            InterfaceLanguage::Corpus => !k.starts_with("harness.") && !k.starts_with("tool."),
-            InterfaceLanguage::English => KEEP.contains(&k.as_str()) || k.starts_with("gender."),
-        })
-        .map(|(k, v)| (k.clone(), v.clone()))
-        // Membership notices and group addressing always use the corpus
-        // language. Expose only the templates and collective word list.
-        .chain(
-            ["joined", "left", "collective"]
-                .into_iter()
-                .filter_map(|key| {
-                    all.get(&format!("harness.{key}"))
-                        .map(|v| (format!("service.{key}"), v.clone()))
-                }),
-        )
-        .collect()
+    let mut entries = api::vocabulary::interface(all, language);
+    if !all.is_empty() {
+        let model = prompt::text::Wording::new(all);
+        for key in ["joined", "left", "collective"] {
+            entries.insert(
+                format!("service.{key}"),
+                model.get(&format!("harness.{key}")).to_owned(),
+            );
+        }
+    }
+    entries
 }
 
 type Clock_ = api::views::Clock;
@@ -1044,6 +1010,22 @@ impl Api for Engine {
     }
     async fn set_away(&self, away: bool) -> ApiResult<()> {
         self.active_save()?.set_away_impl(away).await
+    }
+    async fn quiet_hours(&self) -> ApiResult<QuietHours> {
+        self.home
+            .quiet_hours(&self.params.world.seed.quiet_hours)
+            .map_err(io)
+    }
+    async fn set_quiet_hours(&self, hours: QuietHours) -> ApiResult<QuietHours> {
+        self.home.set_quiet_hours(hours).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::InvalidInput {
+                ApiError::Invalid {
+                    field: "quiet_hours".into(),
+                }
+            } else {
+                io(error)
+            }
+        })
     }
     async fn settings(&self) -> ApiResult<Settings> {
         self.settings_impl()

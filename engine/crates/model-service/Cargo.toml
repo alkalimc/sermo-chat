@@ -13,6 +13,7 @@ unsafe_code = "forbid"
 
 [dependencies]
 api.workspace = true
+diagnostics.workspace = true
 async-trait.workspace = true
 futures.workspace = true
 keyring.workspace = true

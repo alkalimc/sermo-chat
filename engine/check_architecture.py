@@ -246,6 +246,20 @@ PORTABLE_LOGIC = frozenset({
 })
 
 
+def check_network_boundary(engine):
+    # Dependency checks alone cannot catch std::net probes. Public downloads,
+    # model traffic and reachability must all use the same routing adapter.
+    http = engine / "crates/model-service/src/http.rs"
+    bypass = re.compile(r"\b(?:reqwest|TcpStream|TcpSocket|UdpSocket|ToSocketAddrs)\b")
+    for area in ("crates", "bins"):
+        for path in (engine / area).glob("*/src/**/*.rs"):
+            if path == http:
+                continue
+            code = re.sub(r"(?m)^\s*//.*$", "", path.read_text(encoding="utf-8"))
+            require(not bypass.search(code),
+                    f"Network access in {path.relative_to(engine)} must use model-service HTTP")
+
+
 def check_platform_boundaries(engine):
     platform = re.compile(
         r"\b(?:std|core)::os::(?:windows|unix|macos)\b"
@@ -279,6 +293,7 @@ def check_executables(engine):
 def check_workspace(engine, partial):
     engine = engine.resolve()
     check_platform_boundaries(engine)
+    check_network_boundary(engine)
     root = toml(engine / "Cargo.toml")
     workspace = root["workspace"]
     release = workspace["package"]["version"]

@@ -1,5 +1,29 @@
-//! The terminal's own sentences. Each is read from the corpus's wording under its key
-//! (`cli.*`), so the pack can say it in its language; the English here is the fallback.
+//! Terminal catalogs are embedded in the client. Shared labels are projected
+//! from the UI catalog by the wording contract test.
+use std::collections::BTreeMap;
+use std::sync::LazyLock;
+
+type Words = BTreeMap<String, String>;
+static CHINESE: LazyLock<Words> = LazyLock::new(|| {
+    let mut words: Words = serde_json::from_str(include_str!("zh.json")).expect("CLI catalog");
+    words.extend(
+        serde_json::from_str::<Words>(include_str!("shared.zh.json")).expect("shared labels"),
+    );
+    words
+});
+
+pub(super) fn lookup<'a>(words: &'a Words, key: &str) -> Option<&'a str> {
+    words
+        .get(key)
+        .or_else(|| {
+            if api::vocabulary::chinese(words) {
+                CHINESE.get(key)
+            } else {
+                None
+            }
+        })
+        .map(String::as_str)
+}
 
 /// Fallbacks for every key the terminal reads.
 pub const DEFAULTS: &[(&str, &str)] = &[
@@ -114,11 +138,11 @@ anything else       send it to the current channel
                     at start when a save is encrypted
 /tier [level]       how much the people may do on their own: low, middle, high,
                     ultra. Higher levels allow more visits per day.
-/quiet [on|off|HH:MM-HH:MM]  hours when nobody comes to you unprompted
+/quiet [on|off|HH:MM-HH:MM]  do not disturb across all saves
 /away [on|off]      away mode: while on nobody comes to you, nothing is sent, and the
                     visits that fall due count as spent; writing a message
                     turns it off
-/lang [corpus|en]   the words of the interface: the corpus's language or English; the
+/lang [corpus|en|zh]   follow corpus language, use English or Chinese; the
                     people keep speaking the corpus's language",
     ),
     (
@@ -628,7 +652,7 @@ line is one message.",
     ("cli.birthday.invalid", "that is not a date; use MM-DD"),
     ("cli.lang.current", "interface language: {language}"),
     ("cli.lang.set", "interface language is now {language}"),
-    ("cli.usage.lang", "usage: /lang [corpus|en]"),
+    ("cli.usage.lang", "usage: /lang [corpus|en|zh]"),
     ("cli.usage.birthday", "usage: /birthday [MM-DD | clear]"),
     ("cli.usage.talk", "usage: /talk <person>"),
     ("cli.usage.group", "usage: /group <p1> <p2> [...]"),
@@ -771,7 +795,7 @@ line is one message.",
     ),
     (
         "cli.first.language_prompt",
-        "Language: 1 = the corpus's language, 2 = English (Enter: 1): ",
+        "Language: 1 = follow corpus, 2 = English, 3 = 简体中文 (Enter: 1): ",
     ),
     ("cli.first.name", "What should they call you? "),
     ("cli.first.birthday", "Birthday as MM-DD (optional): "),

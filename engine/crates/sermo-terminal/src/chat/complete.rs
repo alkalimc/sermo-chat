@@ -73,7 +73,7 @@ const FIXED: &[(&[&str], &[&str])] = &[
     (&["plugins"], &["grant", "off"]),
     (&["quiet"], &["on", "off"]),
     (&["away"], &["on", "off"]),
-    (&["lang"], &["corpus", "en"]),
+    (&["lang"], &["corpus", "en", "zh"]),
     (&["library", "lib"], &["off"]),
     (&["read"], &["all"]),
     (&["chats", "c"], &["archived"]),
@@ -473,7 +473,7 @@ mod tests {
         assert!(shown(&at("/tier ex")).is_empty());
         assert_eq!(shown(&at("/quiet o")), ["on", "off"]);
         assert_eq!(shown(&at("/quiet of")), ["off"]);
-        assert_eq!(shown(&at("/lang ")), ["corpus", "en"]);
+        assert_eq!(shown(&at("/lang ")), ["corpus", "en", "zh"]);
         assert_eq!(shown(&at("/library ")), ["off"]);
         assert_eq!(shown(&at("/lib o")), ["off"]);
         assert_eq!(shown(&at("/read a")), ["all"]);

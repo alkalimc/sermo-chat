@@ -123,9 +123,11 @@ impl Engine {
         let device = self.home.desktop();
         env["device"] = json!({
             "tray":device.show_tray, "quit_warning":device.warn_quit, "background":device.background,
-            "badge":device.badge, "notification_preview":device.preview,
+            "notifications":device.notifications, "badge":device.badge, "notification_preview":device.preview,
         });
         env["configuration"] = json!({
+            "network": self.home.network().mode,
+            "language": self.home.interface_language().unwrap_or_default(),
             "save_open": !self.open_save().is_empty(), "profiles": e.profiles.len(),
             "models": e.profiles.iter().map(|p|p.models.len()).sum::<usize>(),
             "separate_host_role": e.roles.as_ref().is_some_and(|r|r.host.is_some()),
@@ -172,6 +174,13 @@ impl Engine {
                 | "set_away"
                 | "set_mode"
                 | "set_network"
+                | "set_quiet_hours"
+                | "set_interface_language"
+                | "set_password"
+                | "unlock"
+                | "set_key"
+                | "set_user_avatar"
+                | "set_auto_update_check"
                 | "setup_endpoint"
                 | "set_role"
                 | "add_profile"
@@ -254,7 +263,12 @@ impl Engine {
         let op = match command {
             "app_status" => Some(Startup),
             "log_out" => Some(LogOut),
-            "set_device_setting" | "device_settings" => Some(DevicePreference),
+            "set_quiet_hours"
+            | "quiet_hours"
+            | "set_device_setting"
+            | "device_settings"
+            | "set_interface_language"
+            | "set_auto_update_check" => Some(DevicePreference),
             "channels" | "host_channel" | "open_direct" | "favorites_channel" => Some(Channels),
             "archive_channel" | "pin_channel" | "mute_channel" | "mark_read" => {
                 Some(ChatPreference)
@@ -305,8 +319,8 @@ impl Engine {
             _ => None,
         };
         let area = match command {
-            "set_key" | "test_endpoint" | "fetch_models" | "setup_endpoint" | "endpoints"
-            | "set_role" => Area::Endpoint,
+            "set_network" | "network" | "set_key" | "test_endpoint" | "fetch_models"
+            | "setup_endpoint" | "endpoints" | "set_role" => Area::Endpoint,
             "storage_usage" | "clear_storage" | "export_save" | "import_save" | "new_save"
             | "switch_save" | "delete_save" => Area::Storage,
             "set_corpus" | "choose_corpus" | "search_corpus" | "read_unit" => Area::Corpus,

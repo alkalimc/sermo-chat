@@ -64,6 +64,10 @@ pub enum Event {
     ContextExceeded,
     RateLimited,
     StartupFailed,
+    ConnectFailed,
+    HeadersFailed,
+    StreamEnded,
+    Cancelled,
     NotificationFailed,
     InvalidKey,
     Address,
@@ -81,6 +85,9 @@ pub enum Event {
 pub enum Operation {
     Startup,
     ModelRequest,
+    HttpProbe,
+    HttpGet,
+    HttpPost,
     ScreenLock,
     Notification,
     DevicePreference,
@@ -134,7 +141,17 @@ pub enum Rule {
     Other,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+/// The selected policy, not a claim that a system proxy matched this host.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Route {
+    Loopback,
+    Direct,
+    System,
+    Manual,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Record {
     pub at_ms: i64,
@@ -156,6 +173,25 @@ pub struct Record {
     pub cache_read_tokens: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub output_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub route: Option<Route>,
+    /// Process-local sequence number, unrelated to any save or participant.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub turn: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub http_status: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub first_event_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub streaming: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compacted: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub messages: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_calls: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_write_tokens: Option<u64>,
 }
 
 impl Record {
@@ -172,6 +208,15 @@ impl Record {
             input_tokens: None,
             cache_read_tokens: None,
             output_tokens: None,
+            route: None,
+            turn: None,
+            http_status: None,
+            first_event_ms: None,
+            streaming: None,
+            compacted: None,
+            messages: None,
+            tool_calls: None,
+            cache_write_tokens: None,
         }
     }
 }

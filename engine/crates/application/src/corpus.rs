@@ -439,7 +439,8 @@ impl Corpus {
         self.conversation
             .wording
             .get("host.name")
-            .map_or("host", String::as_str)
+            .filter(|name| !name.trim().is_empty())
+            .map_or(api::types::HOST_MEMBER, String::as_str)
     }
 
     pub fn scene_marker(&self) -> &(String, String) {

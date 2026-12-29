@@ -583,7 +583,7 @@ pub fn plan(
     if limits.quota.band != Band::Open {
         return Ok(Planned::Held(Held::Quota));
     }
-    if settings::quiet_hours(conn, limits.seed)?.is_some_and(|q| clock::in_quiet_hours(&q, now)) {
+    if clock::in_quiet_hours(&limits.seed.quiet_hours, now) {
         return Ok(Planned::Held(Held::QuietHours));
     }
     // Due commitments are appointments, not unsolicited visits. A recent
@@ -606,9 +606,9 @@ pub fn plan(
         if clock::too_soon(last_opening(conn)?, now.ms, limits.pace.gap_min) {
             return Ok(Planned::Held(Held::TooSoon));
         }
-        let quiet = settings::quiet_hours(conn, limits.seed)?;
+        let quiet = &limits.seed.quiet_hours;
         let (from, to, come) =
-            Slots::new(quiet.as_ref(), now, limits.pace.daily_total, 0).current(now);
+            Slots::new(Some(quiet), now, limits.pace.daily_total, 0).current(now);
         if !come || away::visit_slot_spent(conn, now)? {
             return Ok(Planned::Held(Held::NotYet));
         }

@@ -4,7 +4,7 @@ use rusqlite::{Connection, OptionalExtension};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use crate::params::{QuietHours, Seed};
+use crate::params::QuietHours;
 use crate::types::{MonthDay, Tier};
 use crate::{Error, Result};
 
@@ -19,17 +19,15 @@ pub const USER_INTRODUCED: &str = "user.introduced";
 /// Longest personal bio, in characters.
 pub const BIO_MAX: usize = 200;
 pub const INTENSITY: &str = "intensity";
-pub const QUIET_HOURS: &str = "quiet_hours";
-pub const NOTIFICATIONS: &str = "notifications";
+const QUIET_HOURS: &str = "quiet_hours";
+/// Read only when adopting the previous local installation’s opt-out.
+const NOTIFICATIONS: &str = "notifications";
 
-/// The settings edited together in both clients. Missing quiet hours are
-/// distinct from the seed's default, so a user can switch them off explicitly.
+/// Only profile data travels with the world.
 pub struct Preferences {
     pub user_name: Option<String>,
     pub birthday: Option<MonthDay>,
     pub bio: Option<String>,
-    pub quiet_hours: Option<QuietHours>,
-    pub notifications: bool,
 }
 
 /// Distinguish leaving an existing picture alone from explicitly restoring the default.
@@ -39,14 +37,12 @@ pub enum AvatarChange<'a> {
 }
 
 impl Preferences {
-    pub fn read(conn: &Connection, seed: &Seed) -> Result<Self> {
+    pub fn read(conn: &Connection) -> Result<Self> {
         crate::snapshot(conn, |db| {
             Ok(Self {
                 user_name: user_name(db)?,
                 birthday: user_birthday(db)?,
                 bio: user_bio(db)?,
-                quiet_hours: quiet_hours(db, seed)?,
-                notifications: notifications(db)?,
             })
         })
     }
@@ -64,8 +60,6 @@ impl Preferences {
                 Some(d) => set(db, USER_BIRTHDAY, d)?,
                 None => unset(db, USER_BIRTHDAY)?,
             }
-            set(db, QUIET_HOURS, &self.quiet_hours)?;
-            set(db, NOTIFICATIONS, &self.notifications)?;
             set(db, USER_INTRODUCED, &true)?;
             if let AvatarChange::Replace(image) = avatar {
                 set_user_avatar(db, image)?;
@@ -112,6 +106,9 @@ pub fn get<T: DeserializeOwned>(conn: &Connection, key: &str) -> Result<Option<T
 }
 
 pub fn set<T: Serialize + ?Sized>(conn: &Connection, key: &str, value: &T) -> Result<()> {
+    if matches!(key, QUIET_HOURS | NOTIFICATIONS) {
+        return Err(Error::Invalid("device setting in save".into()));
+    }
     conn.execute(
         "INSERT INTO settings(key, value) VALUES (?1, ?2)
          ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -215,15 +212,21 @@ pub fn intensity(conn: &Connection) -> Result<Tier> {
     }
 }
 
-/// Missing key: the register default; stored `null`: the user turned quiet hours off.
-pub fn quiet_hours(conn: &Connection, seed: &Seed) -> Result<Option<QuietHours>> {
-    Ok(match get::<Option<QuietHours>>(conn, QUIET_HOURS)? {
-        None => Some(seed.quiet_hours.clone()),
-        Some(set) => set,
-    })
+/// Only run on the private, staged copy of an import or export.
+pub fn strip_device_preferences(conn: &Connection) -> Result<()> {
+    conn.execute(
+        "DELETE FROM settings WHERE key IN (?1, ?2)",
+        (QUIET_HOURS, NOTIFICATIONS),
+    )?;
+    Ok(())
 }
 
-pub fn notifications(conn: &Connection) -> Result<bool> {
+/// Read-only migration input. Scheduling never consults these historical keys.
+pub fn legacy_quiet_hours(conn: &Connection) -> Result<Option<Option<QuietHours>>> {
+    get(conn, QUIET_HOURS)
+}
+
+pub fn legacy_notifications(conn: &Connection) -> Result<bool> {
     Ok(get(conn, NOTIFICATIONS)?.unwrap_or(true))
 }
 
@@ -262,15 +265,10 @@ mod tests {
     #[test]
     fn defaults_and_round_trips() {
         let w = world();
-        let seed = Seed::default();
         assert_eq!(user_name(&w).unwrap(), None);
         assert_eq!(intensity(&w).unwrap(), Tier::Middle);
-        assert!(notifications(&w).unwrap());
-        assert_eq!(
-            quiet_hours(&w, &seed).unwrap(),
-            Some(seed.quiet_hours.clone())
-        );
-
+        assert!(legacy_notifications(&w).unwrap());
+        assert_eq!(legacy_quiet_hours(&w).unwrap(), None);
         set(&w, USER_NAME, "someone").unwrap();
         set(&w, USER_BIRTHDAY, "02-29").unwrap();
         for old in ["extra_high", "max"] {
@@ -279,16 +277,17 @@ mod tests {
             assert_eq!(get::<String>(&w, INTENSITY).unwrap().as_deref(), Some(old));
         }
         set(&w, INTENSITY, &Tier::Ultra).unwrap();
-        set(&w, QUIET_HOURS, &None::<QuietHours>).unwrap();
-        set(&w, NOTIFICATIONS, &false).unwrap();
+        assert!(set(&w, QUIET_HOURS, &None::<QuietHours>).is_err());
+        assert!(set(&w, NOTIFICATIONS, &false).is_err());
+        w.execute_batch("INSERT INTO settings(key,value) VALUES ('quiet_hours','null'),('notifications','false')").unwrap();
         assert_eq!(user_name(&w).unwrap().as_deref(), Some("someone"));
         assert_eq!(
             user_birthday(&w).unwrap(),
             Some(MonthDay { month: 2, day: 29 })
         );
         assert_eq!(intensity(&w).unwrap(), Tier::Ultra);
-        assert_eq!(quiet_hours(&w, &seed).unwrap(), None);
-        assert!(!notifications(&w).unwrap());
+        assert_eq!(legacy_quiet_hours(&w).unwrap(), Some(None));
+        assert!(!legacy_notifications(&w).unwrap());
 
         assert!(!set_user_name(&w, Some(" someone ")).unwrap(), "same name");
         assert!(set_user_name(&w, Some("other")).unwrap());
@@ -297,7 +296,7 @@ mod tests {
         assert!(!set_user_name(&w, None).unwrap());
 
         unset(&w, QUIET_HOURS).unwrap();
-        assert!(quiet_hours(&w, &seed).unwrap().is_some());
+        assert!(legacy_quiet_hours(&w).unwrap().is_none());
         set(&w, USER_BIRTHDAY, "13-40").unwrap();
         assert!(user_birthday(&w).is_err());
     }

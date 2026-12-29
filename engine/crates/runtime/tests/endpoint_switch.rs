@@ -110,6 +110,7 @@ impl Clients {
         let selection = Selection::open(Some(folio.path()), Default::default(), &home.prompts());
         let transport = Arc::new(MemoryTransport::new([Ok(Canned::ok(REPLY))]));
         let (bridge, agent) = AgentBridge::connect(BridgeParts {
+            schedule: None,
             open_corpus: Arc::new(selection.agent_source().unwrap()),
             config: Default::default(),
             models: model::Client::new(Llm::new(transport.clone(), Retry::none()), keys.clone()),

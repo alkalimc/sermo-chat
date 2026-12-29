@@ -124,7 +124,7 @@ cargo run --locked --manifest-path engine/Cargo.toml --release -p sermo -- chat
 | `chunking` | `ChunkPolicy` | Retrieval unit templates, character budgets, context headers, labels, and separators. | `lore`, `dialogue`, `profile` |
 | `roster` | `RosterRules` | Derives `birthday`, `topic_terms`, `faction`, and `reason` from merged dossier records. | `born`, `home`, `role` |
 | `extensions` | `Mapping[str, Extension]` | Optional, public metadata for [plugin consumers](plugins.md#context). | Empty by default |
-| `wording` | `Mapping[str, str]` | Overrides UI, CLI, harness, and tool strings (`wording_keys.txt`). | `host.name`, `user.title` |
+| `wording` | `Mapping[str, str]` | Supplies world terms and optional localized display values. | `host.name`, `user.title` |
 | `holidays` | `tuple[Holiday, ...]` | Real-calendar dates (`YYYY-MM-DD`) mentioned in the per-turn context line and chat footer. | `New Day`, `Mid Day` |
 | `scene_marker`, `year_offset`, `user_placeholder`, `stopwords` | runtime settings | Action-line delimiters (default `("*","*")`), `local_year - year_offset`, user name token (default `"{user}"`), query-side BM25 stopwords. | `("*","*")`, `100`, `"{user}"`, `("the","a")` |
 | `tables`, `alias_pages`, `coverage` | harvest & report | Cargo table specs (`table -> fields`), dictionary-only pages (`title -> alias_kind`), `COVERAGE.md` rows. | unset |
@@ -221,17 +221,35 @@ Each `ChunkTemplate(name, sources, max_chars=900, target=0, max_span=0, shape=""
 
 ### `Pack.wording`
 
-`Pack.wording` overrides UI, CLI, agent harness, and tool-schema text; missing keys fall back to neutral English. Start with the core in-world nouns:
+The app embeds its own desktop, terminal, tool and model catalogs. The source locale selects the model catalog. The user's language setting selects the interface. A folio stores just the content vocabulary as a flat string map. Format 2 needs no additional files or language tables.
 
-- `host.name`, `org.name`, `person.noun`, `person.noun_plural`
-- `user.title`, `user.you`, `pronoun.*`, `clock.in_world`
+The field registry lives in [content.json](../engine/crates/api/src/content.json). Each field has one owner.
 
-The [generated wording list](development.md#generated-contracts) lives in `forge/src/sermo_forge/wording_keys.txt`. Its test reads `frontend/ui/src/i18n/en.ts`, `engine/crates/prompt/src/text.rs`, `engine/crates/sermo-terminal/src/chat/text.rs`, `engine/crates/api/src/tools.rs` and the tool schema snapshot. Use the source templates to check English defaults and placeholders.
+| Group | Source fields | Reader behavior |
+| --- | --- | --- |
+| Identity | `host.name`, `org.name`, `user.title` | Keep original values across languages when there is no translation |
+| Localized | `user.you`, `person.noun`, `person.noun_plural`, `host.role`, `host.summary`, `clock.in_world` | Use source wording within its language, then built-in labels |
+| Source | `locale`, `gender.facet`, `gender.female`, `gender.male`, `host.alias` | Describe the original source, facet values and aliases |
+| World | `host.address`, `host.greeting`, `host.manner`, `world.meeting` | Supply voice, address and setting to the built-in model templates |
 
-- Every UI template automatically resolves `{host}`, `{org}`, `{person}`, and `{people}`.
-- Every `harness.*` and `host.*` template resolves `{user}` and `{host}`.
-- Keep `user_placeholder` (default `"{user}"`) unexpanded inside corpus text and personas; the engine substitutes the player's current name at assembly/render time.
-- Write model-facing strings (`harness.*`, `tool.*`) as calm, positive descriptions of the situation — avoid numeric rules or negative imperatives ("do not", "never", "must").
+Use the family builder to inherit shared defaults. It can derive repeated fields from existing names and source rules. Write only unique facts and genuine translations. Forge builds, metadata refreshes and browser previews share the same vocabulary function. For a custom adapter the equivalent input is
+
+```python
+from sermo_forge.host import vocabulary
+
+wording = vocabulary(
+    {"locale": "zh-CN", "org.name": "灯塔", "user.title": "{name}"},
+    {"en": {"org.name": "The Lighthouse"}},
+)
+```
+
+Forge flattens each translation to `i18n.<tag>.<field>`, for example `i18n.en.org.name`. Tags are lowercase with hyphens. The reader tries the exact locale, then parent tags, then the field fallback above. The supported UI languages are English and Simplified Chinese. Other translations may be carried in the same file. Only the first two groups accept translations. Partial translations are valid. The six fields in `wording_keys.txt` measure core coverage in reports.
+
+Blank entries in older files behave like missing entries. Interface translations never select the language for checking model replies. For older files without a source locale the reader infers it from the segmenter and source terms.
+
+Use `{name}` in `user.title` and `{year}`, `{month}`, `{day}`, `{time}` in `clock.in_world`. The greeting and manner can refer to `{user}` and `{host}`. Keep `user_placeholder` unexpanded in source text. Describe the host's identity, knowledge and voice. The engine controls permissions and which tools are available. The speaker decides how to respond.
+
+The builder rejects unsupported fields and template slots. The reader ignores unrecognized optional entries. Add a content field in the registry and update the [checked projections](development.md#generated-contracts). Use versioned extensions for unrelated data. A reader capability that is essential to interpret a file needs an explicit requirement.
 
 ### Fast wording refresh (`forge wording`)
 

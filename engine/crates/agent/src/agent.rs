@@ -24,14 +24,13 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use api::endpoints::Endpoints;
 use api::events::{WorldChange, WorldChanged};
 use api::port::EndpointSelection;
-use api::tools::{Descriptions, ToolSpec};
+use api::tools::ToolSpec;
 use index::Index;
 use prompt::guard::Rules;
 use prompt::leak::Leaks;
 use world::clock::Now;
 use world::{ChannelId, SegmentId, World};
 
-use crate::assemble;
 use crate::channel_locks::ChannelLocks;
 use crate::endpoint::ChatRole;
 use crate::error::{Error, Result};
@@ -102,7 +101,11 @@ pub(crate) struct HostPost {
     pub prompted: bool,
 }
 
+/// Device policy is provided by the host. Offline callers can use the seed defaults.
+pub type Schedule = Arc<dyn Fn() -> std::io::Result<world::params::QuietHours> + Send + Sync>;
+
 pub struct Agent {
+    schedule: Option<Schedule>,
     pub(crate) world: Arc<Mutex<World>>,
     pub(crate) index: Mutex<Index>,
     pub(crate) corpus: Corpus,
@@ -134,6 +137,22 @@ pub struct Agent {
 }
 
 impl Agent {
+    pub fn with_schedule(mut self, schedule: Option<Schedule>) -> Self {
+        self.schedule = schedule;
+        self
+    }
+
+    pub(crate) fn scheduling(&self) -> Result<std::borrow::Cow<'_, world::params::Params>> {
+        let mut params = std::borrow::Cow::Borrowed(&self.config.world);
+        if let Some(read) = &self.schedule {
+            let hours = read().map_err(|_| crate::Error::Invalid("quiet_hours".into()))?;
+            if params.seed.quiet_hours != hours {
+                params.to_mut().seed.quiet_hours = hours;
+            }
+        }
+        Ok(params)
+    }
+
     pub fn new(parts: Parts) -> Result<Self> {
         parts
             .endpoints
@@ -152,12 +171,7 @@ impl Agent {
         }
         let conversation = folio.conversation()?;
         let wording = Wording::new(&conversation.wording);
-        let descriptions: Descriptions = conversation
-            .wording
-            .iter()
-            .filter(|(k, _)| k.starts_with("tool."))
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
+        let descriptions = wording.descriptions();
         let corpus = Corpus {
             host_name: wording.get("host.name").to_owned(),
             placeholder: conversation.user_placeholder.clone(),
@@ -173,11 +187,7 @@ impl Agent {
                         .push(h.clone());
                     m
                 }),
-            cjk: manifest.segmenter_name() == "jieba"
-                || conversation
-                    .wording
-                    .values()
-                    .any(|v| v.chars().any(assemble::is_cjk)),
+            cjk: wording.uses_cjk(manifest.segmenter_name()),
             shared_tools: api::tools::shared_tools(&descriptions),
             host_tools: api::tools::host_tools(&descriptions),
             rules: Rules::new(&wording),
@@ -191,6 +201,7 @@ impl Agent {
             world: Arc::new(Mutex::new(parts.world)),
             index: Mutex::new(parts.index),
             corpus,
+            schedule: None,
             config: parts.config,
             endpoints: Mutex::new(parts.endpoints.into()),
             models: parts.models,

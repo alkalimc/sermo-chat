@@ -203,11 +203,13 @@ pub enum CorpusState {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "snake_case")]
 pub enum InterfaceLanguage {
-    /// The corpus's own wording (its language).
+    /// Follow the language of the active corpus.
     #[default]
     Corpus,
-    /// The built-in English defaults; only the corpus's names and its model-facing text stay.
+    /// Built-in English.
     English,
+    /// Built-in Simplified Chinese, even before loading a corpus.
+    Chinese,
 }
 
 /// Where the app keeps its files (the home directory) and where that came from.
@@ -310,8 +312,8 @@ pub struct EndpointTest {
     pub detail: String,
 }
 
-/// Interface wording from the corpus. Model instructions and tool descriptions
-/// stay in the engine. Missing keys fall back to the UI's neutral defaults.
+/// Resolved interface locale and world terms. Application labels and model
+/// instructions are never supplied by a corpus.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
 pub struct Wording {
     pub entries: BTreeMap<String, String>,
@@ -974,33 +976,20 @@ pub struct MonthDay {
 /// Local wall-clock times, `HH:MM`; `from` after `to` spans midnight.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
 pub struct QuietHours {
+    /// Keep the selected range when disabled.
+    pub enabled: bool,
     pub from: String,
     pub to: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+/// Settings that travel with this world. Device switches use device_settings.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
 pub struct Settings {
     pub user_name: Option<String>,
     pub birthday: Option<MonthDay>,
     /// A few lines the user writes about themselves; characters are told them. At most
     /// `world::settings::BIO_MAX` characters.
     pub bio: Option<String>,
-    /// `None`: no quiet hours. The engine fills the register default on first run.
-    pub quiet_hours: Option<QuietHours>,
-    pub notifications: bool,
-}
-
-impl Default for Settings {
-    /// Notifications are on until the user turns them off.
-    fn default() -> Self {
-        Self {
-            user_name: None,
-            birthday: None,
-            bio: None,
-            quiet_hours: None,
-            notifications: true,
-        }
-    }
 }
 
 // ---- saves ----

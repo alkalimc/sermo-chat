@@ -4,7 +4,8 @@ use super::{ApiError, ApiResult, Engine, Home, endpoints, io, place};
 use api::views::NetworkSetting;
 use save_store::config_file;
 use serde_json::Value;
-const DESKTOP: [&str; 11] = [
+const DESKTOP: [&str; 12] = [
+    "notifications",
     "notification_preview",
     "unread_badge",
     "run_in_background",
@@ -117,8 +118,9 @@ fn valid(key: &str, value: &Value) -> bool {
     match key {
         "theme" => matches!(value.as_str(), Some("system" | "light" | "dark")),
         "send_key" => matches!(value.as_str(), Some("mod" | "enter")),
-        "language" => matches!(value.as_str(), Some("corpus" | "en")),
-        "notification_preview"
+        "language" => matches!(value.as_str(), Some("corpus" | "en" | "zh")),
+        "notifications"
+        | "notification_preview"
         | "unread_badge"
         | "run_in_background"
         | "show_tray"
@@ -167,6 +169,7 @@ fn valid(key: &str, value: &Value) -> bool {
         _ => false,
     }
 }
+
 pub fn check_settings(home: &Home) -> ApiResult<()> {
     let path = home.params();
     let raw = match std::fs::read_to_string(&path) {
@@ -203,6 +206,8 @@ pub fn check_settings(home: &Home) -> ApiResult<()> {
     }
     let params = crate::params::Params::from_toml(&raw)
         .map_err(|_| io("settings.toml: invalid parameters"))?;
+    home.quiet_hours(&params.world.seed.quiet_hours)
+        .map_err(io)?;
     if !params.media.cache_gb.is_finite() || params.media.cache_gb < 0.0 {
         return Err(io("settings.toml: invalid media.cache_gb"));
     }

@@ -823,7 +823,7 @@ async fn wrapup_ends_the_conversation_and_a_hung_turn_can_be_abandoned() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn the_start_lines_say_how_to_send_in_the_corpus_wording() {
+async fn the_start_lines_use_application_labels_only() {
     let plain = rig().await;
     let [typing, start] = super::intro_lines(&plain.names);
     assert_eq!(typing, "Enter: new line · Option/Alt-Enter: send");
@@ -837,17 +837,20 @@ async fn the_start_lines_say_how_to_send_in_the_corpus_wording() {
         r#"{"user.you": "Doc", "cli.typing": "line / send", "cli.typing.more": "send key"}"#,
     )
     .await;
-    assert_eq!(super::intro_lines(&worded.names)[0], "line / send");
-    assert_eq!(worded.names.text("cli.typing.more"), "send key");
+    assert_eq!(super::intro_lines(&worded.names)[0], typing);
+    assert_eq!(
+        worded.names.text("cli.typing.more"),
+        plain.names.text("cli.typing.more")
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn lang_switches_the_terminal_wording_at_once_and_keeps_the_choice_in_the_home() {
     let mut r = rig_wording(
-        r#"{"user.you": "Doc", "host.name": "Host", "cli.list.count.persona": "{n} others", "cli.lang.set": "now {language}"}"#,
+        r#"{"locale":"zh-CN","user.you": "Doc", "host.name": "Host", "cli.list.count.persona": "{n} others", "cli.lang.set": "now {language}"}"#,
     )
     .await;
-    assert!(r.run("/list").await.contains(" others"));
+    assert!(r.run("/list").await.contains("人可以交谈"));
     let set = r.run("/lang en").await;
     assert!(set.contains("interface language is now English"), "{set}");
     // The corpus's phrasing is gone; the built-in English is back, with no restart.
@@ -858,9 +861,10 @@ async fn lang_switches_the_terminal_wording_at_once_and_keeps_the_choice_in_the_
         Home::new(&r._home.0).interface_language(),
         Some(api::views::InterfaceLanguage::English)
     );
-    assert!(r.run("/lang corpus").await.contains("now "));
-    assert!(r.run("/list").await.contains(" others"));
-    assert!(r.run("/lang klingon").await.contains("usage: /lang"));
+    assert!(r.run("/lang zh").await.contains("简体中文"));
+    assert!(r.run("/lang corpus").await.contains("跟随语料语言"));
+    assert!(r.run("/list").await.contains("人可以交谈"));
+    assert!(r.run("/lang klingon").await.contains("/lang"));
 }
 
 #[tokio::test]
@@ -1212,7 +1216,7 @@ async fn help_is_grouped_and_takes_the_corpus_wording() {
     .await;
     let help = worded.run("/help").await;
     assert!(
-        help.contains("MEMORY-GROUP for Hostess") && help.contains("SEND-KEY"),
+        !help.contains("MEMORY-GROUP") && !help.contains("SEND-KEY"),
         "{help}"
     );
     assert!(help.contains("whether Hostess is available"), "{help}");
