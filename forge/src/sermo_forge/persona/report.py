@@ -43,7 +43,8 @@ def write(rep: Report, root: Path, *, probe: bool) -> list[Path]:
         "usage": rep.usage.as_dict(),
         "missing": rep.missing,
         "subjects": [{"subject": o.subject, "status": o.status, "reasons": o.reasons,
-                      "attempts": o.attempts, "usage": o.usage.as_dict()}
+                      "attempts": o.attempts, "usage": o.usage.as_dict(),
+                      "example_units": o.example_units}
                      for o in rep.outcomes],
     }
     stem = "probe-report" if probe else "report"
@@ -89,6 +90,7 @@ def write_probe(outcome: Outcome, root: Path, *, db: sqlite3.Connection,
     md = root / f"{stem}.md"
     md.write_text(_probe_markdown(outcome, db), encoding="utf-8")
     raw: dict[str, Any] = {"subject": outcome.subject, "status": outcome.status,
+                           "example_units": outcome.example_units,
                            "reasons": outcome.reasons}
     if outcome.prompt is not None:
         path, body = render(*outcome.prompt)

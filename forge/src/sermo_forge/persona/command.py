@@ -21,6 +21,7 @@ from ..report.tokens import load_counter
 from . import generator as generator_mod
 from . import report as report_mod
 from . import stale as stale_mod
+from .capacity import MAX_JOBS
 from .client import Client, request
 from .endpoints import Endpoints, EndpointsError, KeyLookup, persona_target
 from .material import HOST, estimate_tokens
@@ -75,8 +76,8 @@ def execute(
     adopt: str | None = None,
     retain_inputs: bool = True,
 ) -> Result:
-    if jobs is not None and jobs < 1:
-        raise UsageError("--jobs must be at least 1")
+    if jobs is not None and not 1 <= jobs <= MAX_JOBS:
+        raise UsageError(f"--jobs must be between 1 and {MAX_JOBS}")
     if adopt is not None and (not adopt.strip() or force or regenerate or stale):
         raise UsageError("--adopt requires a version and cannot be combined with --force or --stale")
     if regenerate and not stale:

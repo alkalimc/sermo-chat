@@ -557,6 +557,9 @@ def test_designed_assistant_uses_the_same_run_and_keeps_last_good_layers(toy, pa
     local = run(pack, paths, endpoints_file, FakeEndpoint(), only=["Alice"], gen=gen,
                 lookup=key_lookup(None)).report
     assert local.outcomes[0].status == RESTORED and rows(paths) == before
+    units = json.loads((paths.pack_dir / "persona/report.json").read_text())["subjects"][0]["example_units"]
+    assert units == [e.unit for e in report.outcomes[0].material.examples]
+    assert len(units) == len(before["Alice", "lines"][0].splitlines())
     changed = replace(pack, wording={**pack.wording, "host.role": "New role"})
     failed = run(changed, paths, endpoints_file, FakeEndpoint(recorded("responses_ok.json")),
                  gen=replace(generator_mod.load(changed), identity_fields=("home",)), only=["host"]).report
@@ -1091,6 +1094,14 @@ def test_examples_are_deterministic_and_spread_over_forms_and_kinds():
     # Spread inside a group, not the first lines of it.
     a_voice = sorted(int(e.text.split()[3]) for e in got if e.form_page == "A" and e.kind == "voice")
     assert a_voice[-1] > 10
+
+    candidates, scenes = lines_of(forms)
+    chosen = select_examples(candidates, scenes, {"A": 0, "B": 1, "C": 2}, Persona(), [],
+                             exclude=("voice line 1 ",),
+                             prefer=(re.compile("voice 1"), re.compile("voice 0")))
+    assert {e.form_page for e in chosen if "voice line 0 " in e.text} == set(forms)
+    assert not any("voice line 1 " in e.text for e in chosen)
+    assert len({e.text for e in chosen}) == len(got)
 
 
 def test_examples_respect_count_and_token_budget():

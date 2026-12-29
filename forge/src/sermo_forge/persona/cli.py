@@ -11,6 +11,7 @@ from rich.console import Console
 
 from ..config import Paths
 from ..pack import Pack
+from .capacity import MAX_JOBS
 from .command import UsageError, execute
 from .run import ERROR, FAILED
 
@@ -37,7 +38,7 @@ def register(app: typer.Typer, *, resolve: Callable[[str, Path | None], tuple[Pa
         regenerate: Annotated[bool, typer.Option(
             "--regenerate", help="With --stale: call again for the stale ones only.")] = False,
         jobs: Annotated[int | None, typer.Option(
-            "--jobs", "-j", min=1,
+            "--jobs", "-j", min=1, max=MAX_JOBS,
             help="Model calls in flight at once. Default: 3 when the persona model is "
                  "billed per request, else 1. On HTTP 429 every worker waits together.")]
             = None,

@@ -23,7 +23,8 @@ def _van_der_corput(n: int) -> float:
 
 def select_examples(cands: list[Example], scenes: list[str], rank: dict[str, int],
                     p: Persona, drops: list[re.Pattern[str]], *,
-                    exclude: tuple[str, ...] = ()) -> list[Example]:
+                    exclude: tuple[str, ...] = (),
+                    prefer: tuple[re.Pattern[str], ...] = ()) -> list[Example]:
     """About `persona.example_lines` of the person's own lines, chosen without the model.
 
     Candidates are in corpus order, `scenes[i]` being the title of the unit of `cands[i]`.
@@ -35,6 +36,7 @@ def select_examples(cands: list[Example], scenes: list[str], rank: dict[str, int
     """
     longest = p.example_tokens // 4
     groups: dict[tuple[int, str], list[Example]] = {}
+    preferred: dict[str, tuple[int, Example]] = {}
     seen: set[tuple[str, str, str]] = set()
     texts = set()
     for ex, scene in zip(cands, scenes, strict=True):
@@ -48,6 +50,13 @@ def select_examples(cands: list[Example], scenes: list[str], rank: dict[str, int
         seen.add(key)
         texts.add(ex.text)
         groups.setdefault((rank.get(ex.form_page, len(rank)), ex.kind), []).append(ex)
+        if prefer and ex.kind == "voice":
+            for priority, pattern in enumerate(prefer):
+                if pattern.fullmatch(scene):
+                    current = preferred.get(ex.form_page)
+                    if not current or priority < current[0]:
+                        preferred[ex.form_page] = priority, ex
+                    break
     order = sorted(groups, key=lambda g: (g[0], g[1] != "voice"))
     picked: list[Example] = []
     used: dict[tuple[int, str], set[int]] = {g: set() for g in order}
@@ -64,6 +73,18 @@ def select_examples(cands: list[Example], scenes: list[str], rank: dict[str, int
                 picked.append(rows[idx])
                 budget -= rows[idx].tokens
         step += 1
+    # Add a conversational recording only if it fits in place of a voice
+    # from the same form. Never sacrifice story coverage or sample count.
+    for form, (_, example) in preferred.items():
+        if example in picked:
+            continue
+        voices = [i for i, e in enumerate(picked) if e.form_page == form and e.kind == "voice"]
+        if voices:
+            index = max(voices, key=lambda i: picked[i].tokens)
+            cost = example.tokens - picked[index].tokens
+            if cost <= budget:
+                picked[index] = example
+                budget -= cost
     pos = {id(ex): i for i, ex in enumerate(cands)}
     return sorted(picked, key=lambda e: (rank.get(e.form_page, len(rank)), e.kind != "voice",
                                          pos[id(e)]))

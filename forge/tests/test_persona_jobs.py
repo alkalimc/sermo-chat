@@ -26,7 +26,7 @@ from test_persona import (  # noqa: F401  (fixtures)
     toy,
 )
 
-from sermo_forge.persona import store
+from sermo_forge.persona import capacity, store
 from sermo_forge.persona.client import CallError, Client, Gate
 from sermo_forge.persona.command import UsageError
 from sermo_forge.persona.endpoints import Endpoints, persona_target
@@ -254,6 +254,21 @@ def test_a_429_in_the_pool_is_retried(toy, paths, endpoints_file, monkeypatch): 
     assert all(o.attempts == 1 for o in called)
 
 
-def test_jobs_below_one_is_a_usage_error(toy, paths, endpoints_file):  # noqa: F811
-    with pytest.raises(UsageError, match="--jobs"):
-        run(toy, paths, endpoints_file, FakeEndpoint(OK), jobs=0)
+def test_workers_share_one_limit_even_across_clients(toy, paths, endpoints_file):  # noqa: F811
+    from contextlib import ExitStack
+
+    for jobs in (0, 6):
+        with pytest.raises(UsageError, match="--jobs"):
+            run(toy, paths, endpoints_file, FakeEndpoint(OK), jobs=jobs)
+
+    def last_request(request):
+        assert capacity.try_slot() is None
+        return httpx.Response(200, json=OK)
+
+    with ExitStack() as held:
+        for _ in range(4):
+            held.enter_context(capacity.request_slot())
+        call(client(last_request, Clock()))
+        # A completed call gives its permit back.
+        held.enter_context(capacity.request_slot())
+        assert capacity.try_slot() is None

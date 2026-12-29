@@ -24,6 +24,7 @@ from typing import Any
 import httpx
 
 from .. import llm
+from .capacity import request_slot
 from .endpoints import Role, Target
 
 
@@ -178,7 +179,8 @@ class Client:
             self.gate.wait(wasted, attempts)
             try:
                 # One attempt at a time: attempts and rate-limit waits are counted here.
-                resp = llm.complete(self._target.endpoint, req, transport=self.transport, retries=1)
+                with request_slot():
+                    resp = llm.complete(self._target.endpoint, req, transport=self.transport, retries=1)
             except llm.LlmError as exc:
                 self.gate.record(exc.status, self.retries)
                 if exc.status == 429:

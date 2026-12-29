@@ -137,6 +137,9 @@ class Generator:
     host_review: str = ""
     #: Opt in to complete sentence excerpts when no whole reference line is reusable.
     example_ends: str = ""
+    #: Ordered full matches for a representative conversational trigger per voice form.
+    #: Used only for local references. The model receives the same material.
+    example_titles: tuple[str, ...] = ()
 
     def reviewer(self, host: bool) -> str:
         return self.host_review if host else self.review

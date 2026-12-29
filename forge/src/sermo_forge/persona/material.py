@@ -69,6 +69,7 @@ class _Rules:
     def __init__(self, gen: Generator) -> None:
         self.kinds = [(src, re.compile(rx), dst) for src, rx, dst in gen.title_kinds]
         self.drops = [re.compile(rx) for rx in gen.line_drops]
+        self.example_titles = tuple(map(re.compile, gen.example_titles))
 
     def kind(self, kind: str | None, title: str) -> str | None:
         if kind is None:
@@ -191,7 +192,7 @@ class _Speech:
             return picked
         drops = self.source.rules.drops
         picked = select_examples(self.candidates, self.scenes, self.rank, params,
-                                 drops, exclude=gen.listener_terms)
+                                 drops, exclude=gen.listener_terms, prefer=self.source.rules.example_titles)
         if picked or not gen.example_ends or not params.example_lines:
             return picked
         # A single attributed line may open with an address. Keep whole sentences
@@ -209,7 +210,8 @@ class _Speech:
                     continue
                 excerpts.append(replace(ex, text=text, tokens=self.source.count(text)))
                 scenes.append(scene)
-        return select_examples(excerpts, scenes, self.rank, params, drops, exclude=gen.listener_terms)
+        return select_examples(excerpts, scenes, self.rank, params, drops,
+                               exclude=gen.listener_terms, prefer=self.source.rules.example_titles)
 
 
 def for_person(db: sqlite3.Connection, person_id: str, gen: Generator, p: Persona,

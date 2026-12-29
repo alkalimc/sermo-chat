@@ -224,6 +224,7 @@ version = "1.7.1"
 source = { editable = "." }
 dependencies = [
     { name = "anthropic" },
+    { name = "filelock" },
     { name = "httpx" },
     { name = "httpx2" },
     { name = "keyring" },
@@ -252,6 +253,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "anthropic", specifier = ">=2.25.0" },
+    { name = "filelock", specifier = ">=3.16" },
     { name = "httpx", specifier = ">=0.29.0" },
     { name = "httpx2", specifier = ">=2.18.2" },
     { name = "jieba", marker = "extra == 'zh'", specifier = ">=0.42.1" },

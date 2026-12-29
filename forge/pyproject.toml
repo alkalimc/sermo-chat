@@ -7,6 +7,7 @@ license = "Apache-2.0"
 license-files = ["compiler/LICENSE"]
 authors = [{ name = "alkalimc" }]
 dependencies = [
+    "filelock>=3.16",
     "httpx>=0.29.0",
     "mwparserfromhell>=0.7.3",
     "typer>=0.29.5",

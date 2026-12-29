@@ -54,11 +54,12 @@ def output_of(name: str) -> dict:
 
 
 @pytest.fixture(autouse=True)
-def offline(monkeypatch: pytest.MonkeyPatch) -> None:
+def offline(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """No persona test may open a socket or read a real keychain."""
     def refuse(*_a, **_k):
         raise RuntimeError("tests must not open network connections")
 
+    monkeypatch.setenv("SERMO_HOME", str(tmp_path))
     monkeypatch.setattr(socket, "socket", refuse)
     monkeypatch.setattr(socket, "create_connection", refuse)
 

@@ -70,6 +70,8 @@ class Outcome:
     prompt: tuple[str, str] | None = None
     #: The example lines stored with the subject's rows.
     lines: list[str] = field(default_factory=list)
+    #: In lines order. Kept for the report even after discarding the large inputs.
+    example_units: tuple[str, ...] = ()
 
 
 @dataclass
@@ -362,6 +364,8 @@ def _settle(ctx: Context, out: Outcome, judge: Callable[[dict], gates.Verdict],
     original, lines = out.output, out.lines
     out.output, out.lines = assemble(ctx.db, ctx.gen, out.subject, original, lines,
                                      local_material, ctx.params.capability_chars)
+    if local_material is not None:
+        out.example_units = tuple(example.unit for example in local_material.examples)
     out.verdict = judge(out.output)
     version = ctx.version_for(out.subject)
     if not out.verdict.passed:
