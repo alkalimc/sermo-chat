@@ -336,6 +336,8 @@ def for_person(db: sqlite3.Connection, person_id: str, gen: Generator, p: Person
         a for (a,) in db.execute(
             "SELECT alias FROM aliases WHERE target=? AND kind<>'disambig'", (person_id,))}
     shapes = _shapes(db)
+    row = db.execute("SELECT value FROM manifest WHERE key='scoped_speakers'").fetchone()
+    scoped = json.loads(row[0]) if row else {}
     rules = _Rules(gen)
 
     items: list[Item] = []
@@ -350,7 +352,10 @@ def for_person(db: sqlite3.Connection, person_id: str, gen: Generator, p: Person
     for uid, template, page, title, text, span_of in units:
         shape = shapes.get(template, template)
         if shape == "dialogue":
-            for speaker, words, before in _speaker_lines(text, names, sep):
+            speakers = names
+            if local := scoped.get(span_of):
+                speakers = (names - local.keys()) | {k for k, owner in local.items() if owner == person_id}
+            for speaker, words, before in _speaker_lines(text, speakers, sep):
                 attributed.add(uid)
                 words = rules.clean(words)
                 if not words or words in seen:

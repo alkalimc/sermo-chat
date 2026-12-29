@@ -299,6 +299,13 @@ def test_story_lines_carry_what_they_answer(paths):
     line = next(s for s in mat.story if s.text == "Then we wait.")
     assert line.tokens == estimate_tokens(line.before + line.text)  # context is billed
 
+    db.execute("UPDATE chunks SET span_of='local' WHERE text LIKE '%boats are late%'")
+    db.execute("INSERT OR REPLACE INTO manifest(key,value) VALUES(?,?)",
+               ("scoped_speakers", json.dumps({"local": {"Bob": "Alice", "Alice": None}})))
+    story = for_person(db, "Alice", GEN, Persona(), estimate_tokens, ": ").story
+    assert "The boats are late again." in {s.text for s in story}
+    assert "Then we wait." not in {s.text for s in story}
+
 
 def test_line_drops_remove_matching_lines_only(paths):
     db = open_db(paths)
