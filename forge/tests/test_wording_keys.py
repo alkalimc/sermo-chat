@@ -7,6 +7,8 @@ import os
 import re
 from pathlib import Path
 
+import pytest
+
 from sermo_forge.report.figures import wording_keys
 
 REPO = Path(__file__).resolve().parents[2]
@@ -43,13 +45,53 @@ def params(prefix: str, schema: dict) -> set[str]:
     return out
 
 
-def test_key_list_matches_sources():
-    found = collect(REPO)
-    if os.environ.get("UPDATE_SNAPSHOTS"):
-        LIST.write_text("\n".join(found) + "\n", encoding="utf-8")
-    assert wording_keys() == found, "run with UPDATE_SNAPSHOTS=1 to regenerate wording_keys.txt"
-    assert sum(k.startswith("harness.") for k in found) >= 40
-    assert sum(k.startswith("tool.") for k in found) >= 17
+def test_catalogs_cover_application_and_project_only_content():
+    from sermo_forge.host import CONTENT, validate_wording, vocabulary
+
+    crates = REPO / "engine/crates"
+    ui = REPO / "frontend/ui/src"
+    terminal = crates / "sermo-terminal/src/chat"
+    zh = json.loads((ui / "i18n/zh.json").read_text())
+    cli = json.loads((terminal / "zh.json").read_text())
+    model = json.loads((crates / "prompt/src/zh.json").read_text())
+    assert set(collect(REPO)) == zh.keys() | cli.keys() | model.keys()
+
+    contract = json.loads((crates / "api/src/content.json").read_text())
+    fields = [k for group in contract.values() for k in group]
+    assert len(fields) == len(set(fields))
+    assert not any(k.startswith(("cli.", "menu.", "harness.", "tool.", "error.")) for k in fields)
+    assert set(wording_keys()) <= set(fields)
+    # Project the desktop subset and only shared labels used by the terminal.
+    literals = set()
+    for path in terminal.rglob("*.rs"):
+        if "tests" not in path.parts and path.name != "tests.rs":
+            literals.update(re.findall(r'"([\w.]+)"', path.read_text()))
+    shared = {key: value for key, value in zh.items()
+              if key in literals or key.startswith(("error.", "mode.", "lang.", "action.", "chat."))}
+    for path, value in [
+        (LIST.with_name("content.json"), contract),
+        (ui / "config/content.json", {k: contract[k] for k in ("identity", "localized")}),
+        (terminal / "shared.zh.json", shared),
+    ]:
+        if os.environ.get("UPDATE_SNAPSHOTS"):
+            path.write_text(json.dumps(value, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        assert json.loads(path.read_text()) == value, "regenerate with UPDATE_SNAPSHOTS=1"
+    assert contract == CONTENT
+    assert vocabulary({}, {"zh_CN": {"host.name": "馆员"}}) == {"i18n.zh-cn.host.name": "馆员"}
+    from sermo_forge import __version__
+    from sermo_forge.host import pack_options
+    terms = vocabulary({"locale": "zh-CN", "host.address": "读者"},
+                       {"zh": {"host.name": "馆员", "person.noun": "成员"},
+                        "zh-CN": {"host.name": "管理员"}, "en": {"host.name": "Librarian"}})
+    assert terms["i18n.zh-cn.host.name"] == "管理员" and "host.name" not in terms
+    assert terms["i18n.zh.person.noun"] == "成员" and "person.noun" not in terms
+    assert vocabulary(terms) == terms
+    assert pack_options({"wording": terms})["version"] == __version__
+    assert pack_options({"version": "2.0.0"}) == {"version": "2.0.0"}
+    for key in ["menu.app", "i18n.en.menu.app", "harness.rules", "cli.help", "tool.search",
+                "i18n.zh.host.manner", "i18n..host.name", "user.title", "clock.in_world"]:
+        with pytest.raises(ValueError):
+            validate_wording({key: "invalid"})
 
 
 def test_missing_figure_counts_unworded_keys():
@@ -61,4 +103,5 @@ def test_missing_figure_counts_unworded_keys():
     value, _shown = _d_wording_missing(SimpleNamespace(pack=SimpleNamespace(wording={})), None)
     assert value == len(keys)
     full = dict.fromkeys(keys, "x")
+    full["locale"] = "en"
     assert _d_wording_missing(SimpleNamespace(pack=SimpleNamespace(wording=full)), None)[0] == 0

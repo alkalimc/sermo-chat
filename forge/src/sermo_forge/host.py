@@ -1,6 +1,11 @@
 """Host settings consumed by the shared compiler."""
 from pathlib import Path
 
+from . import __version__
+from .vocabulary import CONTENT, validate_wording, vocabulary
+
+__all__ = ["CONTENT", "validate_wording", "vocabulary", "pack_options", "register"]
+
 COMMAND = "forge"
 DESCRIPTION = "Turn a collaborative wiki into a retrieval-grounded character corpus."
 ENV_PACK = "SERMO_PACK"
@@ -11,6 +16,17 @@ PROJECT_URL = ""
 USER_AGENT = "sermo-forge"
 BUILTIN_ROOT = None
 WORDING_KEYS = Path(__file__).with_name("wording_keys.txt")
+
+
+def pack_options(options):
+    """Apply product defaults after the last wiki layer, before freezing a Pack."""
+    result = dict(options)
+    result.setdefault("version", __version__)
+    if options.get("wording") or options.get("host_layers"):
+        result.setdefault("requires_app", ">=1.7.1-rc1")
+        if "wording" in options:
+            result["wording"] = vocabulary(options["wording"])
+    return result
 
 
 def register(cli):

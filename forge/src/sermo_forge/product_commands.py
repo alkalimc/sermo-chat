@@ -6,6 +6,7 @@ from typing import Annotated
 
 import typer
 
+from .vocabulary import vocabulary
 from .corpus import refresh_metadata
 from .persona import cli as persona_cli
 
@@ -20,7 +21,7 @@ def register_commands(cli):
             refresh_metadata(paths.folio, pk, section)
         except (ValueError, sqlite3.Error) as exc:
             cli.die(str(exc), "run forge build")
-        count = len(pk.wording) if section == "wording" else len(pk.extensions)
+        count = len(vocabulary(pk.wording)) if section == "wording" else len(pk.extensions)
         label = "wording keys" if section == "wording" else "extensions"
         cli.console.print(f"[green]{paths.folio}[/green]  {count} {label}")
 
@@ -42,9 +43,10 @@ def register_commands(cli):
     ) -> None:
         """Export the pack's wording as JSON, for the UI's browser preview (dev only)."""
         pk, _ = cli.resolve(pack, home)
-        out.write_text(json.dumps(dict(pk.wording), ensure_ascii=False, indent=1, sort_keys=True)
+        words = vocabulary(pk.wording)
+        out.write_text(json.dumps(words, ensure_ascii=False, indent=1, sort_keys=True)
                        + "\n", encoding="utf-8")
-        cli.console.print(f"[green]{out}[/green]  {len(pk.wording)} keys")
+        cli.console.print(f"[green]{out}[/green]  {len(words)} keys")
 
 
     persona_cli.register(cli.app, resolve=cli.resolve, die=cli.die, console=cli.console)
