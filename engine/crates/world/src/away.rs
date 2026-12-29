@@ -29,7 +29,7 @@ struct Spent {
 }
 
 fn day_key(now: Now) -> i32 {
-    let d = now.local_date();
+    let d = now.usage_date();
     d.year * 10_000 + i32::from(d.month) * 100 + i32::from(d.day)
 }
 
@@ -64,7 +64,7 @@ pub fn spent_slots(conn: &Connection, now: Now) -> Result<u32> {
 /// Whether the visit slot of the part now is in was spent away.
 pub fn visit_slot_spent(conn: &Connection, now: Now) -> Result<bool> {
     let spent: Spent = settings::get(conn, SPENT)?.unwrap_or_default();
-    Ok(now.ms < spent.visits_until)
+    Ok(spent.day == day_key(now) && now.ms < spent.visits_until)
 }
 
 /// Turn it off and settle the time away. `None` when it was not on. Otherwise the texts of
@@ -83,8 +83,9 @@ pub fn end(conn: &Connection, now: Now, params: &Params) -> Result<Option<Vec<St
     spent.day = day_key(now);
     let pace = params.pacing.get(settings::intensity(conn)?);
     let visits = Slots::new(quiet.as_ref(), now, pace.daily_total, 0);
-    spent.slots += visits.passed_since(now, since);
-    if let Some(end) = visits.part_spent_since(now, since) {
+    let active_since = since.max(now.usage_boundary(0) - 1);
+    spent.slots += visits.passed_since(now, active_since);
+    if let Some(end) = visits.part_spent_since(now, active_since) {
         spent.visits_until = spent.visits_until.max(end);
     }
     settings::set(conn, SPENT, &spent)?;

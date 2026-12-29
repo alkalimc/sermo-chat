@@ -11,6 +11,9 @@ from pathlib import Path
 
 ENGINE = Path(__file__).resolve().parent
 PORTABLE = (
+    "releases",
+    "config-file",
+    "diagnostics",
     "api",
     "world",
     "plugin-api",
@@ -21,6 +24,8 @@ PORTABLE = (
     "media",
 )
 CORE = {"folio", "index", "eval", "retrieval-cli"}
+# The migration utility is a separate maintenance tool, never an app sidecar.
+EXECUTABLES = {"sermo", "sermo-migrate"}
 REGISTRY = "registry+https://github.com/rust-lang/crates.io-index"
 SOURCES = {
     "frontend": "sermo-ui",
@@ -112,7 +117,9 @@ def check_layers(policy, test_support=None):
             )
         if name in PORTABLE:
             require(deps & policy.keys() <= set(PORTABLE), f"{name} must stay portable")
-    for name in ("api", "llm", "plugin-api", "world"):
+    require(local["world"] <= {"releases"}, "world may only import the standalone version rules")
+    require(local["diagnostics"] <= {"config-file"}, "logs may only read local configuration")
+    for name in ("api", "llm", "plugin-api", "releases", "config-file"):
         require(
             not local[name], f"{name} must remain independent of other workspace crates"
         )
@@ -122,7 +129,7 @@ def check_layers(policy, test_support=None):
         "model-service",
         "runtime",
         "sermo",
-        "sermo-cli",
+        "sermo-terminal",
     }:
         forbidden = reachable[name] & adapters
         require(
@@ -131,9 +138,9 @@ def check_layers(policy, test_support=None):
     # A client may reach storage, agents and transports through its published
     # application/runtime edges only. Check every other path, including helpers
     # newly introduced alongside an edit to the direct dependency allowlist.
-    for name in ("sermo", "sermo-cli"):
+    for name in ("sermo", "sermo-terminal"):
         entry_points = {"api", "application", "runtime", "media"}
-        entry_points.add("sermo-cli" if name == "sermo" else "retrieval-cli")
+        entry_points.add("sermo-terminal" if name == "sermo" else "retrieval-cli")
         bypass = set(policy[name]) - entry_points
         for child in bypass & policy.keys():
             bypass.update(reachable[child])
@@ -221,7 +228,7 @@ def check_lock(packages, workspace):
                 candidates = candidates.intersection(suffix)
             require(
                 len(candidates) == 1
-                and pin == "=" + next(iter(candidates)).split("+")[0],
+                and pin == "=" + (next(iter(candidates)) if dep in policy else next(iter(candidates)).split("+")[0]),
                 f"Cargo.lock does not match the exact version of {dep}",
             )
             used.add(dep)
@@ -230,8 +237,48 @@ def check_lock(packages, workspace):
     return [(name, p["version"]) for name, p in locals_.items()]
 
 
+# Product logic and protocol mapping must stay portable. Native API calls
+# belong to adapters. Cargo's dependency policy alone cannot catch std::os
+# or conditional compilation hidden inside an otherwise portable member.
+PORTABLE_LOGIC = frozenset({
+    "api", "agent", "agent-bridge", "world", "projection", "prompt",
+    "runtime", "model", "llm", "config-file", "releases", "plugin-api",
+})
+
+
+def check_platform_boundaries(engine):
+    platform = re.compile(
+        r"\b(?:std|core)::os::(?:windows|unix|macos)\b"
+        r"|\bcfg!?\s*\([^)]*\b(?:windows|unix|target_os|target_family)\b",
+        re.DOTALL,
+    )
+    for name in sorted(PORTABLE_LOGIC):
+        for source in (engine / "crates" / name / "src").rglob("*.rs"):
+            code = re.sub(r"(?m)^\s*//.*$", "", source.read_text(encoding="utf-8"))
+            require(not platform.search(code),
+                    f"Platform branch in {source.relative_to(engine)} belongs in an adapter")
+
+
+def check_executables(engine):
+    metadata = json.loads(subprocess.check_output(
+        ["cargo", "metadata", "--no-deps", "--format-version", "1", "--locked", "--offline"],
+        cwd=engine, text=True,
+    ))
+    actual = sorted(
+        (package["name"], target["name"])
+        for package in metadata["packages"]
+        for target in package["targets"]
+        if "bin" in target["kind"]
+    )
+    require(
+        actual == sorted((name, name) for name in EXECUTABLES),
+        f"Unexpected executable targets: {actual}",
+    )
+
+
 def check_workspace(engine, partial):
     engine = engine.resolve()
+    check_platform_boundaries(engine)
     root = toml(engine / "Cargo.toml")
     workspace = root["workspace"]
     release = workspace["package"]["version"]
@@ -270,11 +317,10 @@ def check_workspace(engine, partial):
                 path.parent.relative_to(engine).as_posix() in members,
                 f"Unregistered crate: {path}",
             )
-    # The unified app links the same library as the terminal-only executable.
     libraries = {
         Path(m).name: m
         for m in members
-        if not m.startswith("bins/") or m == "bins/sermo-cli"
+        if not m.startswith("bins/")
     }
     for name, spec in workspace["dependencies"].items():
         if isinstance(spec, dict):
@@ -288,7 +334,7 @@ def check_workspace(engine, partial):
             spec = spec.get("version")
         require(
             isinstance(spec, str)
-            and re.fullmatch(r"=\d+\.\d+\.\d+(?:-[\w.-]+)?", spec),
+            and re.fullmatch(r"=\d+\.\d+\.\d+(?:-[\w.-]+|\+rev\.[1-9]\d*)?", spec),
             f"Exact version required for {name}",
         )
     locked = check_lock(toml(engine / "Cargo.lock")["package"], workspace)
@@ -301,7 +347,7 @@ def check_workspace(engine, partial):
             if member.startswith("core/"):
                 version = pin["version"].removeprefix("=")
             require(
-                re.fullmatch(r"\d+\.\d+\.\d+", version)
+                re.fullmatch(r"\d+\.\d+\.\d+(?:-rc[1-9]\d*|\+rev\.[1-9]\d*)?", version)
                 and pin == {"version": "=" + version, "path": member},
                 f"{name} needs an exact path and version",
             )
@@ -311,6 +357,26 @@ def check_workspace(engine, partial):
             continue
         manifest = toml(path)
         package = manifest["package"]
+        expected_bins = (
+            [{"name": name, "path": "src/main.rs"}] if name in EXECUTABLES else []
+        )
+        require(
+            manifest.get("bin", []) == expected_bins,
+            f"Unexpected executable declaration in {name}",
+        )
+        if name in {"sermo-terminal", "sermo"}:
+            require(
+                package.get("autobins") is False,
+                f"{name} must disable automatic binary discovery",
+            )
+        if name not in EXECUTABLES and package.get("autobins", True):
+            src = path.parent / "src"
+            require(
+                not (src / "main.rs").exists()
+                and not any((src / "bin").glob("*.rs"))
+                and not any((src / "bin").glob("*/main.rs")),
+                f"Unexpected executable source in {name}",
+            )
         declared = version if member.startswith("core/") else {"workspace": True}
         require(
             package["name"] == name and package["version"] == declared,
@@ -332,6 +398,8 @@ def check_workspace(engine, partial):
         sorted(locked) == sorted(expected),
         "Cargo.lock local packages do not match source pins",
     )
+    if not partial:
+        check_executables(engine)
     return release
 
 
@@ -392,7 +460,7 @@ def check_releases(root, release, partial):
     forge = toml(root / "forge/pyproject.toml")
     require(forge["project"]["version"] == release, "Forge and engine versions differ")
     pin = forge["tool"]["hatch"]["build"]["hooks"]["custom"]["compiler-version"]
-    require(re.fullmatch(r"\d+\.\d+\.\d+", pin), "Pin a single compiler version")
+    require(re.fullmatch(r"\d+\.\d+\.\d+(?:-rc[1-9]\d*|\+rev\.[1-9]\d*)?", pin), "Pin a single compiler version")
     ui = root / "frontend/ui/package.json"
     if not partial or ui.exists():
         manifest = json.loads(ui.read_text(encoding="utf-8"))

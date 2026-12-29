@@ -654,3 +654,156 @@ async fn cancelling_an_ordinary_turn_discards_only_its_own_draft() {
         }
     }
 }
+
+#[tokio::test]
+async fn a_retired_find_cannot_keep_introducing_its_topic_or_run_again() {
+    for operation in ["delete", "rewind", "regenerate"] {
+        let e = env(WireApi::Chat);
+        let host = e.agent.with_world(|w| channel::host(w).unwrap());
+        e.fake.push([
+            call("find_people", json!({"topic": "forge blade"})),
+            say("Try them."),
+        ]);
+        let question = e.agent.send(host, "Who knows?", None).await.unwrap();
+        let offer = e.agent.history(host, None, 10).unwrap().pop().unwrap();
+        let result = id_of(&e, host, "Try them.");
+        let who = offer
+            .actions
+            .iter()
+            .find_map(|a| match a {
+                api::views::ToolAction::FindPeople { persons, .. } => persons.first(),
+                _ => None,
+            })
+            .unwrap();
+        let dm = direct(&e, &who.id.0);
+        e.agent
+            .found_opening(dm, result, None, "forge blade")
+            .await
+            .unwrap();
+        assert_eq!(texts(&e, dm).len(), 1);
+        e.clock.advance(60_000);
+        match operation {
+            "delete" => {
+                e.fake.push([
+                    call("find_people", json!({"topic": "tower river"})),
+                    say("Another option."),
+                ]);
+                e.agent.send(host, "another question", None).await.unwrap();
+                e.agent.delete_message(host, question).unwrap();
+                let kept = e.agent.history(host, None, 50).unwrap();
+                assert_eq!(kept[0].text, "Try them.");
+                assert!(kept[0].actions.is_empty());
+                assert!(!kept.last().unwrap().actions.is_empty());
+            }
+            "rewind" => {
+                let words = e.agent.rewind(host, question).unwrap();
+                e.fake.push([say("A fresh answer.")]);
+                e.agent.send(host, &words, None).await.unwrap();
+                assert!(
+                    e.agent
+                        .history(host, None, 10)
+                        .unwrap()
+                        .iter()
+                        .all(|m| m.actions.is_empty())
+                );
+            }
+            _ => {
+                // An abandoned regeneration must leave the introduction alone.
+                drop(e.agent.begin_regenerate(host, result).unwrap());
+                assert_eq!(texts(&e, dm).len(), 1);
+                e.fake.push([say("New reply.")]);
+                e.agent.regenerate(host, result).await.unwrap();
+            }
+        }
+        assert!(texts(&e, dm).is_empty(), "{operation}");
+        assert!(
+            e.agent
+                .found_opening(dm, result, None, "forge blade")
+                .await
+                .is_err()
+        );
+        assert!(texts(&e, dm).is_empty());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_busy_introduced_channel_can_complete_before_retracting_the_offer() {
+    use world::{Actor, message};
+    for how in ["delete", "rewind", "regenerate"] {
+        let e = env(WireApi::Chat);
+        let host = e.agent.with_world(|w| channel::host(w).unwrap());
+        let bo = e.agent.open_direct(&p("bo")).unwrap();
+        let (q, source) = e.agent.with_world(|w| {
+            let q =
+                message::append(w, host, &Actor::User, "Who knows tea?", None, None, T0).unwrap();
+            let actions =
+                json!([{"tool":"find_people","topic":"tea","persons":[{"id":"bo","name":"bo"}]}]);
+            let a = message::append(w, host, &Actor::Host, "Try here", Some(&actions), None, T0)
+                .unwrap();
+            (q, a)
+        });
+        e.agent
+            .found_opening(bo, source, None, "tea")
+            .await
+            .unwrap();
+        let hold = Hold::new(2);
+        e.fake.hold(&hold);
+        e.fake
+            .push([say("Answer in another conversation."), say("New answer.")]);
+        let agent = e.agent.clone();
+        let turn = tokio::spawn(async move {
+            agent
+                .send(bo, "Opening another independent question", None)
+                .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while hold.seen() < 1 {
+                tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let busy = match how {
+            "delete" => e.agent.delete_message(host, q),
+            "rewind" => e.agent.rewind(host, q).map(|_| ()),
+            _ => e.agent.regenerate(host, source).await,
+        };
+        assert!(matches!(busy, Err(agent::Error::Busy)), "{how} {busy:?}");
+        assert_eq!(e.agent.history(host, None, 50).unwrap().len(), 2);
+        assert_eq!(
+            e.agent
+                .history(bo, None, 50)
+                .unwrap()
+                .iter()
+                .filter(|m| m.service)
+                .count(),
+            1
+        );
+        hold.release();
+        turn.await.unwrap().unwrap();
+        let pre = e.agent.history(bo, None, 50).unwrap();
+        assert_eq!(pre.len(), 3);
+        assert_eq!(pre.last().unwrap().text, "Answer in another conversation.");
+        match how {
+            "delete" => e.agent.delete_message(host, q).unwrap(),
+            "rewind" => {
+                e.agent.rewind(host, q).unwrap();
+            }
+            _ => e.agent.regenerate(host, source).await.unwrap(),
+        }
+        let rows = e.agent.history(bo, None, 50).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].text, "Opening another independent question");
+        assert_eq!(rows[1].text, "Answer in another conversation.");
+        assert!(rows.iter().all(|m| !m.service));
+        let old = e.agent.history(host, None, 50).unwrap();
+        assert!(old.iter().all(|m| m.actions.is_empty()));
+        assert!(
+            e.agent
+                .found_opening(bo, source, None, "tea")
+                .await
+                .is_err()
+        );
+    }
+}

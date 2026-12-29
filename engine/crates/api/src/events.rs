@@ -50,6 +50,9 @@ events! {
     TurnActivity {
         pub channel: ChannelId,
         pub author: Author,
+        /// The user message this turn is answering, if any.
+        #[serde(default,skip_serializing_if="Option::is_none")]
+        pub question: Option<MessageId>,
         pub state: ActivityState,
     }
 
@@ -162,6 +165,8 @@ pub enum ActivityFailure {
     QuotaExhausted,
     /// The endpoint refused a request that carried a picture: this model cannot see it.
     ImageUnsupported,
+    /// This model refused a native document input.
+    DocumentUnsupported,
     /// The endpoint answered twice with canned boilerplate instead of a reply.
     Refused,
     /// The model call outlasted its time allowance.

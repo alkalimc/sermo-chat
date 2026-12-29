@@ -17,12 +17,29 @@ fn nonempty(s: String) -> Option<String> {
 }
 
 impl Engine {
-    /// Check the file as a corpus, remember it for the next start and ask the front end to
-    /// open the home again on it.
+    /// Serialize tray and window switches, prepare everything fallible first,
+    /// then commit the pointers, retire this engine and publish its replacement.
     pub(crate) fn set_corpus_impl(&self, path: &str) -> ApiResult<()> {
-        let path = corpus::choose(path)?;
-        self.home.set_chosen_corpus(&path).map_err(super::io)?;
-        (self.ports.restart)();
+        let _picker = self.picker.try_acquire().map_err(|_| ApiError::Busy)?;
+        let _pause = self.pause_save()?;
+        let selection = corpus::Selection::for_switch(
+            path,
+            self.params.retrieve.clone(),
+            &self.home.prompts(),
+        )?;
+        let selected = selection.corpus.clone().ok_or(ApiError::NotFound)?;
+        let commit = self
+            .ports
+            .prepare_corpus
+            .as_ref()
+            .map(|prepare| prepare(selection))
+            .transpose()?;
+        self.leave_for_corpus(&selected)?;
+        if let Some(commit) = commit {
+            commit();
+        } else {
+            (self.ports.restart)();
+        }
         Ok(())
     }
 

@@ -85,6 +85,17 @@ impl AppInfo {
     }
 }
 
+/// Content-free environment and bounded event history. The optional module
+/// list stays separate so the user can leave it out before sharing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct DiagnosticReport {
+    pub enabled: bool,
+    pub has_logs: bool,
+    pub environment: String,
+    pub modules: String,
+    pub events: String,
+}
+
 /// What the last check for a newer release found.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
 pub struct UpdateStatus {
@@ -424,9 +435,41 @@ pub struct RosterRow {
     pub has_persona: bool,
     /// Whether the user has talked with them before, whatever their mode is now.
     pub talked: bool,
+    /// Last contact across trust bands, for sorting people independently of trust.
+    pub last_contact: Option<Timestamp>,
+    /// Relationship score for breaking ties in the client.
+    pub trust: Option<u8>,
     pub recent: Option<Activity>,
     /// People they often appear with in the corpus.
     pub companions: Vec<PersonRef>,
+}
+
+impl RosterRow {
+    /// Roster timestamps are emitted with one UTC offset and second precision.
+    /// Desktop clients can overlay live activity and use locale-aware name collation.
+    pub fn display_order(&self, other: &Self) -> std::cmp::Ordering {
+        let rank = |mode| match mode {
+            Mode::Enabled => 0,
+            Mode::Frozen => 1,
+            Mode::Disabled => 2,
+        };
+        rank(self.mode)
+            .cmp(&rank(other.mode))
+            .then_with(|| other.last_contact.cmp(&self.last_contact))
+            .then_with(|| other.talked.cmp(&self.talked))
+            .then_with(|| other.trust.cmp(&self.trust))
+            .then_with(|| self.person.name.cmp(&other.person.name))
+            .then_with(|| self.person.id.cmp(&other.person.id))
+    }
+}
+
+impl Roster {
+    /// The relationship bands in the wire format are independent of the people list.
+    pub fn into_display_rows(self) -> Vec<RosterRow> {
+        let mut rows: Vec<_> = self.groups.into_iter().flat_map(|g| g.rows).collect();
+        rows.sort_by(RosterRow::display_order);
+        rows
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Type)]
@@ -440,8 +483,6 @@ pub struct PersonPage {
     pub has_persona: bool,
     pub last_seen: Option<Timestamp>,
     pub companions: Vec<PersonRef>,
-    /// Read-aloud voice; `None` = endpoint default.
-    pub voice: Option<String>,
     pub channel: Option<ChannelId>,
 }
 
@@ -485,6 +526,19 @@ pub struct ChannelSummary {
     pub unread: u32,
 }
 
+/// A reference to a message in the chat info panel. Never includes attachment bytes.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Type)]
+pub struct SharedItem {
+    pub id: MessageId,
+    pub author: Author,
+    pub forwarded_from: Option<Author>,
+    pub at: Timestamp,
+    pub photo: bool,
+    pub file_name: Option<String>,
+    /// Only populated for messages containing an HTTP(S) link candidate.
+    pub link_text: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Type)]
 pub struct Message {
     /// Preserve the exact storage identity before projecting timestamps or
@@ -492,6 +546,9 @@ pub struct Message {
     #[serde(skip)]
     #[specta(skip)]
     pub anchor_fingerprint: String,
+    /// Original question for a lookup acknowledgement, while a final answer is pending.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress_for: Option<MessageId>,
     pub id: MessageId,
     pub channel: ChannelId,
     pub author: Author,
@@ -499,12 +556,15 @@ pub struct Message {
     pub text: String,
     /// Visible action lines, in call order.
     pub actions: Vec<ToolAction>,
-    /// The picture the user attached, as a `data:` URL.
+    /// The user attachment as a `data:` URL.
     pub attachment: Option<MediaFile>,
+    /// An original document rather than an inline picture.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_name: Option<String>,
     /// A picture was attached but is gone; show a placeholder.
     pub picture_lost: bool,
     pub cites: Vec<Citation>,
-    /// Low: render the thin-archive marker.
+    /// Retrieval confidence for clients that need the underlying score band.
     pub confidence: Option<Confidence>,
     /// Who wrote the original, when this is a forwarded copy in a person's or the host's
     /// direct channel. Copies kept in the favorites carry no mark: they show their
@@ -513,7 +573,7 @@ pub struct Message {
     pub forwarded_from: Option<Author>,
     /// The earlier message in this channel this one answers.
     #[serde(default)]
-    pub reply: Option<Quote>,
+    pub reply: Option<Box<Quote>>,
     /// In the favorites, when the saved message was first written; `at` is when it was
     /// saved.
     #[serde(default)]
@@ -531,6 +591,9 @@ pub struct Message {
 pub struct Quote {
     pub id: MessageId,
     pub author: Author,
+    /// Original sender of a forwarded message, even outside the loaded history.
+    #[serde(default)]
+    pub forwarded_from: Option<Author>,
     /// The original's text, cut to `QUOTE_CHARS`; scene lines are still in it.
     pub text: String,
     /// The original carried a picture.
@@ -555,6 +618,9 @@ pub enum ForwardTo {
 /// An image the user attaches; sent to the model as a multimodal part.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
 pub struct ImagePart {
+    /// Set only for original documents. A missing name keeps legacy image requests compatible.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_name: Option<String>,
     /// `image/png`, `image/jpeg`, ...
     pub mime: String,
     pub data_base64: String,
@@ -737,6 +803,9 @@ pub struct FactFilter {
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, Type)]
 pub struct FactList {
+    /// The selection that owns the ids in this snapshot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub save: Option<String>,
     pub total: u32,
     pub deleted: u32,
     pub items: Vec<FactView>,
@@ -804,6 +873,10 @@ pub enum QuotaBand {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Type)]
 pub struct QuotaWindow {
+    #[serde(default)]
+    pub calls: f64,
+    #[serde(default)]
+    pub limit: f64,
     /// Fraction of the limit used, 0 and up.
     pub used: f64,
     /// When enough usage rolls out of the window to leave the current band.
@@ -829,14 +902,55 @@ pub struct ShapeSpend {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Type)]
+pub struct UsageRow {
+    pub billing: crate::endpoints::Billing,
+    pub channel: Option<ChannelId>,
+    pub model: String,
+    pub usage: DailyUsage,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Type)]
+pub struct UsageDay {
+    pub date: String,
+    pub rows: Vec<UsageRow>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Type)]
+pub struct UsageHistory {
+    pub days: Vec<UsageDay>,
+    pub earlier: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Type)]
+pub struct DailyUsage {
+    pub shape: CallShape,
+    pub calls: u32,
+    pub unreported: u32,
+    pub uncached: f64,
+    pub cached: f64,
+    pub output: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Type)]
 pub struct QuotaStatus {
+    /// Raw tokens since 04:00 local time, independent of the rolling quota.
+    #[serde(default)]
+    pub today: Vec<DailyUsage>,
     pub tier: Tier,
     pub band: QuotaBand,
     /// The rolling hour; `None` on the tier without a window.
     pub window: Option<QuotaWindow>,
+    #[serde(default)]
+    pub host_window: Option<QuotaWindow>,
+    #[serde(default)]
+    pub tokens_per_request: f64,
     pub spent: Vec<ShapeSpend>,
     /// Most openings a day this tier allows.
     pub visits_per_day: u32,
+    #[serde(default)]
+    pub visits_today: u32,
+    #[serde(default)]
+    pub away_slots: u32,
 }
 
 // ---- settings ----
@@ -913,6 +1027,8 @@ pub enum SaveState {
     NeedsMigration,
     /// A newer app's format.
     Newer,
+    /// Valid data, but its declared requirements exclude this reader.
+    Incompatible,
     /// Not a readable save.
     Unreadable,
 }
@@ -1034,8 +1150,6 @@ pub struct RolesView {
     pub chat: Role,
     #[serde(default)]
     pub host: Option<Role>,
-    #[serde(default)]
-    pub tts: Option<Role>,
 }
 
 impl From<Roles> for RolesView {
@@ -1043,7 +1157,6 @@ impl From<Roles> for RolesView {
         Self {
             chat: roles.chat,
             host: roles.host,
-            tts: roles.tts,
         }
     }
 }
@@ -1080,5 +1193,4 @@ pub enum RoleKind {
     Chat,
     /// The in-world assistant; absent, it uses the chat role.
     Host,
-    Tts,
 }

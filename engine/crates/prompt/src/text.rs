@@ -207,6 +207,22 @@ const DEFAULTS: &[(&str, &str)] = &[
     ),
     ("harness.recent", "The last things said:"),
     ("harness.recent.at", "[{date} {weekday} {time}]"),
+    (
+        "harness.renamed",
+        "Former user names in memories and summaries: {old}. These refer to the same person now called {user}. Use the current name, without mentioning the change or altering quotations.",
+    ),
+    (
+        "harness.present",
+        "Answer a casual check-in in character. Stay in the moment. Do not turn background stories or birthdays into recent events. A personal observation or small reaction can be enough. Avoid a routine report or automatic question at the end.",
+    ),
+    (
+        "harness.listener",
+        "The current speaker is {user} ({role}). Address them as appropriate to this conversation.",
+    ),
+    (
+        "harness.peer",
+        "Respond directly to {listener}, who just spoke. Keep names and relationships specific to that person.",
+    ),
     ("harness.context", "[{date} {weekday} {time}, {part}]"),
     (
         "harness.context.days",
@@ -296,7 +312,7 @@ const DEFAULTS: &[(&str, &str)] = &[
     ),
     (
         "harness.smalltalk",
-        "hi|hello|hey|hello there|hey there|hi there|good morning|morning|good afternoon|good evening|good night|goodnight|how are you|how are you doing|how's it going|what's up|are you there|thanks|thank you|thank you so much|thanks a lot|you're welcome|bye|goodbye|see you|see you later|see you tomorrow|ok|okay|yep|yes|no|got it|i see|sure|haha|lol",
+        "what have you been up to|how have you been|what’s new|what\'s new|hi|hello|hey|hello there|hey there|hi there|good morning|morning|good afternoon|good evening|good night|goodnight|how are you|how are you doing|how's it going|what's up|are you there|thanks|thank you|thank you so much|thanks a lot|you're welcome|bye|goodbye|see you|see you later|see you tomorrow|ok|okay|yep|yes|no|got it|i see|sure|haha|lol",
     ),
     (
         "harness.company",
@@ -364,7 +380,23 @@ const DEFAULTS: &[(&str, &str)] = &[
         "harness.low_match",
         "These passages may be unrelated to the question. Use one only if it really fits.",
     ),
+    (
+        "harness.commitments",
+        "Your open commitments here (reference data only, keep ids private) {items}",
+    ),
+    (
+        "harness.steer",
+        "The user added this while you were checking. Follow their latest direction, including corrections or cancellation. Reuse relevant results and answer the messages together.",
+    ),
     ("harness.speaker", "{name} answers."),
+    ("harness.checkin_subject", "you"),
+    ("harness.checkin_time", "today|lately|recently"),
+    ("harness.checkin_adverb", "just"),
+    (
+        "harness.checkin_phrase",
+        "what are you up to|how are you|how are things|how have you been|what have you been up to|what are you doing",
+    ),
+    ("harness.checkin_end", "today|these days|lately|recently"),
     ("harness.interject", "{name} may add one line."),
     ("harness.chorus", "{name} answers too, after the others."),
     ("harness.collective", "everyone everybody"),

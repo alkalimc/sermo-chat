@@ -144,7 +144,7 @@ def test_endpoints_reject_what_the_engine_rejects(text, message):
 
 def test_endpoints_path_follows_sermo_home(monkeypatch, tmp_path):
     monkeypatch.setenv("SERMO_HOME", str(tmp_path))
-    assert default_path() == tmp_path / "endpoints.toml"
+    assert default_path() == tmp_path / "settings.toml"
     with pytest.raises(EndpointsError) as exc:
         Endpoints.load()
     assert "--endpoints" in exc.value.hint

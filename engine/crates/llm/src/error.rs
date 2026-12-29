@@ -72,6 +72,50 @@ impl Error {
         )
     }
 
+    /// Distinguish capability failures from authentication, quota and bad files.
+    pub fn rejects_document(&self) -> bool {
+        let message = match self {
+            Self::Http {
+                status: 400 | 415 | 422,
+                message,
+            }
+            | Self::Endpoint(message) => message.to_lowercase(),
+            _ => return false,
+        };
+        if [
+            "malformed",
+            "corrupt",
+            "damaged",
+            "encrypted",
+            "password",
+            "too large",
+            "invalid pdf",
+            "损坏",
+            "加密",
+        ]
+        .iter()
+        .any(|s| message.contains(s))
+        {
+            return false;
+        }
+        ["file", "document", "pdf", "文件", "文档"]
+            .iter()
+            .any(|s| message.contains(s))
+            && [
+                "not support",
+                "unsupported",
+                "not allowed",
+                "not permitted",
+                "unknown type",
+                "invalid value: 'file'",
+                "invalid value: 'input_file'",
+                "only support",
+                "不支持",
+            ]
+            .iter()
+            .any(|s| message.contains(s))
+    }
+
     /// Whether another attempt can help: rate limits, server errors, network failures.
     pub fn retryable(&self) -> bool {
         match self {

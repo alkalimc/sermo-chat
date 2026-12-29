@@ -1,6 +1,6 @@
 [project]
 name = "sermo-forge"
-version = "1.2.0"
+version = "1.7.1"
 description = "Sermo Forge builds character corpora and prompt packs from MediaWiki revisions"
 requires-python = ">=3.15"
 license = "Apache-2.0"
@@ -46,7 +46,7 @@ dev-mode-dirs = ["src"]
 
 [tool.hatch.build.hooks.custom]
 path = "hatch_build.py"
-compiler-version = "1.0.0"
+compiler-version = "1.7.1"
 
 [tool.hatch.build.targets.sdist]
 only-include = [

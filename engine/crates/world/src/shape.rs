@@ -26,6 +26,9 @@ fn features(conn: &Connection, tables: &[String]) -> Result<Features> {
         "SELECT 'column', name || ':' || upper(type) || ':' || pk
            FROM pragma_table_info(?1,'main')
          UNION ALL
+         SELECT 'mandatory', name FROM pragma_table_info(?1,'main')
+          WHERE \"notnull\"=1 AND (dflt_value IS NULL OR upper(trim(dflt_value, ' ()'))='NULL')
+         UNION ALL
          SELECT 'reference', \"from\" || ':' || \"table\" || ':' || \"to\" || ':' || on_delete
            FROM pragma_foreign_key_list(?1,'main')
          UNION ALL
@@ -65,17 +68,69 @@ pub(super) fn check(conn: &Connection) -> Result<()> {
     }
     let spec = CONTRACT.get().expect("initialized above");
     let actual = features(conn, &spec.tables)?;
-    if let Some((kind, table, name)) = spec.required.difference(&actual).next() {
+    if let Some((kind, table, name)) = spec
+        .required
+        .difference(&actual)
+        .find(|(kind, ..)| kind != "mandatory")
+    {
         let field = name.split(':').next().unwrap_or_default();
         return Err(Error::Invalid(format!(
             "missing or incompatible {kind} {table}.{field}"
         )));
     }
-    Ok(())
+    // Additional columns must allow an old writer to omit them on INSERT.
+    if let Some((_, table, field)) = actual
+        .difference(&spec.required)
+        .find(|(kind, ..)| kind == "mandatory")
+    {
+        return Err(Error::Invalid(format!(
+            "mandatory field without a default {table}.{field}"
+        )));
+    }
+    crate::meta::validate_contract(conn)
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn rejecting_pending_wal_does_not_checkpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("origin.sqlite");
+        let copy = dir.path().join("copy.sqlite");
+        let wal = dir.path().join("copy.sqlite-wal");
+        let w = crate::World::open(&path).unwrap();
+        w.execute_batch(&format!(
+            "PRAGMA journal_mode=WAL; PRAGMA user_version={}",
+            crate::SCHEMA_VERSION + 1
+        ))
+        .unwrap();
+        std::fs::copy(&path, &copy).unwrap();
+        std::fs::copy(dir.path().join("origin.sqlite-wal"), &wal).unwrap();
+        drop(w);
+        let db = std::fs::read(&copy).unwrap();
+        let journal = std::fs::read(&wal).unwrap();
+        assert!(crate::check_file(&copy, None).is_err());
+        assert!(crate::World::open_existing(&copy, None).is_err());
+        assert_eq!(std::fs::read(copy).unwrap(), db);
+        assert_eq!(std::fs::read(wal).unwrap(), journal);
+    }
+    #[test]
+    fn incompatible_wal_is_unchanged_on_rejection() {
+        for version in [crate::SCHEMA_VERSION - 1, crate::SCHEMA_VERSION + 1] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("incompatible.sqlite");
+            let w = crate::World::open(&path).unwrap();
+            w.execute_batch(&format!(
+                "PRAGMA journal_mode=WAL; PRAGMA user_version={version}"
+            ))
+            .unwrap();
+            drop(w);
+            let before = std::fs::read(&path).unwrap();
+            assert!(crate::World::open_existing(&path, None).is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+        }
+    }
+
     #[test]
     fn current_version_requires_columns_keys_triggers_and_views_but_allows_extensions() {
         for change in [
@@ -87,13 +142,14 @@ mod tests {
             "DROP VIEW fact_channels",
             "DROP INDEX idx_channel_favorites",
             "DROP TABLE picture; CREATE TABLE picture(hash TEXT, mime TEXT, bytes BLOB)",
+            "ALTER TABLE message ADD COLUMN required TEXT NOT NULL",
             "PRAGMA user_version = -1",
         ] {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("active.sqlite");
             let w = crate::World::open(&path).unwrap();
             w.execute_batch(
-                "ALTER TABLE message ADD COLUMN future TEXT; CREATE TABLE extra(id INTEGER)",
+                "ALTER TABLE message ADD COLUMN future TEXT; ALTER TABLE message ADD COLUMN added TEXT NOT NULL DEFAULT 'ok'; CREATE TABLE extra(id INTEGER)",
             )
             .unwrap();
             crate::meta::probe(&w).unwrap();

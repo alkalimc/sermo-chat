@@ -89,7 +89,8 @@ def execute(
         raise UsageError("the endpoints file defines no `persona` role",
                          'add under [roles]: persona = { profile = "<name>", '
                          'model = "<id>", reasoning = "high" }')
-    params = Persona.load(params_path if params_path is not None else paths.home / "params.toml")
+    shared = paths.home / "settings.toml"
+    params = Persona.load(params_path or (shared if shared.exists() else paths.home / "params.toml"))
     per_request = endpoints.per_request(role)
     params = params.billed(per_request)
     if jobs is None:
@@ -192,7 +193,7 @@ def _subjects(db: sqlite3.Connection, gen: generator_mod.Generator, params: Pers
             if subject in skip:
                 raise UsageError(f"{subject} gets no persona: {skip[subject]}",
                                  "a persona is written only from a person's own words; "
-                                 "set persona.min_own_units in params.toml to change the rule")
+                                 "set persona.min_own_units in settings.toml to change the rule")
             if subject not in picked:
                 picked.append(subject)
         return picked

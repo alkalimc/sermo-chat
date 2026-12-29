@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use crate::scopes::{Capabilities, Permissions};
 use plugin_api::{Inactive, InactiveCode, PackInfo};
-use semver::{Version, VersionReq};
+use releases::VersionReq;
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -88,7 +88,7 @@ enum Packs {
 }
 
 fn requirement(text: &str) -> Result<VersionReq, String> {
-    VersionReq::parse(text).map_err(|e| format!("invalid version requirement {text:?}: {e}"))
+    releases::requirement(text).ok_or_else(|| format!("invalid version requirement {text:?}"))
 }
 
 #[derive(Deserialize)]
@@ -309,7 +309,7 @@ impl Manifest {
             });
         }
         let matches = |req: &VersionReq, release: &str| {
-            Version::parse(release.trim()).is_ok_and(|v| req.matches(&v))
+            releases::release(release).is_some_and(|v| req.matches(&v))
         };
         if let Some(req) = &self.requires_app
             && !matches(req, app)

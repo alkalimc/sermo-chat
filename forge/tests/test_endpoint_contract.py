@@ -29,7 +29,6 @@ def test_product_example_including_the_optional_speech_role():
     readme = (REPO / "README.md").read_text(encoding="utf-8")
     example = readme.split("```toml\n", 1)[1].split("```", 1)[0]
     assert Endpoints.from_toml(example).roles.persona.model == "model-a"
-    assert Endpoints.from_toml(example.replace("# tts =", "tts =")).roles.tts.model == "tts-1"
 
 
 @pytest.mark.parametrize("line", [

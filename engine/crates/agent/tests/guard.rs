@@ -18,7 +18,7 @@ const WRAPUP_JSON: &str = r#"{"facts":[],"hurt":{},"summary":""}"#;
 const PLAIN: &str = "Cooler water works better, and a little patience.";
 
 fn diagnostics(e: &Env) -> String {
-    std::fs::read_to_string(e._dir.0.join("logs/sermo.log")).unwrap_or_default()
+    std::fs::read_to_string(e._dir.0.join("logs/events.jsonl")).unwrap_or_default()
 }
 
 fn meter(e: &Env) -> usize {
@@ -48,7 +48,7 @@ async fn wrapup_json_as_a_reply_is_retried_once_and_never_kept() {
     assert!(!log_bytes(&e.agent, ch).contains("facts"));
     assert!(!format!("{:?}", e.sink.take()).contains("facts"));
     assert_eq!(meter(&e), 2);
-    assert!(diagnostics(&e).contains("reason=json"));
+    assert!(diagnostics(&e).contains(r#""rule":"json""#));
 }
 
 #[tokio::test]
@@ -85,7 +85,7 @@ async fn the_owners_boilerplate_replies_are_retried_and_a_server_room_is_not() {
         e.fake.push([say(canned), say(PLAIN)]);
         e.agent.send(ch, "tea?", None).await.unwrap();
         assert_eq!(replies(&e, ch), ["tea?", PLAIN], "{canned}");
-        assert!(diagnostics(&e).contains("what=refused"), "{canned}");
+        assert!(diagnostics(&e).contains(r#""event":"refused""#), "{canned}");
     }
     let e = env(WireApi::Chat);
     let ch = direct(&e, "ann");
@@ -107,7 +107,7 @@ async fn the_corpus_rules_apply_in_its_own_language() {
     assert_eq!(replies(&e, ch), ["tea?", good]);
     assert!(!log_bytes(&e.agent, ch).contains("\u{8c37}\u{6b4c}"));
     let log = diagnostics(&e);
-    assert!(log.contains("reason=boilerplate"));
+    assert!(log.contains(r#""rule":"boilerplate""#));
 }
 
 #[tokio::test]
@@ -149,7 +149,7 @@ async fn an_emulated_wrapup_written_on_one_line_is_a_call_not_a_refusal() {
     e.agent.wrapup(ch).await.unwrap();
     assert_eq!(meter(&e), 2);
     let log = diagnostics(&e);
-    assert!(!log.contains("what=refused"), "{log}");
+    assert!(!log.contains(r#""event":"refused""#), "{log}");
 }
 
 #[tokio::test]
@@ -192,7 +192,8 @@ async fn a_call_that_never_answers_ends_the_turn_as_timed_out() {
         "{shown}"
     );
     assert_eq!(replies(&e, ch), ["hello"]);
-    assert!(diagnostics(&e).contains("what=timed out"));
+    assert!(diagnostics(&e).contains(r#""event":"timed_out""#));
+    assert_eq!(meter(&e), 1);
     // The message is kept and a send again works.
     e.fake.push([say(PLAIN)]);
     let id = e.agent.history(ch, None, 5).unwrap()[0].id.clone();
@@ -202,4 +203,190 @@ async fn a_call_that_never_answers_ends_the_turn_as_timed_out() {
         .unwrap();
     e.agent.send(ch, &text, None).await.unwrap();
     assert_eq!(replies(&e, ch), ["hello", PLAIN]);
+}
+
+fn lookup() -> Reply {
+    use serde_json::json;
+    Reply::Raw(sse(
+        &[
+            json!({"choices":[{"index":0,"delta":{"content":"Let me check.","tool_calls":[{"index":0,"id":"lookup","type":"function","function":{"name":"search","arguments":"{\"query\":\"water\"}"}}]},"finish_reason":"tool_calls"}]}),
+        ],
+        true,
+    ))
+}
+
+#[tokio::test]
+async fn a_lookup_can_speak_first_and_regenerate_only_the_answer() {
+    let e = env(WireApi::Chat);
+    let ch = direct(&e, "ann");
+    e.fake.push([lookup(), say(PLAIN), say("Try cold water.")]);
+    e.agent.send(ch, "How much water?", None).await.unwrap();
+    assert_eq!(replies(&e, ch), ["How much water?", "Let me check.", PLAIN]);
+    let id = e
+        .agent
+        .with_world(|db| world::message::last(db, ch).unwrap().unwrap().id);
+    e.agent.regenerate(ch, id).await.unwrap();
+    assert_eq!(
+        replies(&e, ch),
+        ["How much water?", "Let me check.", "Try cold water."]
+    );
+    assert!(e.fake.json()[2].to_string().contains("How much water?"));
+}
+
+#[tokio::test]
+async fn a_new_direction_preempts_an_unpublished_lookup_without_a_duplicate_turn() {
+    let e = env(WireApi::Chat);
+    let ch = direct(&e, "ann");
+    e.fake.push([
+        lookup(),
+        Reply::Pending,
+        say("All right. I will stop."),
+        say(PLAIN),
+    ]);
+    let steer = async {
+        while e.fake.bodies().len() < 2 {
+            tokio::task::yield_now().await;
+        }
+        assert!(replies(&e, ch).iter().any(|s| s == "Let me check."));
+        e.agent.send(ch, "Stop looking for it.", None).await
+    };
+    let (sent, updated) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(e.agent.send(ch, "Find some water.", None), steer)
+    })
+    .await
+    .unwrap();
+    sent.unwrap();
+    updated.unwrap();
+    assert_eq!(
+        replies(&e, ch),
+        [
+            "Find some water.",
+            "Let me check.",
+            "Stop looking for it.",
+            "All right. I will stop."
+        ]
+    );
+    let body = e.fake.json()[2].to_string();
+    for needle in [
+        "Stop looking for it.",
+        "latest direction",
+        "Find some water.",
+        "lookup",
+    ] {
+        assert!(body.contains(needle), "{needle}");
+    }
+    assert_eq!(meter(&e), 3);
+    assert_eq!(e.fake.left(), 1);
+    e.agent.send(ch, "New question", None).await.unwrap();
+    assert_eq!(replies(&e, ch).last().unwrap(), PLAIN);
+}
+
+#[tokio::test]
+async fn first_token_deadline_restarts_for_each_tool_continuation() {
+    let e = env_with(endpoints(WireApi::Chat, true, None), |c| {
+        c.agent.timeout.first_token_secs = 1;
+        c.agent.timeout.total_secs = 2;
+    });
+    let ch = direct(&e, "ann");
+    let a = Hold::new(usize::MAX);
+    let b = Hold::new(usize::MAX);
+    e.fake.hold(&a);
+    e.fake.push([lookup(), say(PLAIN)]);
+    let slow = async {
+        while a.seen() == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        e.fake.hold(&b);
+        tokio::time::sleep(Duration::from_millis(590)).await;
+        a.release();
+        while b.seen() == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(590)).await;
+        b.release()
+    };
+    tokio::time::timeout(Duration::from_secs(8), async {
+        tokio::join!(slow, e.agent.send(ch, "Water?", None))
+    })
+    .await
+    .unwrap()
+    .1
+    .unwrap();
+    assert_eq!(replies(&e, ch), ["Water?", "Let me check.", PLAIN]);
+}
+
+#[tokio::test]
+async fn a_stale_post_cannot_abort_or_charge_a_live_lookup() {
+    let e = env(WireApi::Chat);
+    let ch = direct(&e, "ann");
+    let stale = e.agent.post(ch, "Expired", None).unwrap();
+    e.agent.rewind(ch, stale.message()).unwrap();
+    let first = Hold::new(usize::MAX);
+    let second = Hold::new(usize::MAX);
+    e.fake.hold(&first);
+    e.fake.push([lookup(), say(PLAIN)]);
+    let earlier = async {
+        while first.seen() == 0 {
+            tokio::task::yield_now().await;
+        }
+        e.fake.hold(&second);
+        first.release();
+        while second.seen() == 0 {
+            tokio::task::yield_now().await;
+        }
+        let delayed = e.agent.respond(stale);
+        tokio::pin!(delayed);
+        assert!(futures::poll!(&mut delayed).is_pending());
+        tokio::task::yield_now().await;
+        second.release();
+        delayed.await.unwrap();
+    };
+    let (answer, _) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(e.agent.send(ch, "Water?", None), earlier)
+    })
+    .await
+    .unwrap();
+    answer.unwrap();
+    assert_eq!(replies(&e, ch), ["Water?", "Let me check.", PLAIN]);
+    assert_eq!(meter(&e), 2);
+}
+
+#[tokio::test]
+async fn a_steered_failure_reports_the_right_question_and_allows_an_explicit_retry() {
+    let e = env(WireApi::Chat);
+    let ch = direct(&e, "ann");
+    e.fake.push([
+        lookup(),
+        Reply::Pending,
+        Reply::Rejected(400, "temporary failure".into()),
+        say(PLAIN),
+    ]);
+    let update = async {
+        while e.fake.bodies().len() < 2 {
+            tokio::task::yield_now().await;
+        }
+        let new = e
+            .agent
+            .post(ch, "Check the temperature too.", None)
+            .unwrap();
+        assert!(e.agent.respond(new.clone()).await.is_err());
+        new
+    };
+    let (sent, updated) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(e.agent.send(ch, "Find some water.", None), update)
+    })
+    .await
+    .unwrap();
+    assert!(sent.is_err());
+    assert!(e.sink.take().into_iter().any(|event|matches!(event,agent::Event::TurnActivity(api::events::TurnActivity{state:api::events::ActivityState::Failed{..},question:Some(q),..}) if q.0==updated.message().0.to_string())));
+    e.agent.respond(updated).await.unwrap();
+    assert_eq!(
+        replies(&e, ch),
+        [
+            "Find some water.",
+            "Let me check.",
+            "Check the temperature too.",
+            PLAIN
+        ]
+    );
 }

@@ -9,7 +9,6 @@ use world::{Actor, ChannelId, MessageId, PersonId, message};
 
 use crate::agent::Agent;
 use crate::error::Result;
-use crate::flows::Posted;
 use crate::session::LogKind;
 use crate::wrapup_json;
 
@@ -163,7 +162,9 @@ impl Agent {
     /// The bool indicates a fixed order that bypasses the model classifier.
     pub(crate) fn group_addressees(
         &self,
-        posted: &Posted,
+        channel: ChannelId,
+        text: &str,
+        reply_to: Option<MessageId>,
         members: &[PersonId],
         has_host: bool,
     ) -> Result<(Vec<Actor>, bool)> {
@@ -182,11 +183,11 @@ impl Agent {
                     .map(|s| (Actor::Host, s.to_owned())),
             );
         }
-        let (targets, explicit) = mentions(&posted.text, &names);
+        let (targets, explicit) = mentions(text, &names);
         if !explicit
-            && let Some(id) = posted.original.reply_to
+            && let Some(id) = reply_to
             && let Ok(quoted) = message::get(&self.db(), id)
-            && quoted.channel == posted.original.channel
+            && quoted.channel == channel
             && names.iter().any(|(a, _)| a == &quoted.author)
         {
             return Ok((vec![quoted.author], true));

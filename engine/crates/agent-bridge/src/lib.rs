@@ -37,7 +37,7 @@ pub struct BridgeParts {
 #[derive(Default)]
 struct State {
     path: PathBuf,
-    password: Option<String>,
+    password: Option<Arc<zeroize::Zeroizing<String>>>,
     generation: u64,
     paused: bool,
     endpoints: api::port::EndpointSelection,
@@ -57,7 +57,7 @@ impl State {
     fn select(&mut self, path: &std::path::Path, key: Option<&str>) {
         self.generation = self.generation.wrapping_add(1);
         self.path = path.to_owned();
-        self.password = key.map(str::to_owned);
+        self.password = key.map(|p| Arc::new(zeroize::Zeroizing::new(p.to_owned())));
         self.agent = None;
     }
 
@@ -74,11 +74,11 @@ impl State {
 }
 
 impl BridgeParts {
-    fn build(&self, path: PathBuf, key: Option<String>) -> ApiResult<Agent> {
+    fn build(&self, path: PathBuf, key: Option<&str>) -> ApiResult<Agent> {
         if !path.is_file() {
             return Err(ApiError::NotFound);
         }
-        let world = world::World::open_existing(path, key.as_deref()).map_err(world_err)?;
+        let world = world::World::open_existing(path, key).map_err(world_err)?;
         let (index, personas) = (self.open_corpus)()?;
         let agent = Agent::new(Parts {
             world,
@@ -167,10 +167,14 @@ impl AgentBridge {
         let parts = self.parts.clone();
         // Cancelling an async waiter cannot cancel a running blocking task.
         // Keep the reservation with the actual database open through publication.
-        let (agent, _building) =
-            tokio::task::spawn_blocking(move || (parts.build(path, key), building))
-                .await
-                .map_err(io)?;
+        let (agent, _building) = tokio::task::spawn_blocking(move || {
+            (
+                parts.build(path, key.as_ref().map(|p| p.as_str())),
+                building,
+            )
+        })
+        .await
+        .map_err(io)?;
         self.state().publish(generation, agent?)
     }
 
@@ -183,7 +187,7 @@ impl AgentBridge {
             let mut failures = self.failures.lock().unwrap_or_else(|e| e.into_inner());
             failures.push(format!("{what}: {e}"));
         } else {
-            eprintln!("sermo: {what}: {e}");
+            eprintln!("sermo: {what} failed");
         }
     }
 

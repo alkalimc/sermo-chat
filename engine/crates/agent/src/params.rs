@@ -188,7 +188,8 @@ pub struct Timeout {
 impl Default for Timeout {
     fn default() -> Self {
         Self {
-            first_token_secs: 90,
+            // Each tool step starts its own first-response deadline.
+            first_token_secs: 60,
             total_secs: 240,
         }
     }

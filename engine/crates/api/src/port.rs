@@ -3,8 +3,7 @@
 //! * [`AgentPort`]: whatever needs a model call (a user turn and its replies, a forward, a
 //!   request, a forced wrap-up, the host's line and the openings on presence, event seeds,
 //!   the rollover after a rename). The agent-bridge crate adapts it to the turn loop.
-//! * [`LlmPort`]: the endpoint calls that are not a session (`GET /models`, voices,
-//!   `/audio/speech`), implemented over the shared LLM client.
+//! * [`LlmPort`]: model discovery and probes. Speech is reserved for a future provider.
 //! * [`KeyStore`]: the system keychain. [`NetPort`]: plain fetches from the corpus's
 //!   source site (avatars) and whether the chat endpoint can be reached at all.
 //! * [`Sink`]: events to the window.
@@ -179,6 +178,7 @@ pub trait AgentPort: Send + Sync + 'static {
     async fn found_opened(
         &self,
         _channel: ChannelId,
+        _source: MessageId,
         _by: Option<PersonId>,
         _topic: String,
     ) -> ApiResult<()> {
@@ -254,7 +254,7 @@ pub trait LlmPort: Send + Sync + 'static {
     /// One short message to `model` on `profile`: what came back or why not, and how long
     /// it took. Sent once, without retries, outside any turn.
     async fn probe(&self, profile: &Profile, model: &str) -> ApiResult<EndpointTest>;
-    /// `POST {base_url}/audio/speech` for one message's speech.
+    /// Reserved for per-person voice synthesis.
     async fn speech(
         &self,
         profile: &Profile,

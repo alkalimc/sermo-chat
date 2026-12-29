@@ -129,7 +129,9 @@ fn text_of(parts: &[Part]) -> String {
 }
 
 fn has_image(parts: &[Part]) -> bool {
-    parts.iter().any(|p| matches!(p, Part::Image { .. }))
+    parts
+        .iter()
+        .any(|p| matches!(p, Part::Image { .. } | Part::Document { .. }))
 }
 
 // ---- OpenAI chat ---------------------------------------------------------------------
@@ -143,35 +145,50 @@ fn chat_effort(e: Effort) -> &'static str {
     }
 }
 
-fn chat(ep: &Endpoint, req: &Request, stream: bool) -> Value {
-    let mut messages: Vec<Value> = req
-        .system
-        .iter()
-        .map(|b| json!({"role": "system", "content": b.text}))
-        .collect();
-    for m in history(ep.protocol, req) {
-        chat_message(&m, &mut messages);
-    }
+fn request_body(ep: &Endpoint, stream: bool) -> Map<String, Value> {
     let mut body = Map::new();
     body.insert("model".into(), ep.model.clone().into());
-    body.insert("messages".into(), messages.into());
     if stream {
         body.insert("stream".into(), true.into());
-        body.insert("stream_options".into(), json!({"include_usage": true}));
     }
-    if let Some(e) = req.effort {
-        body.insert("reasoning_effort".into(), chat_effort(e).into());
+    body
+}
+
+/// OpenAI's two wire forms differ in how they wrap a function and encode
+/// individual turns. Maintain history, tool policy and schemas together.
+fn openai(ep: &Endpoint, req: &Request, stream: bool) -> Map<String, Value> {
+    type Turn = fn(&Message, &mut Vec<Value>);
+    let (field, append): (&str, Turn) = match ep.protocol {
+        Protocol::OpenAiChat => ("messages", chat_message),
+        Protocol::OpenAiResponses => ("input", responses_message),
+        Protocol::AnthropicMessages => unreachable!("separate Messages wire"),
+    };
+    let mut input: Vec<_> = req
+        .system
+        .iter()
+        .map(|b| json!({"role":"system","content":b.text}))
+        .collect();
+    for m in history(ep.protocol, req) {
+        append(&m, &mut input);
     }
-    if let Some(n) = req.max_output {
-        body.insert("max_completion_tokens".into(), n.into());
-    }
+    let mut body = request_body(ep, stream);
+    body.insert(field.into(), input.into());
     if !req.tools.is_empty() {
-        let tools: Vec<Value> = req
+        let function = |mut value: Value| {
+            if ep.protocol == Protocol::OpenAiChat {
+                json!({"type":"function","function":value})
+            } else {
+                value["type"] = "function".into();
+                value
+            }
+        };
+        let tools: Vec<_> = req
             .tools
             .iter()
             .map(|t| {
-                json!({"type": "function", "function": {
-                    "name": t.name, "description": t.description, "parameters": t.schema}})
+                function(json!({
+                    "name":t.name,"description":t.description,"parameters":t.schema
+                }))
             })
             .collect();
         body.insert("tools".into(), tools.into());
@@ -180,9 +197,23 @@ fn chat(ep: &Endpoint, req: &Request, stream: bool) -> Value {
             match &req.tool_choice {
                 ToolChoice::Auto => json!("auto"),
                 ToolChoice::None | ToolChoice::PreferNone => json!("none"),
-                ToolChoice::Tool(n) => json!({"type": "function", "function": {"name": n}}),
+                ToolChoice::Tool(n) => function(json!({"name":n})),
             },
         );
+    }
+    body
+}
+
+fn chat(ep: &Endpoint, req: &Request, stream: bool) -> Value {
+    let mut body = openai(ep, req, stream);
+    if stream {
+        body.insert("stream_options".into(), json!({"include_usage": true}));
+    }
+    if let Some(e) = req.effort {
+        body.insert("reasoning_effort".into(), chat_effort(e).into());
+    }
+    if let Some(n) = req.max_output {
+        body.insert("max_completion_tokens".into(), n.into());
     }
     if let Some(schema) = &req.output_schema {
         body.insert(
@@ -203,6 +234,7 @@ fn chat_message(m: &Message, out: &mut Vec<Value>) {
                     .iter()
                     .filter_map(|p| match p {
                         Part::Text(t) => Some(json!({"type": "text", "text": t})),
+                        Part::Document { name, mime, data } => Some(json!({"type":"file","file":{"filename":name,"file_data":format!("data:{mime};base64,{data}")}})),
                         Part::Image { mime, data } => Some(json!({"type": "image_url",
                             "image_url": {"url": format!("data:{mime};base64,{data}")}})),
                         _ => None,
@@ -260,25 +292,12 @@ fn chat_message(m: &Message, out: &mut Vec<Value>) {
 // ---- OpenAI responses ----------------------------------------------------------------
 
 fn responses(ep: &Endpoint, req: &Request, stream: bool) -> Value {
-    let mut input: Vec<Value> = req
-        .system
-        .iter()
-        .map(|b| json!({"role": "system", "content": b.text}))
-        .collect();
-    for m in history(ep.protocol, req) {
-        responses_message(&m, &mut input);
-    }
-    let mut body = Map::new();
-    body.insert("model".into(), ep.model.clone().into());
-    body.insert("input".into(), input.into());
+    let mut body = openai(ep, req, stream);
     // Nothing is kept server side: the full input is sent every turn and the cache key
     // routes it to the entry the last turn wrote.
     body.insert("store".into(), false.into());
     if let Some(k) = &req.cache_key {
         body.insert("prompt_cache_key".into(), k.clone().into());
-    }
-    if stream {
-        body.insert("stream".into(), true.into());
     }
     if let Some(e) = req.effort {
         body.insert("reasoning".into(), json!({"effort": e.as_str()}));
@@ -288,25 +307,6 @@ fn responses(ep: &Endpoint, req: &Request, stream: bool) -> Value {
     }
     if let Some(n) = req.max_output {
         body.insert("max_output_tokens".into(), n.into());
-    }
-    if !req.tools.is_empty() {
-        let tools: Vec<Value> = req
-            .tools
-            .iter()
-            .map(|t| {
-                json!({"type": "function", "name": t.name,
-                       "description": t.description, "parameters": t.schema})
-            })
-            .collect();
-        body.insert("tools".into(), tools.into());
-        body.insert(
-            "tool_choice".into(),
-            match &req.tool_choice {
-                ToolChoice::Auto => json!("auto"),
-                ToolChoice::None | ToolChoice::PreferNone => json!("none"),
-                ToolChoice::Tool(n) => json!({"type": "function", "name": n}),
-            },
-        );
     }
     if let Some(schema) = &req.output_schema {
         body.insert(
@@ -327,6 +327,7 @@ fn responses_message(m: &Message, out: &mut Vec<Value>) {
                     .iter()
                     .filter_map(|p| match p {
                         Part::Text(t) => Some(json!({"type": "input_text", "text": t})),
+                        Part::Document { name, mime, data } => Some(json!({"type":"input_file","filename":name,"file_data":format!("data:{mime};base64,{data}")})),
                         Part::Image { mime, data } => Some(json!({"type": "input_image",
                             "image_url": format!("data:{mime};base64,{data}")})),
                         _ => None,
@@ -426,8 +427,7 @@ fn messages(ep: &Endpoint, req: &Request, stream: bool) -> Value {
     for m in history(ep.protocol, req) {
         msgs.push(messages_message(&m));
     }
-    let mut body = Map::new();
-    body.insert("model".into(), ep.model.clone().into());
+    let mut body = request_body(ep, stream);
     body.insert(
         "max_tokens".into(),
         req.max_output.unwrap_or(DEFAULT_MAX_OUTPUT).into(),
@@ -435,9 +435,6 @@ fn messages(ep: &Endpoint, req: &Request, stream: bool) -> Value {
     body.insert("messages".into(), msgs.into());
     if !system.is_empty() {
         body.insert("system".into(), system.into());
-    }
-    if stream {
-        body.insert("stream".into(), true.into());
     }
     // Moves to the last block of the request on every turn, so the previous turn's
     // entry is read and the new tail is written without touching earlier bytes.
@@ -486,6 +483,12 @@ fn messages_message(m: &Message) -> Value {
     for p in &m.parts {
         content.push(match p {
             Part::Text(t) => json!({"type": "text", "text": t}),
+            Part::Document {name,mime,data} if mime == "text/plain" => {
+                use base64::prelude::{BASE64_STANDARD, Engine as _};
+                let text = BASE64_STANDARD.decode(data).ok().and_then(|bytes| String::from_utf8(bytes).ok()).unwrap_or_default();
+                json!({"type":"document","title":name,"source":{"type":"text","media_type":mime,"data":text}})
+            }
+            Part::Document {name,mime,data} => json!({"type":"document","title":name,"source":{"type":"base64","media_type":mime,"data":data}}),
             Part::Image { mime, data } => json!({"type": "image",
                 "source": {"type": "base64", "media_type": mime, "data": data}}),
             Part::ToolCall {

@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from check_architecture import ENGINE, check_edges, check_layers, check_workspace, toml
+from check_architecture import ENGINE, check_edges, check_layers, check_platform_boundaries, check_workspace, toml
 
 
 class ArchitectureTest(unittest.TestCase):
@@ -31,6 +31,20 @@ class ArchitectureTest(unittest.TestCase):
                 }
                 with self.assertRaisesRegex(ValueError, "production edges"):
                     check_edges(manifest, self.workspace)
+
+    def test_os_specific_code_stays_in_adapters(self):
+        with tempfile.TemporaryDirectory() as root:
+            engine = Path(root)
+            file = engine / "crates" / "world" / "src" / "plans" / "delivery.rs"
+            file.parent.mkdir(parents=True)
+            file.write_text("// cfg(windows) is allowed in a comment.\n", encoding="utf-8")
+            check_platform_boundaries(engine)
+            for code in ('#[cfg(target_os = "macos")]', 'if cfg!(windows) {}',
+                         'use std::os::unix::fs;', '#[cfg(any(test, unix))]'):
+                with self.subTest(code=code):
+                    file.write_text(code, encoding="utf-8")
+                    with self.assertRaisesRegex(ValueError, "Platform branch"):
+                        check_platform_boundaries(engine)
 
     def test_real_edges_cannot_open_test_only_apis(self):
         manifest = toml(ENGINE / "crates/agent-bridge/Cargo.toml")
@@ -76,8 +90,8 @@ class ArchitectureTest(unittest.TestCase):
             ("index", "world", "product"),
             ("llm", "index", "portable"),
             ("runtime", "rusqlite", "compose"),
-            ("sermo-cli", "world", "client ports"),
-            ("sermo-cli", "model-service", "client ports"),
+            ("sermo-terminal", "world", "client ports"),
+            ("sermo-terminal", "model-service", "client ports"),
             ("sermo", "reqwest", "client ports"),
             ("sermo", "agent-bridge", "client ports"),
             ("prompt", "model", "model or agent ports"),
@@ -93,14 +107,36 @@ class ArchitectureTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "desktop"):
             check_layers(policy, {"world": ["tauri-build"]})
 
+    @staticmethod
+    def copy_manifests(engine):
+        for pattern in ("Cargo.*", "bins/*/Cargo.toml", "crates/*/Cargo.toml"):
+            for src in ENGINE.glob(pattern):
+                target = engine / src.relative_to(ENGINE)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(src, target)
+
+    def test_libraries_cannot_introduce_other_client_targets(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            engine = Path(tmp)
+            self.copy_manifests(engine)
+            library = engine / "crates/runtime"
+            for target in ("src/main.rs", "src/bin/extra.rs", "src/bin/extra/main.rs"):
+                with self.subTest(target=target):
+                    file = library / target
+                    file.parent.mkdir(parents=True, exist_ok=True)
+                    file.touch()
+                    with self.assertRaisesRegex(ValueError, "Unexpected executable"):
+                        check_workspace(engine, True)
+                    file.unlink()
+            with (library / "Cargo.toml").open("a") as f:
+                f.write('\n[[bin]]\nname = "extra"\npath = "other.rs"\n')
+            with self.assertRaisesRegex(ValueError, "Unexpected executable"):
+                check_workspace(engine, True)
+
     def test_release_and_lock_drift_without_private_sources(self):
         with tempfile.TemporaryDirectory() as tmp:
             engine = Path(tmp)
-            for pattern in ("Cargo.*", "bins/*/Cargo.toml", "crates/*/Cargo.toml"):
-                for src in ENGINE.glob(pattern):
-                    target = engine / src.relative_to(ENGINE)
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copyfile(src, target)
+            self.copy_manifests(engine)
             check_workspace(engine, True)
             for name, token, replacement in [
                 ("Cargo.toml", 'version = "=', 'version = "^'),
@@ -111,6 +147,11 @@ class ArchitectureTest(unittest.TestCase):
                 ("Cargo.lock", ' "async-trait",', ' "tauri",'),
                 ("Cargo.lock", "registry+https:", "git+https:"),
                 ("Cargo.lock", 'checksum = "', 'checksum = "invalid'),
+                (
+                    "crates/sermo-terminal/Cargo.toml",
+                    "autobins = false",
+                    "autobins = true",
+                ),
                 (
                     "crates/api/Cargo.toml",
                     'unsafe_code = "forbid"',

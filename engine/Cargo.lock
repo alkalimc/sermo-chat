@@ -27,11 +27,12 @@ dependencies = [
 
 [[package]]
 name = "agent"
-version = "1.2.0"
+version = "1.7.1"
 dependencies = [
  "agent",
  "api",
  "async-trait",
+ "diagnostics",
  "folio",
  "futures",
  "image",
@@ -53,7 +54,7 @@ dependencies = [
 
 [[package]]
 name = "agent-bridge"
-version = "1.2.0"
+version = "1.7.1"
 dependencies = [
  "agent",
  "api",
@@ -66,6 +67,7 @@ dependencies = [
  "projection",
  "tokio",
  "world",
+ "zeroize",
 ]
 
 [[package]]
@@ -165,7 +167,7 @@ checksum = "2cb931c189b85683d69a5cfad41d4d418671e1ac413dd209f3f2fc31e3cfd902"
 
 [[package]]
 name = "api"
-version = "1.2.0"
+version = "1.7.1"
 dependencies = [
  "async-trait",
  "schemars 1.2.3",
@@ -190,11 +192,12 @@ dependencies = [
 
 [[package]]
 name = "application"
-version = "1.2.0"
+version = "1.7.1"
 dependencies = [
  "api",
  "async-trait",
  "chrono",
+ "diagnostics",
  "folio",
  "index",
  "md-5",
@@ -212,6 +215,7 @@ dependencies = [
  "tokio",
  "toml",
  "world",
+ "zeroize",
 ]
 
 [[package]]
@@ -800,6 +804,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "config-file"
+version = "1.7.1"
+dependencies = [
+ "serde",
+ "tempfile",
+ "toml",
+ "toml_edit",
+]
+
+[[package]]
 name = "const-oid"
 version = "0.10.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1069,6 +1083,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "diagnostics"
+version = "1.7.1"
+dependencies = [
+ "config-file",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "digest"
 version = "0.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1301,7 +1325,7 @@ checksum = "0b5343afd4a8365a643ac588dab4cf234a190c7f6c88c9f6dd6ffe00837661b7"
 
 [[package]]
 name = "eval"
-version = "1.1.0"
+version = "1.7.1"
 dependencies = [
  "anyhow",
  "index",
@@ -1397,7 +1421,7 @@ checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
 
 [[package]]
 name = "folio"
-version = "1.1.0"
+version = "1.7.1"
 dependencies = [
  "anyhow",
  "folio",
@@ -1456,6 +1480,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "afa489199eaffb1211795df1c6236ce1ad0d41a6fa45250add73e3b02420f06e"
 dependencies = [
  "percent-encoding",
+]
+
+[[package]]
+name = "fs2"
+version = "0.4.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9564fc758e15025b46aa6643b1b77d047d1a56a1aea6e01002ac0c7026876213"
+dependencies = [
+ "libc",
+ "winapi",
 ]
 
 [[package]]
@@ -2287,7 +2321,7 @@ dependencies = [
 
 [[package]]
 name = "index"
-version = "1.1.0"
+version = "1.7.1"
 dependencies = [
  "anyhow",
  "folio",
@@ -2693,9 +2727,10 @@ checksum = "02b614978e47ce529faee66579f2b2fe19c94aa96d910a6a9a8043b2b02d8175"
 
 [[package]]
 name = "llm"
-version = "1.2.0"
+version = "1.7.1"
 dependencies = [
  "async-trait",
+ "base64 0.23.1",
  "futures",
  "serde",
  "serde_json",
@@ -2765,10 +2800,11 @@ dependencies = [
 
 [[package]]
 name = "media"
-version = "1.2.0"
+version = "1.7.1"
 dependencies = [
  "api",
  "base64 0.23.1",
+ "fs2",
  "image",
  "serde",
  "sha2",
@@ -2829,7 +2865,7 @@ dependencies = [
 
 [[package]]
 name = "model"
-version = "1.2.0"
+version = "1.7.1"
 dependencies = [
  "api",
  "futures",
@@ -2841,7 +2877,7 @@ dependencies = [
 
 [[package]]
 name = "model-service"
-version = "1.2.0"
+version = "1.7.1"
 dependencies = [
  "api",
  "async-trait",
@@ -3283,6 +3319,8 @@ version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9df9128cbbfef73cda168416ccf7f837b62737d748333bfe9ab71c245d76613e"
 dependencies = [
+ "bitflags",
+ "block2",
  "objc2",
  "objc2-foundation",
 ]
@@ -3564,12 +3602,13 @@ dependencies = [
 
 [[package]]
 name = "plugin"
-version = "1.2.0"
+version = "1.7.1"
 dependencies = [
+ "config-file",
  "parking_lot",
  "plugin",
  "plugin-api",
- "semver",
+ "releases",
  "serde",
  "serde_json",
  "toml",
@@ -3577,7 +3616,7 @@ dependencies = [
 
 [[package]]
 name = "plugin-api"
-version = "1.2.0"
+version = "1.7.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -3679,14 +3718,14 @@ dependencies = [
 
 [[package]]
 name = "projection"
-version = "1.2.0"
+version = "1.7.1"
 dependencies = [
  "api",
  "chrono",
  "folio",
  "index",
  "media",
- "semver",
+ "releases",
  "serde",
  "serde_json",
  "world",
@@ -3694,7 +3733,7 @@ dependencies = [
 
 [[package]]
 name = "prompt"
-version = "1.2.0"
+version = "1.7.1"
 dependencies = [
  "api",
  "folio",
@@ -3938,6 +3977,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
+name = "releases"
+version = "1.7.1"
+dependencies = [
+ "semver",
+]
+
+[[package]]
 name = "reqwest"
 version = "0.13.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3979,7 +4025,7 @@ dependencies = [
 
 [[package]]
 name = "retrieval-cli"
-version = "1.1.0"
+version = "1.7.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -4069,7 +4115,7 @@ dependencies = [
 
 [[package]]
 name = "runtime"
-version = "1.2.0"
+version = "1.7.1"
 dependencies = [
  "agent-bridge",
  "api",
@@ -4200,9 +4246,10 @@ dependencies = [
 
 [[package]]
 name = "save-store"
-version = "1.2.0"
+version = "1.7.1"
 dependencies = [
  "api",
+ "config-file",
  "projection",
  "rusqlite",
  "serde",
@@ -4502,23 +4549,25 @@ dependencies = [
 
 [[package]]
 name = "sermo"
-version = "1.2.0"
+version = "1.7.1"
 dependencies = [
  "anyhow",
  "api",
  "application",
+ "block2",
  "clap",
+ "folio",
  "image",
- "mac-notification-sys",
  "media",
  "objc2",
  "objc2-app-kit",
  "objc2-foundation",
+ "objc2-user-notifications",
  "rfd",
  "runtime",
  "serde",
  "serde_json",
- "sermo-cli",
+ "sermo-terminal",
  "specta",
  "specta-typescript",
  "tauri",
@@ -4529,12 +4578,32 @@ dependencies = [
  "tauri-winrt-notification 0.9.0",
  "tempfile",
  "tokio",
+ "windows",
  "windows-sys 0.101.0",
+ "zeroize",
 ]
 
 [[package]]
-name = "sermo-cli"
-version = "1.2.0"
+name = "sermo-migrate"
+version = "1.7.1"
+dependencies = [
+ "anyhow",
+ "clap",
+ "folio",
+ "media",
+ "projection",
+ "rpassword",
+ "rusqlite",
+ "save-store",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "world",
+]
+
+[[package]]
+name = "sermo-terminal"
+version = "1.7.1"
 dependencies = [
  "agent",
  "anyhow",
@@ -4555,24 +4624,6 @@ dependencies = [
  "tokio",
  "unicode-segmentation",
  "unicode-width",
- "world",
-]
-
-[[package]]
-name = "sermo-migrate"
-version = "1.2.0"
-dependencies = [
- "anyhow",
- "clap",
- "folio",
- "media",
- "projection",
- "rpassword",
- "rusqlite",
- "save-store",
- "serde_json",
- "sha2",
- "tempfile",
  "world",
 ]
 
@@ -5534,6 +5585,7 @@ dependencies = [
  "indexmap 2.15.0",
  "toml_datetime",
  "toml_parser",
+ "toml_writer",
  "winnow",
 ]
 
@@ -6433,9 +6485,11 @@ checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
 
 [[package]]
 name = "world"
-version = "1.2.0"
+version = "1.7.1"
 dependencies = [
+ "chrono",
  "proptest",
+ "releases",
  "rusqlite",
  "serde",
  "serde_json",

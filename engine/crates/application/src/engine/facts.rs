@@ -50,6 +50,7 @@ impl Engine {
     }
 
     pub(crate) fn facts_impl(&self, filter: FactFilter) -> ApiResult<FactList> {
+        let active = self.active_save()?;
         let offset = self.now().offset_min;
         let person = filter.person.as_ref().map(convert::world_person);
         let ((live, deleted), listed, participants) = world::snapshot(&self.w(), |conn| {
@@ -74,6 +75,7 @@ impl Engine {
             .collect();
         let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
         Ok(FactList {
+            save: Some(active.selection_token()),
             total: count(live),
             deleted: count(deleted),
             items,
@@ -110,6 +112,15 @@ impl ActiveSave<'_> {
         .map_err(world_err)?;
         drop(w);
         self.changed(vec![WorldChange::Fact { id: id.clone() }]);
+        Ok(())
+    }
+
+    pub(crate) fn purge_fact_impl(&self, id: &FactId) -> ApiResult<()> {
+        fact::purge(&self.w(), convert::world_fact(id)?).map_err(world_err)?;
+        self.changed(vec![
+            WorldChange::Fact { id: id.clone() },
+            WorldChange::Digest,
+        ]);
         Ok(())
     }
 

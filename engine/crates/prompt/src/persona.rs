@@ -80,6 +80,7 @@ impl Personas {
 /// One person's persona text as the corpus stores it (placeholders not yet replaced).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Persona {
+    pub identity: String,
     pub system: String,
     /// Habits of speech; empty when the corpus has none.
     pub tone: String,
@@ -108,6 +109,7 @@ impl Personas {
         };
         let get = |name| slot(folio, &self.overrides, person, name).map(Option::unwrap_or_default);
         Ok(Some(Persona {
+            identity: get("capability")?,
             system,
             tone: get("tone")?,
             lines: get("lines")?,

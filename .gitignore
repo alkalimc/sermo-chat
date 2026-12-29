@@ -18,7 +18,6 @@ htmlcov/
 
 # Corpus artifacts and reports belong in the sibling sermo-artifacts/ directory, never here
 sermo-artifacts/
-sermo-artifacts/
 *.archive
 *.rawcache
 *.folio

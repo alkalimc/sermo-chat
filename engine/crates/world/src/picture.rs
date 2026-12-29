@@ -18,6 +18,15 @@ pub fn put(conn: &Connection, mime: &str, data: &[u8]) -> Result<String> {
     Ok(hash)
 }
 
+/// Check an attachment without materialising its bytes.
+pub fn exists(conn: &Connection, hash: &str) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM picture WHERE hash = ?1)",
+        [hash],
+        |r| r.get(0),
+    )?)
+}
+
 /// The MIME type and bytes stored under `hash`.
 pub fn get(conn: &Connection, hash: &str) -> Result<Option<(String, Vec<u8>)>> {
     Ok(conn

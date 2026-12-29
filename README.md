@@ -20,14 +20,20 @@ The name comes from Latin *sermō*, conversation. In [Virgil’s *Aeneid* 1.748�
 
 Use `sermo` for both interfaces. The migration tool and Forge remain separate as `sermo-migrate` and `sermo-forge`.
 
-New installations use `~/.sermo`. Set `SERMO_HOME`, `SERMO_CONFIG` and `SERMO_FOLIO` to relocate application data, configuration or the default corpus. External packs import `sermo_forge`, and plugins identify the client as `sermo` in the [initialization message](docs/plugins.md#handshake).
+New installations use `~/.sermo`. Set `SERMO_HOME` to the data directory, `SERMO_CONFIG` to the directory containing the `home` pointer, or `SERMO_FOLIO` to a corpus file. An explicit `SERMO_HOME` takes precedence over the pointer. For a home chosen in the app, set `SERMO_HOME` for Forge too or pass `--endpoints PATH` to `sermo-forge persona`.
+
+### Upgrading an existing installation
+
+Sermo only checks its current data paths and keychain service. Close both clients, back up your data directory and point `SERMO_HOME` to that directory. Review [save conversion](#saves-and-version-upgrades) for format 10 and earlier. Verify each server address before re-entering any missing key in [Settings](#endpoints-and-api-keys).
+
+Update scripts to use `sermo` and the `SERMO_` variables. External packs import `sermo_forge`. Plugins receive `SERMO_PLUGIN_DIR` and `SERMO_PLUGIN_NAME` and identify the client as `sermo` in the [initialization message](docs/plugins.md#handshake).
 
 ## Read the code
 
 To follow a message, start with the [command](engine/crates/api/src/commands.rs), then trace [chat dispatch](engine/crates/application/src/engine/chat.rs), the [agent bridge](engine/crates/agent-bridge/src/port.rs), [turn execution](engine/crates/agent/src/flows.rs) and [prompt assembly](engine/crates/prompt/src/assemble.rs). All five are in this repository.
 
 - **Storage** — [world state](engine/crates/world/src/) and [save files](engine/crates/save-store/src/).
-- **Clients** — [terminal session](engine/bins/sermo-cli/src/chat/session.rs) and [desktop bindings](engine/bins/sermo/src/lib.rs).
+- **Clients** — [terminal session](engine/crates/sermo-terminal/src/chat/session.rs) and [desktop bindings](engine/bins/sermo/src/lib.rs).
 - **Extensions** — [plugin host](engine/crates/plugin/src/) and [an example plugin](examples/plugins/dice/).
 
 For a local copy, start here. The [portable checks](docs/development.md#portable-checks) cover eight Rust crates without any private checkouts. Omit `--depth 1` for full history.
@@ -44,7 +50,7 @@ If you already have a client binary and a corpus, go straight to [running the cl
 
 | Task | Additional sources | First check |
 | --- | --- | --- |
-| Terminal-only build | `git submodule update --init -- engine/core` | `cd engine && cargo test --locked -p sermo-cli` |
+| Terminal library tests | `git submodule update --init -- engine/core` | `cd engine && cargo test --locked -p sermo-terminal` |
 | Forge | `git submodule update --init -- forge/compiler` | `make -C forge install` |
 | Combined desktop and terminal client | `git submodule update --init -- engine/core frontend` | [Desktop development](docs/development.md#forge-and-ui) |
 
@@ -79,9 +85,29 @@ On macOS, run `brew bundle` at the product root. On other platforms, install the
 - **Forge** uses Python 3.15 and [uv](https://docs.astral.sh/uv/). The terminal client, migration tool and Forge run independently of the desktop webview.
 - **Chat** uses a `.folio` and a configured model endpoint. You can search and inspect the corpus locally without a model.
 
+### Commitments and usage
+
+During a lookup, a character may send a short acknowledgement. Send a correction or cancellation in the same direct chat to steer the pending answer. See the [interaction review](docs/ayu-review.md).
+
+Ask a character to check back at a definite time. You can change the time or cancel in the same conversation. The character can also recognise a fulfilled commitment. The conversation's plan drawer lets you review or end open plans. A due reminder is an incoming message. Quiet hours, availability and intensity limits may delay it. Only the open save runs, and only while a client is active. See [commitment lifecycle](docs/commitments.md) and [usage measurement](docs/usage.md).
+
 ## Endpoints and API keys
 
-Both Sermo interfaces and `forge persona` share `$SERMO_HOME/endpoints.toml` (default `~/.sermo/endpoints.toml`). Store each profile's API key in **Settings → Endpoints**. The client writes it to the OS keychain under service `sermo` and account `profile.<name>`. Leave keys out of the TOML file.
+Run `sermo config` to locate your settings. `sermo config --init` creates an annotated file without overwriting an existing one. `sermo config --example` prints all example sections without including your own settings. Close both clients, edit the file in a text editor, run `sermo config --check`, then reopen. Use `--home <directory>` to target a portable installation. The check runs offline without opening a save.
+
+| Follows | Contents |
+| --- | --- |
+| A save | Profile, past names, avatar, contacts, conversations, drafts, pins, memories, usage history, intensity, quiet hours, muted chats, notification preference and commitments made in conversations |
+| A Sermo home | Theme, language, shortcuts, send key, appearance, screenshot preferences, model profiles, billing method, proxy, diagnostics, update checks, plugin permissions, notification previews, tray icon and badge, macOS quit warning, desktop lock, background operation, spelling and calibration settings |
+| The operating system | Passwords, API keys and delivery permission for native notifications |
+
+If the current save has a password, **⌘L** on macOS or **Ctrl+L** elsewhere locks the desktop window. Unlock with that same save password. **Settings → Privacy** controls the idle interval (`auto_lock_minutes`, default 15, zero disables idle locking). With the window locked, background replies still run and new notifications hide names, pictures and message text. The running process still has access to the open database. Log out to close the save and forget cached passwords, or quit to stop the process. This window lock does not lock a separate terminal session.
+
+On Unix, Sermo creates private data directories with owner-only permissions and removes group and other access bits from the default `~/.sermo` directory on startup. Existing custom roots and symbolic link targets keep their permissions. Keep these locations private, including media caches and uploads outside the encrypted save.
+
+The optional `home` pointer in the platform configuration folder locates a custom home. The last selected save and Folio, locks, cache entries and update results are runtime state. For a manual uninstall, back up saves and uploads before removing the home. A custom corpus outside the home remains in place. Clear saved credentials separately in the system credential manager.
+
+Both Sermo interfaces and `forge persona` share `$SERMO_HOME/settings.toml` (default `~/.sermo/settings.toml`). Store each profile's API key in **Settings → Endpoints**. The client writes it to the OS keychain under service `sermo` and account `profile.<name>`. Leave keys out of the TOML file.
 
 ```toml
 [[profile]]
@@ -94,21 +120,18 @@ id = "model-a"
 context_window = 128000          # token ceiling before rolling a conversation segment
 forced_tool = true               # honours forced tool_choice
 native_tools = true              # false for a model that only reads text
-billing = "token"                # "token" (default) | "request" (flat fee per call)
-price_in = 1.0                   # relative cost weights
-price_out = 4.0
+chat_billing = "request"         # character default
+host_billing = "token"           # host default, even if it uses the chat model
 vision = true                    # false sends text placeholders instead of images
-# Optional: price_in_cached, price_in_cache_write, cache_min_prefix,
-#           cache_breakpoints, max_image_bytes
+# Optional: cache_min_prefix, cache_breakpoints, max_image_bytes
 
 [roles]
 chat = { profile = "example", model = "model-a" }       # character turns, optional reasoning field
 host = { profile = "example", model = "model-a" }       # optional; defaults to chat
 persona = { profile = "example", model = "model-a" }    # required for `forge persona`
-# tts = { profile = "example", model = "tts-1" }
 ```
 
-Choose `chat` (Chat Completions), `responses` or `anthropic` for conversation. Choose `models` to list models using the selected interface’s authentication. Listing leaves the chat route unchanged. Enter your own base URL for any provider, including local servers. Existing files using `chat`, `responses` or `messages` still load. Saving writes the new names.
+Choose `chat` (Chat Completions), `responses` or `anthropic` for conversation. Fetch the model list using the selected interface’s authentication. Listing leaves the chat route unchanged. Enter your own base URL for any provider, including local servers. Existing files using `chat`, `responses` or `messages` still load. Saving writes the new names.
 
 ### Choosing a tool mode
 
@@ -145,12 +168,14 @@ In a direct chat, expand **Open plans** for a draft follow-up or to confirm that
 
 Select a message search result or a quote to load older messages and jump to the original. After following a quote, return to the reply in one step.
 
-In the desktop app, select a passage to start a question about its topic. You can also ask another person independently from the forward panel. The new draft carries only your question. Review the attributed copy before sending a forward. Open someone's profile to revisit a shared event or a pending plan.
+In the desktop app, use the message menu to copy a complete message or select several. Review attributed copies before forwarding. Open someone's profile to revisit a shared event or a pending plan.
 
 In a group, explicit mentions choose the first speakers in order. A quoted reply selects its author when there are no explicit mentions. A guest invited for a single answer receives the current question, their role and general context. The guest leaves after that answer. A group host keeps its tool work separate from the conversation and cannot browse private chats there.
 
 - **Network settings** control remote connections. Choose direct, system proxy or custom proxy in **Settings → Network**. Connections to `localhost`, `127.0.0.1` and `::1` bypass proxies.
-- **Usage quotas** apply over a rolling one-hour window according to the active intensity tier. Select a tier with `/tier` or the app's system drawer. The `ultra` tier disables the window. User-initiated turns wait when the window is full.
+- **Usage and intensity** in Settings shows recent requests, token counts and a 7- or 30-day history by role, feature, model and conversation. The host and characters have separate rolling hours. Low, Middle and High allow 20, 40 and 80 requests per hour respectively. Ultra removes the hourly limit. Daily pacing still applies. User-initiated conversations always remain available. Daily totals, visit slots and both windows reset at **04:00 in the computer’s local time zone**.
+- **Billing** in each model editor lets you choose requests or tokens independently for each role. An existing shared `billing` value is used until the role has its own override. Local limits need no prices. Requests without usage data count once and appear as missing token counts. The provider determines actual charges.
+- **Diagnostics** in Settings → Privacy and Security lets you disable local logs, clear previous records or inspect an issue report. You can exclude the module list before copying. Review the report before posting it. Sermo never submits it automatically.
 
 ## Running the clients
 
@@ -164,7 +189,7 @@ Open **Sermo** from Finder or the Start menu for the desktop app. Run the same e
 | `sermo --folio my.folio` | Start terminal chat with the specified corpus |
 | `sermo --help` | List terminal commands including offline inspection and search |
 
-Each client starts its own instance of the [shared runtime](docs/development.md#module-ownership). Both can open the same save. Some operations such as changing a save password require exclusive access. The home directory contains `saves/`, `endpoints.toml`, `network.toml` and `plugins/`. Set `SERMO_HOME` to override the folder selected in the app or the default `~/.sermo`.
+Each client starts its own instance of the [shared runtime](docs/development.md#module-ownership). Both can open the same save. Some operations such as changing a save password require exclusive access. The home directory contains `saves/`, `settings.toml` and `plugins/`. Set `SERMO_HOME` to override the folder selected in the app or the default `~/.sermo`.
 
 For chat, the CLI checks `--folio` first. Both clients then look for `SERMO_FOLIO`, the path saved in `<home>/corpus_path` and finally the newest `*.folio` in the home directory. For inspection and evaluation pass `--folio` or set `SERMO_FOLIO` explicitly.
 
@@ -184,7 +209,7 @@ Open [the browser preview](http://127.0.0.1:5173/?view=direct&theme=dark) for sa
 cargo run --locked --manifest-path engine/Cargo.toml -p sermo -- --gui
 ```
 
-The desktop client supports direct and group chats, a host channel, dossiers, source passages, images, optional read-aloud and save management. **Settings → About** controls the optional daily GitHub release check. Updates are installed manually. See [development and signing](docs/development.md) to build a bundle and [pack wording](docs/corpus-packs.md#fast-wording-refresh-forge-wording) to preview translations.
+The desktop client supports direct and group chats, a host channel, dossiers, source passages, images, batch message actions and save management. **Settings → About** controls the optional daily GitHub release check. Updates are installed manually. See [development and signing](docs/development.md) to build a bundle and [pack wording](docs/corpus-packs.md#fast-wording-refresh-forge-wording) to preview translations.
 
 ### Terminal client
 
@@ -196,7 +221,7 @@ sermo chat --library
 sermo chat --fresh
 ```
 
-For a terminal-only build without UI sources or a webview, run `cargo build --locked --manifest-path engine/Cargo.toml --release -p sermo-cli` from the product root. Use `engine/target/release/sermo-cli chat` to start it.
+Use `sermo --tui` to start terminal chat from the same installation.
 
 Pass a person's ID, name or alias after `chat` to open their channel. `--library` skips model calls. `--fresh` creates a temporary home with copies of the network and parameter settings and removes it on normal exit. It reads existing endpoint settings from the original home in read-only mode so changes to credentials remain visible. Use `--home` for a persistent alternate directory. Use `--user` to set your display name and `--plain` to disable line editing for piped input.
 
@@ -223,8 +248,10 @@ When both input and output are terminals, `chat` opens a full-screen messenger. 
 | **Ctrl+R** | Select a recent message. **Enter** starts a quoted reply. **Ctrl+S** in this list saves the selected message to Favorites. |
 | **Enter** · **Ctrl+S** | In a chat or Favorites, **Enter** inserts a newline or runs a slash command. **Ctrl+S** or **Alt+Enter** sends. In library mode, type a query and press **Enter** to search locally. |
 | **Tab** · **↑ / ↓** | Complete commands, options, names and saves. Choose a suggestion with the arrows and **Enter**. Outside completion, the arrows recall previous inputs. |
-| **Ctrl+T** | Switch light and dark themes for this session. Set `NO_COLOR=1` to use terminal colors. |
+| **Ctrl+T** | Cycle through System (default), Light and Dark. The current choice appears in the heading. You can also click it. |
 | **Ctrl+C** · **Ctrl+D** | Cancel a pending turn or clear the draft. **Ctrl+D** or `/quit` exits. |
+
+System follows the computer’s appearance while chat is open (macOS, Windows and GNOME). If the system has no preference available, Sermo uses the terminal’s `COLORFGBG` background hint, then falls back to dark. Set `NO_COLOR=1` to keep terminal colours. The theme lives in `settings.toml` and applies to the terminal and desktop across all saves.
 
 The timeline shows the last 60 messages. Use `/history [n]` to request more. Drafts and input history stay in memory per conversation and are cleared when changing saves. The familiar scrolling editor is available with `chat --line` and uses **Alt+Enter** to send. Piped input and `--plain` read one line per command or message.
 

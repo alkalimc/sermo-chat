@@ -12,6 +12,8 @@ repository.workspace = true
 unsafe_code = "forbid"
 
 [dependencies]
+zeroize.workspace = true
+diagnostics.workspace = true
 api.workspace = true
 save-store.workspace = true
 prompt.workspace = true

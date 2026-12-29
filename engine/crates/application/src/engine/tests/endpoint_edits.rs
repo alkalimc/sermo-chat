@@ -227,7 +227,8 @@ async fn failed_file_or_agent_updates_never_move_the_key() {
     e.set_key("a".into(), "key".into()).await.unwrap();
     let path = e.home.endpoints();
     let before = fs::read(&path).unwrap();
-    let tmp = path.with_extension(format!("toml.{}.part", std::process::id()));
+    let tmp = path.with_file_name("settings.write.lock");
+    fs::remove_file(&tmp).unwrap();
     fs::create_dir(&tmp).unwrap();
     assert!(matches!(
         e.setup_endpoint(setup("m")).await,

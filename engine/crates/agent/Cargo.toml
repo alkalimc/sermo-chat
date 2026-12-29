@@ -12,6 +12,7 @@ repository.workspace = true
 unsafe_code = "forbid"
 
 [dependencies]
+diagnostics.workspace = true
 api.workspace = true
 prompt.workspace = true
 projection = { workspace = true, features = ["messages"] }

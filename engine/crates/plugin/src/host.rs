@@ -30,8 +30,6 @@ use serde_json::{Value, json};
 use crate::manifest::{Audience, Hook, Manifest, TOOL_SEP};
 use crate::process::{Fail, Proc, START_TIMEOUT};
 
-/// The file in the plugins folder that lists the enabled plugins.
-pub const ENABLED_FILE: &str = "enabled.toml";
 /// Consecutive failures after which a plugin is stopped.
 pub const FAILURES_MAX: u32 = 3;
 /// How long a read of the plugins folder is reused.
@@ -97,6 +95,7 @@ struct Snapshot {
 }
 
 struct Inner {
+    settings_root: PathBuf,
     dir: PathBuf,
     logs: Option<PathBuf>,
     version: String,
@@ -133,9 +132,27 @@ impl Host {
         Self::for_client(dir, logs, version, false)
     }
     pub fn for_client(dir: PathBuf, logs: Option<PathBuf>, version: &str, terminal: bool) -> Self {
+        Self::with_settings(dir.clone(), dir, logs, version, terminal)
+    }
+    pub fn validate_settings(home: &Path) -> Result<(), Error> {
+        config_file::get::<Preferences>(home, "plugins")
+            .map(|_| ())
+            .map_err(|_| Error::Io("settings.toml: invalid plugins".into()))
+    }
+    pub fn for_home(home: PathBuf, version: &str, terminal: bool) -> Self {
+        Self::with_settings(home.join("plugins"), home, None, version, terminal)
+    }
+    fn with_settings(
+        dir: PathBuf,
+        settings_root: PathBuf,
+        logs: Option<PathBuf>,
+        version: &str,
+        terminal: bool,
+    ) -> Self {
         Self {
             inner: Arc::new(Inner {
                 dir,
+                settings_root,
                 logs,
                 version: version.to_owned(),
                 terminal,
@@ -508,11 +525,9 @@ impl Inner {
     }
 
     fn read_enabled(&self) -> Result<Preferences, Error> {
-        match std::fs::read_to_string(self.dir.join(ENABLED_FILE)) {
-            Ok(text) => toml::from_str::<Preferences>(&text).map_err(|e| Error::Io(e.to_string())),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Preferences::default()),
-            Err(e) => Err(Error::Io(e.to_string())),
-        }
+        config_file::get(&self.settings_root, "plugins")
+            .map(Option::unwrap_or_default)
+            .map_err(|e| Error::Io(e.to_string()))
     }
 
     fn manifest(&self, path: &std::path::Path) -> Result<Manifest, String> {
@@ -537,14 +552,8 @@ impl Inner {
     }
 
     fn write_enabled(&self, enabled: &Preferences) -> Result<(), Error> {
-        let io = |e: std::io::Error| Error::Io(e.to_string());
-        std::fs::create_dir_all(&self.dir).map_err(io)?;
-        let text = toml::to_string(enabled).map_err(|e| Error::Io(e.to_string()))?;
-        let tmp = self
-            .dir
-            .join(format!("{ENABLED_FILE}.{}.tmp", std::process::id()));
-        std::fs::write(&tmp, text).map_err(io)?;
-        std::fs::rename(&tmp, self.dir.join(ENABLED_FILE)).map_err(io)
+        config_file::update_group(&self.settings_root, "plugins", enabled)
+            .map_err(|e| Error::Io(e.to_string()))
     }
 
     /// Read the folder again if the last read is old (or `force`). A plugin that is no

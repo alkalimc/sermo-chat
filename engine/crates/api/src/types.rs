@@ -127,8 +127,6 @@ pub enum Tier {
     #[default]
     Middle,
     High,
-    ExtraHigh,
-    Max,
     /// No windows; only the daily experience limits apply.
     Ultra,
 }

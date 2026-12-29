@@ -5,7 +5,10 @@ members = [
     "core/index",
     "core/eval",
     "core/retrieval-cli",
+    "crates/releases",
     "crates/api",
+    "crates/config-file",
+    "crates/diagnostics",
     "crates/world",
     "crates/plugin-api",
     "crates/plugin",
@@ -20,13 +23,13 @@ members = [
     "crates/agent",
     "crates/agent-bridge",
     "crates/runtime",
-    "bins/sermo-cli",
+    "crates/sermo-terminal",
     "bins/sermo-migrate",
     "bins/sermo",
 ]
 
 [workspace.package]
-version = "1.2.0"
+version = "1.7.1"
 edition = "2024"
 rust-version = "1.100"
 license = "Apache-2.0"
@@ -35,26 +38,29 @@ repository = "https://github.com/alkalimc/sermo-chat"
 
 [workspace.dependencies]
 # Local source dependencies are checked against their release versions.
-folio = { version = "=1.1.0", path = "core/folio" }
-index = { version = "=1.1.0", path = "core/index" }
-eval = { version = "=1.1.0", path = "core/eval" }
-retrieval-cli = { version = "=1.1.0", path = "core/retrieval-cli" }
-api = { version = "=1.2.0", path = "crates/api" }
-world = { version = "=1.2.0", path = "crates/world" }
-plugin-api = { version = "=1.2.0", path = "crates/plugin-api" }
-plugin = { version = "=1.2.0", path = "crates/plugin" }
-llm = { version = "=1.2.0", path = "crates/llm" }
-model = { version = "=1.2.0", path = "crates/model" }
-model-service = { version = "=1.2.0", path = "crates/model-service" }
-media = { version = "=1.2.0", path = "crates/media" }
-projection = { version = "=1.2.0", path = "crates/projection" }
-save-store = { version = "=1.2.0", path = "crates/save-store" }
-application = { version = "=1.2.0", path = "crates/application" }
-prompt = { version = "=1.2.0", path = "crates/prompt" }
-agent = { version = "=1.2.0", path = "crates/agent" }
-agent-bridge = { version = "=1.2.0", path = "crates/agent-bridge" }
-runtime = { version = "=1.2.0", path = "crates/runtime" }
-sermo-cli = { version = "=1.2.0", path = "bins/sermo-cli" }
+folio = { version = "=1.7.1", path = "core/folio" }
+index = { version = "=1.7.1", path = "core/index" }
+eval = { version = "=1.7.1", path = "core/eval" }
+retrieval-cli = { version = "=1.7.1", path = "core/retrieval-cli" }
+releases = { version = "=1.7.1", path = "crates/releases" }
+api = { version = "=1.7.1", path = "crates/api" }
+config-file = { version = "=1.7.1", path = "crates/config-file" }
+diagnostics = { version = "=1.7.1", path = "crates/diagnostics" }
+world = { version = "=1.7.1", path = "crates/world" }
+plugin-api = { version = "=1.7.1", path = "crates/plugin-api" }
+plugin = { version = "=1.7.1", path = "crates/plugin" }
+llm = { version = "=1.7.1", path = "crates/llm" }
+model = { version = "=1.7.1", path = "crates/model" }
+model-service = { version = "=1.7.1", path = "crates/model-service" }
+media = { version = "=1.7.1", path = "crates/media" }
+projection = { version = "=1.7.1", path = "crates/projection" }
+save-store = { version = "=1.7.1", path = "crates/save-store" }
+application = { version = "=1.7.1", path = "crates/application" }
+prompt = { version = "=1.7.1", path = "crates/prompt" }
+agent = { version = "=1.7.1", path = "crates/agent" }
+agent-bridge = { version = "=1.7.1", path = "crates/agent-bridge" }
+runtime = { version = "=1.7.1", path = "crates/runtime" }
+sermo-terminal = { version = "=1.7.1", path = "crates/sermo-terminal" }
 
 # Enable capabilities in the consumers that actually need them.
 tauri-plugin-notification = "=2.8.1"
@@ -63,7 +69,9 @@ objc2 = "=0.6.5"
 objc2-app-kit = { version = "=0.3.2", default-features = false }
 objc2-foundation = { version = "=0.3.2", default-features = false }
 rfd = { version = "=0.18.0", default-features = false }
-mac-notification-sys = "=0.6.16"
+block2 = "=0.6.2"
+objc2-user-notifications = { version = "=0.3.2", default-features = false }
+windows = "=0.62.2"
 tauri-winrt-notification = "=0.9.0"
 ratatui = { version = "=0.30.2", default-features = false, features = ["crossterm_0_29"] }
 unicode-segmentation = "=1.14.0"
@@ -97,8 +105,10 @@ anyhow = "=1.0.105"
 thiserror = "=2.0.24"
 serde = { version = "=1.0.230", features = ["derive"] }
 semver = "=1.0.28"
+fs2 = "=0.4.3"
+zeroize = "=1.9.2"
 serde_json = "=1.0.157"
-clap = { version = "=4.6.10", features = ["derive"] }
+clap = { version = "=4.6.10", features = ["derive", "string"] }
 jieba-rs = "=0.12.1"
 # The UI seam. `specta` + `tauri-specta` are release candidates: the 2.x line is the one
 # that supports Tauri 2, and these three pins must move together.
@@ -110,6 +120,7 @@ tauri = "=2.13.1"
 tauri-build = "=2.8.1"
 async-trait = "=0.1.92"
 toml = "=1.2.3"
+toml_edit = "=0.25.22"
 
 # Keep backtrace line numbers without full debug symbols or incremental state.
 # Tests inherit this profile.
@@ -134,27 +145,32 @@ index = ["folio", "jieba-rs", "rusqlite", "serde", "serde_json", "thiserror"]
 eval = ["index", "serde", "serde_json", "thiserror"]
 retrieval-cli = ["anyhow", "clap", "eval", "folio", "index", "serde_json", "windows-sys"]
 api = ["async-trait", "schemars", "serde", "serde_json", "specta", "thiserror", "toml", "url"]
-world = ["rusqlite", "serde", "serde_json", "sha2", "tempfile", "thiserror"]
+config-file = ["serde", "tempfile", "toml", "toml_edit"]
+diagnostics = ["config-file", "serde", "serde_json"]
+releases = ["semver"]
+world = ["releases", "chrono", "rusqlite", "serde", "serde_json", "sha2", "tempfile", "thiserror"]
 plugin-api = ["serde", "serde_json"]
-plugin = ["parking_lot", "plugin-api", "semver", "serde", "serde_json", "toml"]
-llm = ["async-trait", "futures", "serde", "serde_json", "thiserror", "tokio", "url"]
+plugin = ["config-file", "parking_lot", "plugin-api", "releases", "serde", "serde_json", "toml"]
+llm = ["async-trait", "base64", "futures", "serde", "serde_json", "thiserror", "tokio", "url"]
 model = ["api", "llm", "serde"]
 model-service = ["api", "async-trait", "futures", "keyring", "llm", "model", "reqwest", "security-framework", "tokio"]
-media = ["api", "base64", "image", "serde", "sha2"]
-projection = ["api", "chrono", "folio", "index", "media", "semver", "serde", "serde_json", "world"]
-save-store = ["api", "projection", "serde", "serde_json", "tempfile", "toml", "windows-sys", "world"]
-application = ["api", "async-trait", "chrono", "folio", "index", "md-5", "media", "plugin-api", "projection", "prompt", "save-store", "serde", "serde_json", "serde_norway", "sha2", "tokio", "toml", "world"]
+media = ["api", "base64", "fs2", "image", "serde", "sha2"]
+projection = ["api", "chrono", "folio", "index", "media", "releases", "serde", "serde_json", "world"]
+save-store = ["api", "config-file", "projection", "serde", "serde_json", "tempfile", "toml", "windows-sys", "world"]
+application = ["api", "async-trait", "chrono", "diagnostics", "folio", "index", "md-5", "media", "plugin-api", "projection", "prompt", "save-store", "serde", "serde_json", "serde_norway", "sha2", "tokio", "toml", "world", "zeroize"]
 prompt = ["api", "folio", "index", "serde_json", "world"]
-agent = ["api", "folio", "futures", "index", "media", "model", "plugin-api", "projection", "prompt", "serde", "serde_json", "thiserror", "tokio", "world"]
-agent-bridge = ["agent", "api", "async-trait", "index", "model", "plugin-api", "projection", "tokio", "world"]
+agent = ["api", "diagnostics", "folio", "futures", "index", "media", "model", "plugin-api", "projection", "prompt", "serde", "serde_json", "thiserror", "tokio", "world"]
+agent-bridge = ["agent", "api", "async-trait", "index", "model", "plugin-api", "projection", "tokio", "world", "zeroize"]
 runtime = ["agent-bridge", "api", "application", "model-service", "plugin"]
-sermo-cli = ["anyhow", "api", "application", "clap", "media", "ratatui", "retrieval-cli", "rpassword", "runtime", "rustyline", "serde_json", "tokio", "unicode-segmentation", "unicode-width"]
+sermo-terminal = ["anyhow", "api", "application", "clap", "media", "ratatui", "retrieval-cli", "rpassword", "runtime", "rustyline", "serde_json", "tokio", "unicode-segmentation", "unicode-width"]
 sermo-migrate = ["anyhow", "clap", "folio", "media", "projection", "rpassword", "rusqlite", "save-store", "serde_json", "sha2", "world"]
-sermo = ["anyhow", "api", "application", "clap", "image", "mac-notification-sys", "media", "objc2", "objc2-app-kit", "objc2-foundation", "rfd", "runtime", "serde", "serde_json", "sermo-cli", "specta", "specta-typescript", "tauri", "tauri-build", "tauri-plugin-dialog", "tauri-plugin-notification", "tauri-specta", "tauri-winrt-notification", "tokio", "windows-sys"]
+sermo = ["anyhow", "api", "application", "block2", "clap", "image", "media", "objc2", "objc2-app-kit", "objc2-foundation", "objc2-user-notifications", "rfd", "runtime", "serde", "serde_json", "sermo-terminal", "specta", "specta-typescript", "tauri", "tauri-build", "tauri-plugin-dialog", "tauri-plugin-notification", "tauri-specta", "tauri-winrt-notification", "tempfile", "tokio", "windows", "windows-sys", "zeroize"]
 
 # Only dependencies added exclusively for tests. Features may also be enabled
 # on a production edge by a test. Keep the portable crates independent.
 [workspace.metadata.test-support]
+sermo = ["folio"]
+diagnostics = ["tempfile"]
 plugin = ["plugin"]
 folio = ["anyhow", "folio"]
 index = ["anyhow"]
@@ -166,6 +182,5 @@ application = ["plugin", "rusqlite"]
 agent = ["agent", "async-trait", "image", "llm", "model-service", "plugin"]
 agent-bridge = ["folio", "llm"]
 runtime = ["folio", "llm", "model", "tempfile", "tokio"]
-sermo-cli = ["agent", "async-trait", "folio", "futures", "llm", "world"]
-sermo = ["tempfile"]
+sermo-terminal = ["agent", "async-trait", "folio", "futures", "llm", "world"]
 sermo-migrate = ["tempfile"]

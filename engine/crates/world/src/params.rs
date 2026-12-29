@@ -10,7 +10,7 @@ use crate::types::Tier;
 /// A table with one value per tier that has quota windows (every tier but the one
 /// without). Concrete per table so a partial table keeps the register's other values.
 macro_rules! per_tier {
-    ($(#[$doc:meta])* $name:ident [$low:expr, $middle:expr, $high:expr, $extra_high:expr, $max:expr]) => {
+    ($(#[$doc:meta])* $name:ident [$low:expr, $middle:expr, $high:expr]) => {
         $(#[$doc])*
         #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
         #[serde(default)]
@@ -18,13 +18,11 @@ macro_rules! per_tier {
             pub low: f64,
             pub middle: f64,
             pub high: f64,
-            pub extra_high: f64,
-            pub max: f64,
         }
 
         impl Default for $name {
             fn default() -> Self {
-                Self { low: $low, middle: $middle, high: $high, extra_high: $extra_high, max: $max }
+                Self { low: $low, middle: $middle, high: $high }
             }
         }
 
@@ -35,8 +33,6 @@ macro_rules! per_tier {
                     Tier::Low => Some(self.low),
                     Tier::Middle => Some(self.middle),
                     Tier::High => Some(self.high),
-                    Tier::ExtraHigh => Some(self.extra_high),
-                    Tier::Max => Some(self.max),
                     Tier::Ultra => None,
                 }
             }
@@ -46,16 +42,15 @@ macro_rules! per_tier {
 
 per_tier! {
     /// `quota.window_1h[tier]`: calls per rolling hour.
-    Window1h [40.0, 80.0, 160.0, 320.0, 640.0]
+    Window1h [20.0, 40.0, 80.0]
 }
 
-/// `quota.*`: the rolling hour of calls. A request-billed call is one call; a token-billed
-/// call is its points over `call_points`.
+/// `quota.*` controls automatic activity by actual requests per rolling hour.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Quota {
     pub window_1h: Window1h,
-    /// Quota points that make one call.
+    /// Raw tokens per request-equivalent for token-billed roles.
     pub call_points: f64,
     /// Use fraction of the window at which unprompted speech stops.
     pub quiet_at: f64,
@@ -65,8 +60,11 @@ impl Default for Quota {
     fn default() -> Self {
         Self {
             window_1h: Window1h::default(),
+            // TODO(calibration): remeasure raw tokens per request on representative
+            // operator and host workloads once prompts, retrieval and tools settle.
+            // This provisional conversion must not change the 20/40/80 RPH tiers.
             call_points: 3000.0,
-            quiet_at: 0.8,
+            quiet_at: 1.0,
         }
     }
 }
@@ -204,8 +202,6 @@ pub struct Pacing {
     pub low: Pace,
     pub middle: Pace,
     pub high: Pace,
-    pub extra_high: Pace,
-    pub max: Pace,
     pub ultra: Pace,
 }
 
@@ -215,8 +211,6 @@ impl Pacing {
             Tier::Low => self.low,
             Tier::Middle => self.middle,
             Tier::High => self.high,
-            Tier::ExtraHigh => self.extra_high,
-            Tier::Max => self.max,
             Tier::Ultra => self.ultra,
         }
         .clamped()
@@ -229,8 +223,6 @@ impl Default for Pacing {
             low: Pace::row(2, 30, 30, 4, 12, 1.0),
             middle: Pace::default(),
             high: Pace::row(6, 15, 15, 2, 5, 0.8),
-            extra_high: Pace::row(7, 12, 15, 1, 4, 0.75),
-            max: Pace::row(8, 10, 10, 1, 3, 0.7),
             ultra: Pace::row(10, 10, 10, 1, 3, 0.7),
         }
     }
@@ -350,14 +342,7 @@ mod tests {
         );
         assert_eq!(ultra.interject_relax, 0.7);
         // More life as the tier goes up, never past the ceilings.
-        let tiers = [
-            Tier::Low,
-            Tier::Middle,
-            Tier::High,
-            Tier::ExtraHigh,
-            Tier::Max,
-            Tier::Ultra,
-        ];
+        let tiers = [Tier::Low, Tier::Middle, Tier::High, Tier::Ultra];
         for pair in tiers.windows(2) {
             let (a, b) = (table.get(pair[0]), table.get(pair[1]));
             assert!(a.daily_total <= b.daily_total && a.gap_min >= b.gap_min);

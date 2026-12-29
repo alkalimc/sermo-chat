@@ -7,23 +7,19 @@
 //! `~/.sermo`. The pointer cannot live in the home, which is what it locates.
 //!
 //! ```text
-//! endpoints.toml   profiles and roles (no secrets; keys live in the keychain)
-//! params.toml      optional: calibration register overrides, same dotted names
+//! settings.toml    device preferences, network, profiles, roles and optional calibration overrides
 //! saves/<name>.sqlite  one world per save: everything that changes with play
 //! current_save     the name of the save a process opens when it starts (empty: none)
-//! interface_language  `corpus` or `en`: the words the interface speaks (absent: never chosen)
-//! update_check     `on` or `off`: automatic update checks (absent: off, and not yet asked)
 //! update_cache.json  the last successful update check: time, version, release page
-//! network.toml     optional: direct, system or manual proxy (the proxy's password is in the keychain)
 //! corpus_path      optional: the full path of the corpus the user chose in the app
 //! uploads/         pictures the user chose (theirs, a group's), named by content hash
-//! media/           avatars and read-aloud audio: a bounded cache, never archived
-//! plugins/         optional: one folder per plugin (`plugin.toml`), and `enabled.toml`, the ones turned on
+//! media/           avatars and media previews: a bounded cache, never archived
+//! plugins/         optional: one folder per plugin (`plugin.toml`), grants are in settings.toml
 //! prompts/         optional local overrides, `<subject>.yaml` = { slot: body }
 //! <pack>.folio     the corpus, unless `SERMO_FOLIO` points elsewhere
 //! ```
 
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use crate::update::Checked;
@@ -31,6 +27,40 @@ use api::views::{InterfaceLanguage, NetworkSetting};
 
 fn configured(key: &str) -> Option<std::ffi::OsString> {
     std::env::var_os(key).filter(|v| !v.is_empty())
+}
+
+/// Read once per notification for every platform. Unreadable settings
+/// keep message content private and the process running.
+pub struct Desktop {
+    pub preview: bool,
+    pub badge: bool,
+    pub background: bool,
+    pub show_tray: bool,
+    pub warn_quit: bool,
+}
+impl Home {
+    pub fn desktop(&self) -> Desktop {
+        let file = config_file::read(self.root()).ok();
+        let enabled = |k: &str| {
+            file.as_ref()
+                .is_some_and(|doc| doc.get(k).is_none_or(|v| v.as_bool() == Some(true)))
+        };
+        Desktop {
+            preview: enabled("notification_preview"),
+            badge: enabled("unread_badge"),
+            show_tray: enabled("show_tray"),
+            warn_quit: file
+                .as_ref()
+                .and_then(|d| d.get("warn_quit"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+            background: file
+                .as_ref()
+                .and_then(|doc| doc.get("run_in_background"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true),
+        }
+    }
 }
 
 /// Overrides the home directory.
@@ -148,21 +178,16 @@ impl TemporaryHome {
     pub fn new(source: &Home) -> io::Result<Self> {
         let dir = tempfile::Builder::new().prefix("sermo-fresh-").tempdir()?;
         let mut home = Home::new(dir.path());
+        home.create()?;
         let endpoints = source.endpoints();
-        // A fresh launch with no settings must not create the source home.
+        // A fresh session can import old settings but must never write to its source.
         home.borrowed_endpoints = Some(if endpoints.try_exists()? {
+            std::fs::copy(&endpoints, home.endpoints())?;
             endpoints
         } else {
+            home.import_settings_from(source.root())?;
             home.endpoints()
         });
-        home.create()?;
-        for file in ["params.toml", "network.toml"] {
-            match std::fs::copy(source.root().join(file), home.root().join(file)) {
-                Ok(_) => (),
-                Err(e) if e.kind() == io::ErrorKind::NotFound => (),
-                Err(e) => return Err(e),
-            }
-        }
         crate::saves::create(&home, DEFAULT_SAVE).map_err(io::Error::other)?;
         Ok(Self { _dir: dir, home })
     }
@@ -171,6 +196,32 @@ impl TemporaryHome {
     pub fn home(&self) -> Home {
         self.home.clone()
     }
+}
+
+/// Use owner-only permissions from the moment a private directory is created.
+/// Do not change modes on pre-existing folders chosen by the user.
+pub(crate) fn create_private_dir(path: &Path) -> io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.recursive(true).create(path)
+}
+
+#[cfg(unix)]
+fn restrict_default_root(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    // Only the built-in directory is ours. Never chmod a symlink target
+    // or a different file swapped in between inspection and opening.
+    let original = path.symlink_metadata()?;
+    if !original.is_dir() || original.mode() & 0o077 == 0 {
+        return Ok(());
+    }
+    let dir = std::fs::File::open(path)?;
+    let opened = dir.metadata()?;
+    if (original.dev(), original.ino()) != (opened.dev(), opened.ino()) {
+        return Err(io::Error::other("application directory changed"));
+    }
+    dir.set_permissions(std::fs::Permissions::from_mode(opened.mode() & !0o077))
 }
 
 /// `~/.sermo`.
@@ -248,7 +299,7 @@ impl Home {
         let file = config.join(POINTER);
         match root {
             Some(root) => {
-                std::fs::create_dir_all(config)?;
+                create_private_dir(config)?;
                 let tmp = config.join(format!("{POINTER}.{}.tmp", std::process::id()));
                 std::fs::write(&tmp, root.to_string_lossy().as_bytes())?;
                 std::fs::rename(&tmp, file)
@@ -271,8 +322,19 @@ impl Home {
         }
     }
 
+    /// Shared by desktop, terminal and setup before the first write.
+    pub fn prepare_root(&self) -> io::Result<()> {
+        create_private_dir(self.root())?;
+        #[cfg(unix)]
+        if self.source == Source::Default && self.root == default_root() {
+            restrict_default_root(self.root())?;
+        }
+        Ok(())
+    }
+
     /// Create the directory layout (idempotent).
     pub fn create(&self) -> io::Result<()> {
+        self.prepare_root()?;
         for dir in [
             self.logs(),
             self.avatars(),
@@ -281,11 +343,82 @@ impl Home {
             self.prompts(),
             self.saves(),
         ] {
-            std::fs::create_dir_all(dir)?;
+            create_private_dir(&dir)?;
         }
-        Ok(())
+        self.import_settings_from(self.root())
     }
 
+    /// Collect application preferences on the first launch after the layout
+    /// change. The source documents remain untouched, and are never re-merged.
+    pub fn import_settings(&self) -> io::Result<()> {
+        self.prepare_root()?;
+        self.import_settings_from(self.root())
+    }
+
+    fn import_settings_from(&self, source: &Path) -> io::Result<()> {
+        let path = self.root.join(config_file::NAME);
+        if path.try_exists()? {
+            return Ok(());
+        }
+        let names = [
+            "endpoints.toml",
+            "params.toml",
+            "network.toml",
+            "interface_language",
+            "update_check",
+            "diagnostics.off",
+            "plugins/enabled.toml",
+        ];
+        if !names.iter().any(|name| source.join(name).exists()) {
+            return Ok(());
+        }
+        let mut file = config_file::Edit::open(&self.root)?;
+        if file.original().is_some() {
+            return Ok(());
+        }
+        for name in names {
+            let path = source.join(name);
+            if !path.try_exists()? {
+                continue;
+            }
+            if name == "diagnostics.off" {
+                file.put("diagnostics", &false)?;
+                continue;
+            }
+            let raw = std::fs::read_to_string(path)?;
+            match name {
+                "endpoints.toml" => {
+                    let mut doc: toml::Table = toml::from_str(&raw).map_err(io::Error::other)?;
+                    // The retired read-aloud profile stays in the original file.
+                    let raw = if doc
+                        .get_mut("roles")
+                        .and_then(toml::Value::as_table_mut)
+                        .and_then(|roles| roles.remove("tts"))
+                        .is_some()
+                    {
+                        toml::to_string(&doc).map_err(io::Error::other)?
+                    } else {
+                        raw
+                    };
+                    api::endpoints::Endpoints::from_toml(&raw).map_err(io::Error::other)?;
+                    file.merge(&raw, &[])?;
+                }
+                "plugins/enabled.toml" => file.put(
+                    "plugins",
+                    &toml::from_str::<toml::Table>(&raw).map_err(io::Error::other)?,
+                )?,
+                "params.toml" => file.merge(&raw, &[])?,
+                "network.toml" => file.put(
+                    "network",
+                    &toml::from_str::<NetworkSetting>(&raw).map_err(io::Error::other)?,
+                )?,
+                "interface_language" => file.put("language", raw.trim())?,
+                "update_check" => file.put("update_check", &(raw.trim() == "on"))?,
+                _ => unreachable!(),
+            }
+        }
+        file.commit()
+    }
     pub fn root(&self) -> &Path {
         &self.root
     }
@@ -293,7 +426,7 @@ impl Home {
     pub fn endpoints(&self) -> PathBuf {
         self.borrowed_endpoints
             .clone()
-            .unwrap_or_else(|| self.root.join("endpoints.toml"))
+            .unwrap_or_else(|| self.root.join(config_file::NAME))
     }
 
     /// Borrowed endpoint settings may only be edited in their original home.
@@ -302,7 +435,7 @@ impl Home {
     }
 
     pub fn params(&self) -> PathBuf {
-        self.root.join("params.toml")
+        self.root.join(config_file::NAME)
     }
 
     /// The world database of the save to open at start, when there is one.
@@ -352,13 +485,29 @@ impl Home {
 
     /// Record the save the next process opens (written whole, then renamed in).
     pub fn set_current_save(&self, name: &str) -> io::Result<()> {
-        let tmp = self
-            .root
-            .join(format!("current_save.{}.tmp", std::process::id()));
-        std::fs::write(&tmp, name)?;
-        std::fs::rename(&tmp, self.root.join("current_save")).inspect_err(|_| {
-            let _ = std::fs::remove_file(&tmp);
-        })
+        let _lock = self.selection_lock()?;
+        self.stage_selection(name.as_bytes())?
+            .persist(self.root.join("current_save"))?;
+        Ok(())
+    }
+
+    fn selection_lock(&self) -> io::Result<std::fs::File> {
+        let file = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(self.root.join("selection.lock"))?;
+        file.try_lock()?;
+        Ok(file)
+    }
+
+    fn stage_selection(&self, bytes: &[u8]) -> io::Result<tempfile::NamedTempFile> {
+        let mut tmp = tempfile::Builder::new()
+            .suffix(".tmp")
+            .tempfile_in(&self.root)?;
+        tmp.write_all(bytes)?;
+        Ok(tmp)
     }
 
     /// Log out: the next process starts at the save picker.
@@ -366,55 +515,64 @@ impl Home {
         self.set_current_save("")
     }
 
-    /// The interface language the person chose; `None` before any choice.
     pub fn interface_language(&self) -> Option<InterfaceLanguage> {
-        match std::fs::read_to_string(self.root.join("interface_language"))
-            .ok()?
-            .trim()
+        match config_file::get::<String>(&self.root, "language")
+            .ok()??
+            .as_str()
         {
             "corpus" => Some(InterfaceLanguage::Corpus),
             "en" => Some(InterfaceLanguage::English),
             _ => None,
         }
     }
-
     pub fn set_interface_language(&self, language: InterfaceLanguage) -> io::Result<()> {
-        let word = match language {
-            InterfaceLanguage::Corpus => "corpus",
-            InterfaceLanguage::English => "en",
-        };
-        let tmp = self
-            .root
-            .join(format!("interface_language.{}.tmp", std::process::id()));
-        std::fs::write(&tmp, word)?;
-        std::fs::rename(&tmp, self.root.join("interface_language"))
+        config_file::set(
+            &self.root,
+            "language",
+            match language {
+                InterfaceLanguage::Corpus => "corpus",
+                InterfaceLanguage::English => "en",
+            },
+        )
     }
-
-    /// Whether the app checks for a newer release by itself; off until the user says yes.
     pub fn auto_update_check(&self) -> bool {
-        std::fs::read_to_string(self.root.join("update_check")).is_ok_and(|t| t.trim() == "on")
-    }
-
-    /// Whether the user has answered the question about automatic checks.
-    pub fn update_check_asked(&self) -> bool {
-        self.root.join("update_check").is_file()
-    }
-
-    pub fn set_auto_update_check(&self, auto: bool) -> io::Result<()> {
-        self.write_whole("update_check", if auto { "on" } else { "off" }.as_bytes())
-    }
-
-    /// How connections leave this machine; the system's way until the user chooses.
-    pub fn network(&self) -> NetworkSetting {
-        std::fs::read_to_string(self.root.join("network.toml"))
+        config_file::get::<bool>(&self.root, "update_check")
             .ok()
-            .and_then(|text| toml::from_str(&text).ok())
+            .flatten()
+            .unwrap_or(false)
+    }
+    pub fn update_check_asked(&self) -> bool {
+        config_file::get::<bool>(&self.root, "update_check")
+            .ok()
+            .flatten()
+            .is_some()
+    }
+    pub fn set_auto_update_check(&self, auto: bool) -> io::Result<()> {
+        config_file::set(&self.root, "update_check", &auto)
+    }
+    pub fn network(&self) -> NetworkSetting {
+        config_file::get(&self.root, "network")
+            .ok()
+            .flatten()
             .unwrap_or_default()
     }
-
     pub fn set_network(&self, setting: &NetworkSetting) -> io::Result<()> {
-        let text = toml::to_string(setting).map_err(io::Error::other)?;
-        self.write_whole("network.toml", text.as_bytes())
+        config_file::update_group(&self.root, "network", setting)
+    }
+    pub fn auto_lock_minutes(&self) -> Option<u32> {
+        config_file::get(&self.root, "auto_lock_minutes")
+            .ok()
+            .flatten()
+    }
+    pub fn set_auto_lock_minutes(&self, minutes: u32) -> io::Result<()> {
+        config_file::set(&self.root, "auto_lock_minutes", &minutes)
+    }
+
+    pub fn theme(&self) -> Option<String> {
+        config_file::get(&self.root, "theme").ok().flatten()
+    }
+    pub fn set_theme(&self, theme: &str) -> io::Result<()> {
+        config_file::set(&self.root, "theme", theme)
     }
 
     /// The last successful update check, if one was kept and is readable.
@@ -442,11 +600,35 @@ impl Home {
 
     /// Remember the corpus to open at the next start (written whole, then renamed in).
     pub fn set_chosen_corpus(&self, path: &Path) -> io::Result<()> {
-        let tmp = self
-            .root
-            .join(format!("corpus_path.{}.tmp", std::process::id()));
-        std::fs::write(&tmp, path.to_string_lossy().as_bytes())?;
-        std::fs::rename(&tmp, self.root.join("corpus_path"))
+        let _lock = self.selection_lock()?;
+        self.stage_selection(path.to_string_lossy().as_bytes())?
+            .persist(self.root.join("corpus_path"))?;
+        Ok(())
+    }
+
+    /// Stage every write before logout. An interrupted switch can leave the
+    /// old corpus at the picker, but never the new corpus with the old save.
+    /// A failed second rename restores the exact previous marker, including
+    /// its absence (legacy homes implicitly open the default save).
+    pub fn switch_corpus(&self, path: &Path) -> io::Result<()> {
+        let _lock = self.selection_lock()?;
+        let current = self.root.join("current_save");
+        let previous = match std::fs::read(&current) {
+            Ok(bytes) => Some(self.stage_selection(&bytes)?),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e),
+        };
+        let corpus = self.stage_selection(path.to_string_lossy().as_bytes())?;
+        self.stage_selection(b"")?.persist(&current)?;
+        if let Err(e) = corpus.persist(self.root.join("corpus_path")) {
+            if let Some(previous) = previous {
+                previous.persist(current)?;
+            } else {
+                std::fs::remove_file(current)?;
+            }
+            return Err(e.into());
+        }
+        Ok(())
     }
 
     /// Diagnostics: what a turn that ended without a reply leaves behind.
@@ -514,9 +696,8 @@ mod tests {
         let source_dir = tempfile::tempdir().unwrap();
         let source = Home::new(source_dir.path());
         source.create().unwrap();
-        std::fs::write(source.endpoints(), "profiles").unwrap();
-        std::fs::write(source.params(), "params").unwrap();
-        std::fs::write(source.root().join("network.toml"), "network").unwrap();
+        source.set_theme("dark").unwrap();
+        source.set_auto_update_check(false).unwrap();
         std::fs::write(source.save_path("private"), "original").unwrap();
         source.set_current_save("private").unwrap();
         let a = TemporaryHome::new(&source).unwrap();
@@ -530,16 +711,61 @@ mod tests {
         assert_eq!(home.endpoints(), source.endpoints());
         assert!(!home.can_edit_endpoints());
         assert!(source.can_edit_endpoints());
-        for file in ["params.toml", "network.toml"] {
-            assert_eq!(
-                std::fs::read(home.root().join(file)).unwrap(),
-                std::fs::read(source.root().join(file)).unwrap()
-            );
-        }
+        assert_eq!(
+            std::fs::read(home.root().join(config_file::NAME)).unwrap(),
+            std::fs::read(source.root().join(config_file::NAME)).unwrap()
+        );
         drop(a);
         assert!(!home.root().exists());
         assert!(b.home().world().unwrap().is_file());
         assert_eq!(std::fs::read(source.world().unwrap()).unwrap(), b"original");
+    }
+
+    #[test]
+    fn fresh_import_leaves_the_old_home_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = dir.path().join("endpoints.toml");
+        let raw = "profile = []\n";
+        std::fs::write(&old, raw).unwrap();
+        std::fs::write(dir.path().join("interface_language"), "en").unwrap();
+        let src = Home::new(dir.path());
+        let tmp = TemporaryHome::new(&src).unwrap();
+        assert!(!src.endpoints().exists());
+        assert_eq!(std::fs::read_to_string(old).unwrap(), raw);
+        assert!(tmp.home().endpoints().exists());
+        assert!(matches!(
+            tmp.home().interface_language(),
+            Some(InterfaceLanguage::English)
+        ));
+    }
+
+    #[test]
+    fn joins_old_preferences_once_and_preserves_credential_bindings() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("endpoints.toml"), "profile = []").unwrap();
+        std::fs::write(root.join("interface_language"), "en").unwrap();
+        std::fs::write(root.join("diagnostics.off"), "").unwrap();
+        std::fs::write(root.join("params.toml"), "[media]\ncache_gb = 1").unwrap();
+        let home = Home::new(root);
+        home.create().unwrap();
+        assert!(matches!(
+            home.interface_language(),
+            Some(InterfaceLanguage::English)
+        ));
+        assert_eq!(
+            config_file::get::<bool>(root, "diagnostics").unwrap(),
+            Some(false)
+        );
+        home.set_interface_language(InterfaceLanguage::Corpus)
+            .unwrap();
+        home.create().unwrap();
+        assert!(matches!(
+            home.interface_language(),
+            Some(InterfaceLanguage::Corpus)
+        ));
+        let text = std::fs::read_to_string(home.endpoints()).unwrap();
+        assert!(text.contains("profile") && text.contains("cache_gb"));
     }
 
     #[test]
@@ -555,6 +781,33 @@ mod tests {
             assert_eq!(expand_tilde("~/a"), home.join("a"));
         }
         assert_eq!(expand_tilde("/a/b"), PathBuf::from("/a/b"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_layout_respects_chosen_folders_and_symlinks() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let tmp = tempfile::tempdir().unwrap();
+        let home = Home::new(tmp.path().join("data"));
+        home.create().unwrap();
+        let mode = |p: &Path| p.metadata().unwrap().permissions().mode() & 0o777;
+        for dir in [
+            home.root(),
+            &home.saves(),
+            &home.logs(),
+            &home.uploads(),
+            &home.media(),
+        ] {
+            assert_eq!(mode(dir), 0o700);
+        }
+        std::fs::set_permissions(home.root(), std::fs::Permissions::from_mode(0o750)).unwrap();
+        home.create().unwrap();
+        let link = tmp.path().join("link");
+        symlink(home.root(), &link).unwrap();
+        restrict_default_root(&link).unwrap();
+        assert_eq!(mode(home.root()), 0o750);
+        restrict_default_root(home.root()).unwrap();
+        assert_eq!(mode(home.root()), 0o700);
     }
 
     #[test]
@@ -598,6 +851,33 @@ mod tests {
         home.clear_current_save().unwrap();
         assert_eq!(home.start_save(), Start::Pick { missing: None });
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_failed_corpus_commit_restores_both_explicit_and_implicit_save_selection() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::new(dir.path());
+        home.create().unwrap();
+        let path = home.root().join("new.folio");
+        std::fs::write(&path, b"").unwrap();
+        let marker = home.root().join("current_save");
+        let invalid = home.root().join("corpus_path");
+        std::fs::create_dir(&invalid).unwrap();
+        assert!(home.switch_corpus(&path).is_err());
+        assert!(!marker.exists());
+        home.set_current_save("existing").unwrap();
+        assert!(home.switch_corpus(&path).is_err());
+        assert_eq!(std::fs::read(&marker).unwrap(), b"existing");
+        std::fs::remove_dir(invalid).unwrap();
+        let held = home.selection_lock().unwrap();
+        assert!(home.set_current_save("racing").is_err());
+        assert!(home.switch_corpus(&path).is_err());
+        assert_eq!(std::fs::read(&marker).unwrap(), b"existing");
+        assert!(home.chosen_corpus().is_none());
+        drop(held);
+        home.switch_corpus(&path).unwrap();
+        assert_eq!(std::fs::read(marker).unwrap(), b"");
+        assert_eq!(home.chosen_corpus(), Some(path));
     }
 
     #[test]

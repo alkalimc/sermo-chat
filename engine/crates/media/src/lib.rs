@@ -5,6 +5,7 @@
 //! refreshes.
 
 mod cache;
+pub mod document;
 pub mod picture;
 
 pub use cache::{CacheGroup, CacheKey, MediaCache, store_upload, upload_path};

@@ -5,7 +5,13 @@
 //! its own too; the database uses a rollback journal and a busy timeout, so the two take
 //! turns).
 
+mod channel_flags;
 mod chat;
+use channel_flags::Flag;
+mod preferences;
+mod reports;
+pub use preferences::check_settings;
+pub use reports::{register_desktop_build, startup_report};
 mod endpoints;
 mod extensions;
 mod external;
@@ -14,6 +20,7 @@ mod library;
 mod people;
 mod place;
 mod saves;
+mod shared;
 mod storage;
 mod update;
 mod uploads;
@@ -61,8 +68,10 @@ pub struct Ports {
     /// What `sink` has announced; see [`Seen`]. Wire the same one into a [`crate::tracking::Tracking`]
     /// sink that every event source shares.
     pub seen: Arc<Seen>,
-    /// Asked for when the engine itself cannot take effect (a corpus was chosen): the
-    /// front end opens the home again. Library form: nothing happens.
+    /// Prepare a replacement before leaving the old world. The returned commit
+    /// only publishes the already-open runtime and cannot fail.
+    pub prepare_corpus: Option<PrepareCorpus>,
+    /// Restart after moving home, or after a switch on clients without a live handoff.
     pub restart: Arc<dyn Fn() + Send + Sync>,
     /// Shows the system's file dialog for a corpus and answers the path chosen (`None`:
     /// cancelled). Absent where there is no dialog; the user types the path instead.
@@ -75,6 +84,9 @@ pub struct Ports {
     /// Settings for the same plugin host that supplies the agent's hooks.
     pub plugins: Arc<dyn plugin_api::Settings>,
 }
+
+pub type CommitCorpus = Box<dyn FnOnce() + Send>;
+pub type PrepareCorpus = Arc<dyn Fn(corpus::Selection) -> ApiResult<CommitCorpus> + Send + Sync>;
 
 /// See [`Ports::open_url`].
 pub type OpenUrl = Arc<dyn Fn(&str) + Send + Sync>;
@@ -93,6 +105,7 @@ impl Default for Ports {
             sink: Arc::new(NoSink),
             clock: Arc::new(LocalClock),
             seen: Arc::default(),
+            prepare_corpus: None,
             restart: Arc::new(|| {}),
             choose_file: None,
             choose_folder: None,
@@ -115,6 +128,8 @@ pub struct Engine {
     save: Mutex<String>,
     /// Logical reservation only. Callbacks and futures may outlive a database guard.
     selection: tokio::sync::RwLock<()>,
+    picker: Arc<tokio::sync::Semaphore>,
+    retired: AtomicBool,
     /// The recorded last save that was not there at start, for the picker to mention.
     missing_save: Mutex<Option<String>>,
     /// The open save is encrypted and was not unlocked: `world` is an empty stand-in.
@@ -125,7 +140,7 @@ pub struct Engine {
     /// process: `world` is an empty stand-in, so nothing is written to the old file.
     elsewhere: AtomicBool,
     /// Passwords entered in this process, by save name. Memory only, never written.
-    passwords: Mutex<HashMap<String, String>>,
+    passwords: Mutex<HashMap<String, zeroize::Zeroizing<String>>>,
     corpus: Option<Arc<Corpus>>,
     state: CorpusState,
     endpoints: Mutex<Endpoints>,
@@ -146,7 +161,7 @@ fn io(e: impl std::fmt::Display) -> ApiError {
     }
 }
 
-/// An in-process handoff when reopening the same save after a corpus switch.
+/// An in-process handoff when reopening the same save on the same corpus.
 /// Only the application can construct or inspect it. It is never serialized.
 pub struct ReopenPassword {
     path: PathBuf,
@@ -170,8 +185,8 @@ impl Engine {
         ports: Ports,
         password: Option<ReopenPassword>,
     ) -> ApiResult<Self> {
-        let params = Params::load(&home.params()).map_err(io)?;
         home.create().map_err(io)?;
+        let params = Params::load(&home.params()).map_err(io)?;
         let selection =
             corpus::Selection::open(folio.as_deref(), params.retrieve.clone(), &home.prompts());
         Self::open_configured(home, selection, ports, password, params)
@@ -185,36 +200,55 @@ impl Engine {
         password: Option<ReopenPassword>,
         params: Params,
     ) -> ApiResult<Self> {
-        let corpus::Selection { corpus, state } = selection;
+        let corpus::Selection {
+            corpus,
+            state,
+            switching,
+        } = selection;
         let (_access, endpoints) = endpoints::load(&home.endpoints())?;
 
         let mut passwords = HashMap::new();
         let mut held = None;
-        let (save, missing, world, locked) = match home.start_save() {
+        // A prepared replacement must never open or stamp the outgoing save,
+        // even if its version matches and the old pointer still names it.
+        let start = if switching {
+            Start::Pick { missing: None }
+        } else {
+            home.start_save()
+        };
+        let (save, missing, world, locked) = match start {
             Start::Open(save) => {
                 let path = home.save_path(&save);
                 let password = password.filter(|p| p.path == path).map(|p| p.value);
                 // A save last opened with other versions, or in another format, waits at the
                 // picker for the user's say, before anything is written to it.
-                let waits = world::meta::peek(&path, password.as_deref()).is_ok_and(|s| {
-                    !crate::saves::changes(
+                let waits = match world::meta::peek(&path, password.as_deref()) {
+                    Ok(s) => !crate::saves::changes(
                         &crate::saves::stamp_view(s),
                         &saves::running_stamp(corpus.as_deref()),
                     )
-                    .is_empty()
-                });
+                    .is_empty(),
+                    Err(world::Error::Incompatible) => true,
+                    Err(_) => false,
+                };
                 if waits {
-                    passwords.extend(password.map(|p| (save.clone(), p)));
+                    passwords.extend(password.map(|p| (save.clone(), zeroize::Zeroizing::new(p))));
                     (String::new(), None, saves::stand_in()?, false)
                 } else {
                     held = Some(SaveLock::shared(&path)?);
                     match World::open_existing(&path, password.as_deref()) {
                         Ok(w) => {
                             saves::stamp_opened(&w, corpus.as_deref())?;
-                            passwords.extend(password.map(|p| (save.clone(), p)));
+                            passwords.extend(
+                                password.map(|p| (save.clone(), zeroize::Zeroizing::new(p))),
+                            );
                             (save, None, w, false)
                         }
                         Err(world::Error::Locked) => (save, None, saves::stand_in()?, true),
+                        Err(world::Error::Incompatible) => {
+                            held = None;
+                            (String::new(), None, saves::stand_in()?, false)
+                        }
                         Err(e) => return Err(crate::saves::open_err(&path, e)),
                     }
                 }
@@ -231,10 +265,13 @@ impl Engine {
         if !save.is_empty() && !locked {
             ports.agent.switch_world(
                 &home.save_path(&save),
-                passwords.get(&save).map(String::as_str),
+                passwords.get(&save).map(|p| p.as_str()),
             );
         }
-        let media = MediaCache::new(home.media(), params.media.cache_bytes());
+        let mut media = MediaCache::new(home.media(), params.media.cache_bytes());
+        if let Some(corpus) = &corpus {
+            media = media.for_corpus(corpus.path(), &corpus.manifest.build_fingerprint);
+        }
         Ok(Self {
             home,
             params,
@@ -242,6 +279,8 @@ impl Engine {
             world: Mutex::new(world),
             save: Mutex::new(save),
             selection: tokio::sync::RwLock::new(()),
+            picker: Arc::new(tokio::sync::Semaphore::new(1)),
+            retired: AtomicBool::new(false),
             missing_save: Mutex::new(missing),
             locked: AtomicBool::new(locked),
             held: Mutex::new(held),
@@ -253,7 +292,7 @@ impl Engine {
             media,
             fetches: tokio::sync::Semaphore::new(AVATAR_FETCHES),
             online: AtomicBool::new(true),
-            watch: Mutex::default(),
+            watch: Mutex::new(external::Watch::fresh()),
             extensions: extensions::Hub::default(),
         })
     }
@@ -278,6 +317,18 @@ impl Engine {
     /// Whether a chat role is configured: the app is in full form only with one.
     pub fn chat_configured(&self) -> bool {
         self.has_chat()
+    }
+
+    /// A cheap check for clients without a periodic presence tick. Closed
+    /// saves and library-only sessions must never start an inference job.
+    pub fn has_due_commitment(&self) -> bool {
+        if self.is_retired() || !self.has_chat() {
+            return false;
+        }
+        let Ok(_guard) = self.active_save() else {
+            return false;
+        };
+        world::fact::has_due_plan(&self.w(), self.now().ms).unwrap_or(false)
     }
 
     /// Build the retrieval index now (it takes longer than the first screen may).
@@ -354,7 +405,7 @@ impl Engine {
     pub(crate) fn host_name(&self) -> String {
         self.corpus
             .as_ref()
-            .and_then(|c| c.manifest.wording.get("host.name").cloned())
+            .and_then(|c| c.conversation.wording.get("host.name").cloned())
             .unwrap_or_else(|| HOST_MEMBER.to_owned())
     }
 
@@ -363,8 +414,8 @@ impl Engine {
         let name = world::settings::user_name(&self.w()).map_err(world_err)?;
         let (placeholder, you) = match &self.corpus {
             Some(c) => (
-                c.manifest.user_placeholder.clone(),
-                c.manifest.wording.get(display::USER_YOU).cloned(),
+                c.conversation.user_placeholder.clone(),
+                c.conversation.wording.get(display::USER_YOU).cloned(),
             ),
             None => (String::new(), None),
         };
@@ -450,45 +501,29 @@ impl Engine {
         let Some(c) = &self.corpus else {
             return Wording::default();
         };
-        let mut entries = interface_entries(
-            &c.manifest.wording,
-            self.home.interface_language().unwrap_or_default(),
-        );
-        // Older archives include the former client name. Update only UI labels
-        // in the returned copy, never corpus text, character names or prompts.
-        for key in ["menu.app", "cli.about.title", "cli.banner"] {
-            if let Some(label) = entries.get_mut(key) {
-                if label == "Sermo" {
-                    *label = "Sermo".into();
-                } else if label.starts_with("Sermo {version}")
-                    || label.starts_with("sermo {version}")
-                {
-                    label.replace_range(.."Sermo".len(), "Sermo");
-                }
-            }
-        }
-        for key in ["location.source.fixed", "error.invalid.home"] {
-            if let Some(hint) = entries.get_mut(key) {
-                *hint = hint.replace("SERMO_HOME", "SERMO_HOME");
-            }
-        }
         Wording {
-            entries,
+            entries: interface_entries(
+                &c.conversation.wording,
+                self.home.interface_language().unwrap_or_default(),
+            ),
             scene_marker: SceneMarker {
-                open: c.manifest.scene_marker.0.clone(),
-                close: c.manifest.scene_marker.1.clone(),
+                open: c.conversation.scene_marker.0.clone(),
+                close: c.conversation.scene_marker.1.clone(),
             },
         }
     }
 
     fn clock_impl(&self) -> ApiResult<Clock_> {
-        let year_offset = self.corpus.as_ref().map_or(0, |c| c.manifest.year_offset);
+        let year_offset = self
+            .corpus
+            .as_ref()
+            .map_or(0, |c| c.conversation.year_offset);
         let now = self.now();
         let d = world::clock::in_world_date(now, year_offset as i32);
         let today = now.local_date();
         let key = format!("{:04}-{:02}-{:02}", today.year, today.month, today.day);
         let holiday = self.corpus.as_ref().and_then(|c| {
-            let mut on = c.manifest.holidays.iter().filter(|h| h.date == key);
+            let mut on = c.conversation.holidays.iter().filter(|h| h.date == key);
             let first = on.next()?;
             let major = std::iter::once(first).chain(on).find(|h| h.major);
             Some(major.unwrap_or(first).name.clone())
@@ -511,7 +546,7 @@ impl Engine {
         let w = self.w();
         let tier = world::settings::intensity(&w).map_err(world_err)?;
         let status =
-            world::quota::status(&w, tier, now.ms, &self.params.world.quota).map_err(world_err)?;
+            world::quota::status(&w, tier, now, &self.params.world.quota).map_err(world_err)?;
         convert::quota_status(&w, &status, now, &self.params.world).map_err(world_err)
     }
 }
@@ -581,7 +616,11 @@ impl Engine {
 }
 
 impl ActiveSave<'_> {
-    async fn update_settings_impl(&self, s: Settings) -> ApiResult<()> {
+    async fn update_settings_impl(
+        &self,
+        s: Settings,
+        avatar: world::settings::AvatarChange<'_>,
+    ) -> ApiResult<()> {
         let invalid = |field: &str| ApiError::Invalid {
             field: field.into(),
         };
@@ -614,7 +653,7 @@ impl ActiveSave<'_> {
             quiet_hours: quiet,
             notifications: s.notifications,
         }
-        .save(&self.w())
+        .save_with_avatar(&self.w(), avatar)
         .map_err(world_err)?;
         if renamed {
             // Segments are never rewritten, so a new name reaches the model by rolling over.
@@ -630,13 +669,29 @@ fn interface_entries(
     all: &BTreeMap<String, String>,
     language: InterfaceLanguage,
 ) -> BTreeMap<String, String> {
-    const KEEP: [&str; 4] = ["host.name", "org.name", "user.title", "lang.corpus"];
+    const KEEP: [&str; 5] = [
+        "host.name",
+        "host.alias",
+        "org.name",
+        "user.title",
+        "lang.corpus",
+    ];
     all.iter()
         .filter(|(k, _)| match language {
             InterfaceLanguage::Corpus => !k.starts_with("harness.") && !k.starts_with("tool."),
             InterfaceLanguage::English => KEEP.contains(&k.as_str()) || k.starts_with("gender."),
         })
         .map(|(k, v)| (k.clone(), v.clone()))
+        // Membership notices and group addressing always use the corpus
+        // language. Expose only the templates and collective word list.
+        .chain(
+            ["joined", "left", "collective"]
+                .into_iter()
+                .filter_map(|key| {
+                    all.get(&format!("harness.{key}"))
+                        .map(|v| (format!("service.{key}"), v.clone()))
+                }),
+        )
         .collect()
 }
 
@@ -662,6 +717,15 @@ impl Api for Engine {
     }
     async fn app_info(&self) -> ApiResult<AppInfo> {
         Ok(self.app_info_impl())
+    }
+    async fn diagnostics(&self) -> ApiResult<DiagnosticReport> {
+        Ok(self.diagnostic_report())
+    }
+    async fn set_diagnostics(&self, enabled: bool) -> ApiResult<()> {
+        diagnostics::set_enabled(&self.home.logs(), enabled).map_err(io)
+    }
+    async fn clear_diagnostics(&self) -> ApiResult<()> {
+        diagnostics::clear(&self.home.logs()).map_err(io)
     }
     async fn update_status(&self) -> ApiResult<UpdateStatus> {
         Ok(self.update_status_impl())
@@ -716,6 +780,23 @@ impl Api for Engine {
     }
     async fn channels(&self) -> ApiResult<Vec<ChannelSummary>> {
         self.channels_impl()
+    }
+    async fn shared_items(&self, channel: ChannelId) -> ApiResult<Vec<SharedItem>> {
+        self.active_save()?.shared_items_impl(&channel)
+    }
+    async fn shared_thumbnail(
+        &self,
+        channel: ChannelId,
+        message: MessageId,
+    ) -> ApiResult<Option<String>> {
+        let save = self.active_save()?;
+        let Some(bytes) = save.shared_photo_bytes(&channel, &message)? else {
+            return Ok(None);
+        };
+        // Decoding never holds the world connection or blocks the async executor.
+        tokio::task::spawn_blocking(move || media::picture::thumbnail(&bytes).ok())
+            .await
+            .map_err(io)
     }
     async fn search_messages(&self, query: String) -> ApiResult<Vec<Message>> {
         self.search_messages_impl(&query)
@@ -830,6 +911,24 @@ impl Api for Engine {
     ) -> ApiResult<Option<MediaFile>> {
         self.active_save()?.set_channel_avatar_impl(&channel, image)
     }
+    async fn device_settings(&self) -> ApiResult<String> {
+        Self::device_preferences(&self.home)
+    }
+    async fn set_device_setting(&self, key: String, value: String) -> ApiResult<()> {
+        self.update_device(&key, &value)
+    }
+    async fn pinned_channels(&self) -> ApiResult<Vec<ChannelId>> {
+        self.active_save()?.flagged(Flag::Pin)
+    }
+    async fn pin_channel(&self, channel: ChannelId, pinned: bool) -> ApiResult<()> {
+        self.active_save()?.flag(Flag::Pin, &channel, pinned)
+    }
+    async fn muted_channels(&self) -> ApiResult<Vec<ChannelId>> {
+        self.active_save()?.flagged(Flag::Mute)
+    }
+    async fn mute_channel(&self, channel: ChannelId, muted: bool) -> ApiResult<()> {
+        self.active_save()?.flag(Flag::Mute, &channel, muted)
+    }
     async fn archive_channel(&self, channel: ChannelId, archived: bool) -> ApiResult<()> {
         self.active_save()?.archive_channel_impl(&channel, archived)
     }
@@ -844,6 +943,13 @@ impl Api for Engine {
     }
     async fn restore_fact(&self, fact: FactId) -> ApiResult<()> {
         self.active_save()?.retract_impl(&fact, false)
+    }
+    async fn purge_fact(&self, fact: FactId, expected_save: String) -> ApiResult<()> {
+        let active = self.active_save()?;
+        if active.selection_token() != expected_save {
+            return Err(ApiError::Busy);
+        }
+        active.purge_fact_impl(&fact)
     }
     async fn settle_plan(&self, fact: FactId, mark: PlanMark) -> ApiResult<()> {
         self.active_save()?.settle_plan_impl(&fact, mark)
@@ -871,11 +977,44 @@ impl Api for Engine {
     async fn host_avatar(&self) -> ApiResult<Option<MediaFile>> {
         self.host_avatar_impl().await
     }
+    async fn player_portraits(&self) -> ApiResult<Vec<String>> {
+        Ok(self
+            .corpus
+            .as_ref()
+            .map(|c| c.player_choices.keys().cloned().collect())
+            .unwrap_or_default())
+    }
+    async fn player_picture(&self, name: String) -> ApiResult<ImagePart> {
+        let portrait = self
+            .corpus
+            .as_ref()
+            .and_then(|c| c.player_choices.get(&name))
+            .cloned()
+            .ok_or(ApiError::NotFound)?;
+        let file = self
+            .cached_avatar(Some(portrait))
+            .await?
+            .ok_or(ApiError::NotFound)?;
+        let (mime, bytes) =
+            media::picture::read(std::path::Path::new(&file.path)).map_err(|_| {
+                ApiError::Invalid {
+                    field: "picture".into(),
+                }
+            })?;
+        Ok(ImagePart {
+            mime: mime.to_owned(),
+            data_base64: media::base64_encode(&bytes),
+            file_name: None,
+        })
+    }
+    async fn default_user_avatar(&self) -> ApiResult<Option<MediaFile>> {
+        self.default_user_avatar_impl().await
+    }
     async fn user_avatar(&self) -> ApiResult<Option<MediaFile>> {
         self.user_avatar_impl().await
     }
     async fn set_user_avatar(&self, image: Option<ImagePart>) -> ApiResult<Option<MediaFile>> {
-        self.active_save()?.set_user_avatar_impl(image).await
+        self.active_save()?.set_user_avatar_impl(image, None).await
     }
     async fn storage_usage(&self) -> ApiResult<StorageUsage> {
         self.storage_usage_impl()
@@ -883,17 +1022,12 @@ impl Api for Engine {
     async fn clear_storage(&self, categories: Vec<StorageKind>) -> ApiResult<StorageUsage> {
         self.clear_storage_impl(&categories)
     }
-    async fn tts_play(&self, message: MessageId) -> ApiResult<MediaFile> {
-        self.tts_play_impl(&message).await
-    }
-    async fn tts_voices(&self) -> ApiResult<Vec<String>> {
-        self.tts_voices_impl().await
-    }
-    async fn set_voice(&self, person: PersonId, voice: Option<String>) -> ApiResult<()> {
-        self.active_save()?.set_voice_impl(&person, voice)
-    }
     async fn quota(&self) -> ApiResult<QuotaStatus> {
         self.quota_view()
+    }
+    async fn usage_history(&self, days: u32, offset: u32) -> ApiResult<UsageHistory> {
+        self.active_save()?;
+        convert::usage_history(&self.w(), self.now(), days, offset)
     }
     async fn set_tier(&self, tier: Tier) -> ApiResult<()> {
         self.active_save()?.set_tier_impl(tier)
@@ -908,7 +1042,18 @@ impl Api for Engine {
         self.settings_impl()
     }
     async fn update_settings(&self, settings: Settings) -> ApiResult<()> {
-        self.active_save()?.update_settings_impl(settings).await
+        self.active_save()?
+            .update_settings_impl(settings, world::settings::AvatarChange::Keep)
+            .await
+    }
+    async fn update_user_profile(
+        &self,
+        settings: Settings,
+        image: Option<ImagePart>,
+    ) -> ApiResult<Option<MediaFile>> {
+        self.active_save()?
+            .set_user_avatar_impl(image, Some(settings))
+            .await
     }
     async fn saves(&self) -> ApiResult<Vec<SaveInfo>> {
         Ok(self.saves_impl())
@@ -928,8 +1073,21 @@ impl Api for Engine {
             .choose_file
             .clone()
             .ok_or(ApiError::NotImplemented)?;
-        // The dialog blocks until the user answers.
-        tokio::task::spawn_blocking(move || ask()).await.map_err(io)
+        // Keep the permit in the blocking task even if the invoker goes away.
+        let permit = self
+            .picker
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| ApiError::Busy)?;
+        if self.is_retired() {
+            return Err(ApiError::Busy);
+        }
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            ask()
+        })
+        .await
+        .map_err(io)
     }
     async fn home_location(&self) -> ApiResult<HomeLocation> {
         Ok(self.home_location_impl())
@@ -956,7 +1114,19 @@ impl Api for Engine {
         self.set_network_impl(setting, password)
     }
     async fn test_endpoint(&self, profile: String, model: String) -> ApiResult<EndpointTest> {
-        self.test_endpoint_impl(&profile, &model).await
+        let result = self.test_endpoint_impl(&profile, &model).await?;
+        if !result.ok {
+            use diagnostics::Event;
+            let event = match result.failure {
+                Some(TestFailure::Key) => Event::InvalidKey,
+                Some(TestFailure::Address) => Event::Address,
+                Some(TestFailure::Model) => Event::UnknownModel,
+                Some(TestFailure::Timeout) => Event::TimedOut,
+                _ => Event::Endpoint,
+            };
+            self.log_failure("test_endpoint", event, result.latency_ms.into());
+        }
+        Ok(result)
     }
     async fn open_external(&self, url: String) -> ApiResult<()> {
         self.open_external_impl(&url)

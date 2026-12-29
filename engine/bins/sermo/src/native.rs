@@ -28,6 +28,7 @@ impl Language {
         match self {
             Self::English => Labels {
                 show: "Show Sermo",
+                new_message: "New message",
                 away: "Away",
                 open: "Open corpus…",
                 quit: "Quit",
@@ -37,6 +38,7 @@ impl Language {
             },
             Self::Simplified => Labels {
                 show: "显示 Sermo",
+                new_message: "新消息",
                 away: "离开",
                 open: "打开语料库…",
                 quit: "退出",
@@ -46,6 +48,7 @@ impl Language {
             },
             Self::Traditional => Labels {
                 show: "顯示 Sermo",
+                new_message: "新訊息",
                 away: "離開",
                 open: "開啟語料庫…",
                 quit: "結束",
@@ -76,6 +79,7 @@ impl Language {
 }
 
 pub struct Labels {
+    pub new_message: &'static str,
     pub show: &'static str,
     pub away: &'static str,
     pub open: &'static str,

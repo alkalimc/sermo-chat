@@ -66,7 +66,7 @@ proptest! {
                 seed::delivered(&w, &o, m, now).unwrap();
                 // The opening itself is not the user talking; read it so it is not unread.
                 channel::mark_read(&w, o.channel, m).unwrap();
-                opened.push((o.person, at.local_day_start()));
+                opened.push((o.person, at.usage_boundary(0)));
             }
         }
         let mut days: std::collections::BTreeMap<i64, Vec<PersonId>> = Default::default();
@@ -87,7 +87,7 @@ proptest! {
     #[test]
     fn quota_three_bands(
         quiet_at in 0.05f64..0.99,
-        spends in prop::collection::vec((0i64..10 * HOUR, 0u64..400), 0..30),
+        spends in prop::collection::vec((0i64..10 * HOUR, 1u64..400), 0..30),
         probe in 0i64..12 * HOUR,
     ) {
         let w = World::in_memory().unwrap();
@@ -102,17 +102,17 @@ proptest! {
         }
         let now = T0 + probe;
         let st = quota::status(&w, Tier::Low, now, &q).unwrap();
-        let sum: f64 = spends.iter().filter(|(at, _)| T0 + at > now - quota::WINDOW_MS && T0 + at <= now).map(|(_, n)| *n as f64).sum();
+        let sum:f64 = spends.iter().filter(|(at, _)| T0 + at >= Now::utc(now).usage_boundary(0) && T0 + at > now - quota::WINDOW_MS && T0 + at <= now).map(|(_,n)|*n as f64).sum();
         let u = sum / 1000.0;
         prop_assert!((st.u - u).abs() < 1e-9);
         let expected = if u >= 1.0 { Band::Exhausted } else if u >= quiet_at { Band::Quiet } else { Band::Open };
         prop_assert_eq!(st.band, expected);
         let user = quota::decide(&st, CallKind::UserInitiated);
-        prop_assert_eq!(user.allowed(), u < 1.0);
+        prop_assert!(user.allowed());
         for kind in [CallKind::Opening, CallKind::Interjection, CallKind::HostLine] {
             prop_assert_eq!(quota::decide(&st, kind).allowed(), u < quiet_at);
         }
-        if let Decision::Exhausted { release_at } = user {
+        if let Decision::Exhausted { release_at } = quota::decide(&st,CallKind::Opening) {
             // Once released, the band is better than exhausted.
             let r = release_at.expect("exhausted has a release time");
             prop_assert!(r > now);

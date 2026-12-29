@@ -491,6 +491,7 @@ pub fn remove_member(conn: &Connection, channel: ChannelId, person: &PersonId) -
             "DELETE FROM channel_participant WHERE channel = ?1 AND participant = ?2",
             (channel, person),
         )?;
+        crate::commitments::depart(conn, Some(person), Some(channel))?;
         Ok(true)
     })
 }
@@ -623,6 +624,14 @@ pub fn set_archived(conn: &Connection, channel: ChannelId, archived: bool) -> Re
 /// Delete a group: its messages, sessions and logs go; the row and its participants stay,
 /// so memories scoped to it remain with the people who were there.
 pub fn delete_group(conn: &Connection, channel: ChannelId, now: i64) -> Result<()> {
+    delete_group_with_changes(conn, channel, now).map(|_| ())
+}
+
+pub fn delete_group_with_changes(
+    conn: &Connection,
+    channel: ChannelId,
+    now: i64,
+) -> Result<Vec<ChannelId>> {
     crate::atomic(conn, |conn| {
         let ch = get(conn, channel)?;
         if ch.kind != ChannelKind::Group {
@@ -633,14 +642,25 @@ pub fn delete_group(conn: &Connection, channel: ChannelId, now: i64) -> Result<(
             (channel, now),
         )?;
         crate::log::forget(conn, channel)?;
+        crate::commitments::depart(conn, None, Some(channel))?;
         crate::scene::prune(conn, channel, MessageId(0))?;
+        let offers = conn
+            .prepare("SELECT id FROM message WHERE channel = ?1 AND tool_calls IS NOT NULL")?
+            .query_map([channel], |row| row.get::<_, MessageId>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let affected = crate::message::retire_introductions(conn, channel, &offers)?;
+        conn.execute(
+            "DELETE FROM seed WHERE kind = 'words' AND ref IN
+                      (SELECT CAST(id AS TEXT) FROM message WHERE channel = ?1)",
+            [channel],
+        )?;
         conn.execute("DELETE FROM message WHERE channel = ?1", [channel])?;
         crate::picture::drop_orphans(conn)?;
         conn.execute(
             "UPDATE session SET closed_at = ?2 WHERE channel = ?1 AND closed_at IS NULL",
             (channel, now),
         )?;
-        Ok(())
+        Ok(affected)
     })
 }
 

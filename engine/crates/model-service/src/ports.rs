@@ -119,9 +119,6 @@ pub(crate) fn http_for(setting: &NetworkSetting, keys: &Keys) -> ApiResult<Http>
         .map_err(failed)
 }
 
-/// The voice asked for when a person has none set.
-const DEFAULT_VOICE: &str = "alloy";
-
 /// The calls that are not a session, through the shared client.
 pub(crate) struct Models {
     pub(crate) client: model::Client,
@@ -143,7 +140,7 @@ impl LlmPort for Models {
             .map_err(failed)
     }
 
-    /// The client lists no voices: the person's own choice (or the default) is what is sent.
+    /// No per-person voice provider is configured.
     async fn voices(&self, _: &Profile, _: &str) -> ApiResult<Vec<String>> {
         Ok(Vec::new())
     }
@@ -191,24 +188,8 @@ impl LlmPort for Models {
         })
     }
 
-    async fn speech(
-        &self,
-        profile: &Profile,
-        model: &str,
-        voice: Option<&str>,
-        text: &str,
-    ) -> ApiResult<Speech> {
-        let bytes = self
-            .client
-            .bind(profile, model)
-            .map_err(failed)?
-            .speech(text, voice.unwrap_or(DEFAULT_VOICE))
-            .await
-            .map_err(failed)?;
-        Ok(Speech {
-            bytes,
-            ext: "mp3".into(),
-        })
+    async fn speech(&self, _: &Profile, _: &str, _: Option<&str>, _: &str) -> ApiResult<Speech> {
+        Err(ApiError::NotImplemented)
     }
 }
 
@@ -439,10 +420,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_model_list_and_speech_go_through_the_client() {
+    async fn model_list_works_and_speech_never_reaches_the_client() {
         let t = Arc::new(MemoryTransport::new([
             Ok(Canned::ok(br#"{"data":[{"id":"m1"},{"id":"m2"}]}"#)),
-            Ok(Canned::ok(b"audio")),
             Ok(Canned::status(401, br#"{"error":{"message":"bad key"}}"#)),
         ]));
         let port = test_models(llm::Llm::new(t.clone(), Retry::none()));
@@ -454,17 +434,17 @@ mod tests {
         };
         let chat = profile(api::endpoints::WireApi::Chat);
         assert_eq!(port.models(&chat).await.unwrap(), ["m1", "m2"]);
-        let speech = port.speech(&chat, "tts", Some("v"), "hello").await.unwrap();
-        assert_eq!(speech.bytes, b"audio");
-        let body = String::from_utf8(t.sent()[1].body.clone()).unwrap();
-        assert!(body.contains(r#""voice":"v""#) && body.contains(r#""input":"hello""#));
+        assert!(matches!(
+            port.speech(&chat, "tts", Some("v"), "hello").await,
+            Err(ApiError::NotImplemented)
+        ));
         let err = port.models(&chat).await.unwrap_err();
         assert!(matches!(err, ApiError::Endpoint { detail } if detail == "HTTP 401: bad key"));
         // No request is made for speech on the messages protocol.
         let messages = profile(api::endpoints::WireApi::Messages);
         let err = port.speech(&messages, "m", None, "hi").await.unwrap_err();
-        assert!(matches!(err, ApiError::Endpoint { detail } if detail.contains("not supported")));
-        assert_eq!(t.sent().len(), 3);
+        assert!(matches!(err, ApiError::NotImplemented));
+        assert_eq!(t.sent().len(), 2);
     }
 
     fn local(wire: api::endpoints::WireApi) -> Profile {

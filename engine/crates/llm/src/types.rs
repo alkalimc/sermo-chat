@@ -178,6 +178,11 @@ pub enum Role {
 pub enum Part {
     Text(String),
     /// `data` is base64.
+    Document {
+        name: String,
+        mime: String,
+        data: String,
+    },
     Image {
         mime: String,
         data: String,

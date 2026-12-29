@@ -17,8 +17,8 @@
 
 use rusqlite::Connection;
 
-use crate::fact::{self};
-use crate::types::{Actor, ChannelId, FactKind, MessageId};
+use crate::fact;
+use crate::types::{Actor, ChannelId, MessageId};
 use crate::{Error, Result, channel, message};
 
 /// What a rewind did.
@@ -30,6 +30,8 @@ pub struct Rewound {
     pub removed: u32,
     /// Memories deleted.
     pub facts: Vec<crate::FactId>,
+    /// Conversations with an introduction from a removed suggestion.
+    pub changed: Vec<ChannelId>,
 }
 
 /// Take back `message`, which must be the user's own in `channel`. The caller makes sure no
@@ -61,6 +63,7 @@ pub fn target(conn: &Connection, ch: ChannelId, id: MessageId) -> Result<message
 fn rewind_in(conn: &Connection, ch: ChannelId, id: MessageId) -> Result<Rewound> {
     let m = target(conn, ch, id)?;
     let t = m.at;
+    crate::commitments::remove_source(conn, &m, true)?;
 
     // The log: segments opened since go whole; the one before keeps its earlier entries.
     conn.execute(
@@ -98,11 +101,15 @@ fn rewind_in(conn: &Connection, ch: ChannelId, id: MessageId) -> Result<Rewound>
             .collect::<rusqlite::Result<_>>()?
     };
     for f in &facts {
-        conn.execute(
-            "DELETE FROM seed WHERE kind IN ('plan', 'memory') AND ref = ?1",
-            [f.0.to_string()],
-        )?;
+        fact::erase(conn, &fact::get(conn, *f)?)?;
     }
+    // Reset a previously due plan before removing its delivery record.
+    conn.execute(
+        "UPDATE fact SET delivered = 0, outcome = NULL WHERE kind = 'plan' AND outcome = 'raised'
+           AND CAST(id AS TEXT) IN (SELECT ref FROM seed WHERE kind = 'plan'
+                                    AND channel = ?1 AND delivered_at >= ?2)",
+        (ch, t),
+    )?;
     for m in &removed_messages {
         conn.execute(
             "DELETE FROM seed WHERE (kind = 'words' AND ref = ?1) OR message = ?2",
@@ -110,23 +117,9 @@ fn rewind_in(conn: &Connection, ch: ChannelId, id: MessageId) -> Result<Rewound>
         )?;
     }
     conn.execute(
-        "UPDATE fact SET delivered = 0, outcome = NULL WHERE kind = 'plan' AND outcome = 'raised'
-           AND CAST(id AS TEXT) IN (SELECT ref FROM seed WHERE kind = 'plan'
-                                    AND channel = ?1 AND delivered_at >= ?2)",
-        (ch, t),
-    )?;
-    conn.execute(
         "DELETE FROM seed WHERE channel = ?1 AND delivered_at >= ?2",
         (ch, t),
     )?;
-
-    for f in &facts {
-        let fact = fact::get(conn, *f)?;
-        if fact.kind == FactKind::Hurt && !fact.retracted {
-            crate::trust::undo_hurt(conn, &fact)?;
-        }
-        conn.execute("DELETE FROM fact WHERE id = ?1", [f])?;
-    }
 
     // Sessions opened since.
     conn.execute(
@@ -140,6 +133,8 @@ fn rewind_in(conn: &Connection, ch: ChannelId, id: MessageId) -> Result<Rewound>
     )?;
     message::repair_read_position(conn, ch, id)?;
 
+    let changed = message::retire_introductions(conn, ch, &removed_messages)?;
+
     // A picture only the removed messages named has no reason to stay.
     crate::picture::drop_orphans(conn)?;
 
@@ -147,6 +142,7 @@ fn rewind_in(conn: &Connection, ch: ChannelId, id: MessageId) -> Result<Rewound>
         text: m.text,
         removed: removed_messages.len() as u32,
         facts,
+        changed,
     })
 }
 
@@ -157,7 +153,7 @@ mod tests {
     use crate::log::{self, Role};
     use crate::testing::*;
     use crate::wrapup::Summary;
-    use crate::{bond, session};
+    use crate::{FactKind, bond, session};
 
     fn say(w: &Connection, c: ChannelId, who: &Actor, text: &str, ms: i64) -> MessageId {
         message::append(w, c, who, text, None, None, ms).unwrap()
@@ -252,6 +248,34 @@ mod tests {
             .query_row("SELECT count(*) FROM seed", [], |r| r.get(0))
             .unwrap();
         assert_eq!(seeds, 0);
+    }
+
+    #[test]
+    fn a_retained_plan_becomes_due_again_when_its_delivery_was_rewound() {
+        let w = world();
+        let person = p("a");
+        let c = channel::direct(&w, &person).unwrap();
+        let new = NewFact::plan(
+            Actor::Person(person.clone()),
+            Audience::Participants(c),
+            crate::Owner::Both,
+            150,
+            "bring the key",
+        );
+        let fact = fact::write(&w, &new, 100).unwrap().id();
+        let question = say(&w, c, &Actor::User, "today", 120);
+        let opened = say(&w, c, &Actor::Person(person.clone()), "the key", 160);
+        let opening = crate::seed::Opening {
+            person,
+            channel: c,
+            kind: crate::seed::SeedKind::Plan(fact),
+            material: vec![],
+            fact: Some(fact),
+        };
+        assert!(crate::seed::delivered(&w, &opening, opened, 160).unwrap());
+        assert!(fact::due_plans(&w, 200).unwrap().is_empty());
+        rewind(&w, c, question).unwrap();
+        assert_eq!(fact::due_plans(&w, 200).unwrap()[0].id, fact);
     }
 
     #[test]

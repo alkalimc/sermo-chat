@@ -42,8 +42,10 @@ fn optional_count<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u8>, 
         .transpose()
 }
 
-/// Search local sources by keyword. Results have a title, source, snippet and id.
-/// Use get_chunk with that id for exact wording or context. Memories are already complete.
+/// Answer directly for casual conversation or when you have enough context.
+/// Search local sources by keyword to check missing facts. For a slow lookup
+/// you may briefly acknowledge it in the same response as the call. Use the
+/// snippets to answer, fetching a chunk by id only for missing detail or quotes.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Search {
@@ -337,6 +339,33 @@ pub struct Recent {
     pub person: Option<String>,
 }
 
+/// When you agree to check back at a definite time, set a one-time
+/// follow-up here with text and a future local due (YYYY-MM-DDTHH:MM).
+/// A casual “see you later” needs no timer. Use the existing id to
+/// reschedule with set, cancel or mark done. List only if the id is missing.
+/// Avoid promising exact delivery during quiet hours.
+/// You speak for yourself. A timer cannot schedule another timer.
+#[derive(Debug, Clone, PartialEq, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct FollowUp {
+    pub action: FollowUpAction,
+    /// Identifier in the current reminders or returned by list. Required for cancel and done.
+    pub id: Option<String>,
+    /// A short reminder of what you will do.
+    pub text: Option<String>,
+    /// Local date and time in the calendar in the conversation.
+    pub due: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum FollowUpAction {
+    List,
+    Set,
+    Cancel,
+    Done,
+}
+
 // ---- dispatch ----
 
 /// A parsed call from a person's session.
@@ -346,6 +375,7 @@ pub enum SharedCall {
     GetChunk(GetChunk),
     RequestJoin(RequestJoin),
     AskHost(AskHost),
+    FollowUp(FollowUp),
     Wrapup(Wrapup),
 }
 
@@ -394,6 +424,7 @@ impl SharedCall {
             "get_chunk" => Self::GetChunk(args(name, raw)?),
             "request_join" => Self::RequestJoin(args(name, raw)?),
             "ask_host" => Self::AskHost(args(name, raw)?),
+            "follow_up" => Self::FollowUp(args(name, raw)?),
             "wrapup" => Self::Wrapup(args(name, raw)?),
             _ => return Err(CallError::Unknown(name.to_owned())),
         })
@@ -500,6 +531,7 @@ pub fn shared_tools(overrides: &Descriptions) -> Vec<ToolSpec> {
         spec::<RequestJoin>("tool", "request_join", overrides),
         spec::<Wrapup>("tool", "wrapup", overrides),
         spec::<AskHost>("tool", "ask_host", overrides),
+        spec::<FollowUp>("tool", "follow_up", overrides),
     ]
 }
 

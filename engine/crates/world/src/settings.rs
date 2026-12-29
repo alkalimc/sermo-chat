@@ -5,9 +5,12 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use crate::params::{QuietHours, Seed};
-use crate::types::{MonthDay, PersonId, Tier};
+use crate::types::{MonthDay, Tier};
 use crate::{Error, Result};
 
+pub const USER_ALIASES: &str = "user.previous_names";
+pub const MUTED: &str = "channels.muted";
+pub const PINNED: &str = "channels.pinned";
 pub const USER_NAME: &str = "user.name";
 pub const USER_BIRTHDAY: &str = "user.birthday";
 pub const USER_BIO: &str = "user.bio";
@@ -29,6 +32,12 @@ pub struct Preferences {
     pub notifications: bool,
 }
 
+/// Distinguish leaving an existing picture alone from explicitly restoring the default.
+pub enum AvatarChange<'a> {
+    Keep,
+    Replace(Option<(&'a str, &'a [u8])>),
+}
+
 impl Preferences {
     pub fn read(conn: &Connection, seed: &Seed) -> Result<Self> {
         crate::snapshot(conn, |db| {
@@ -44,6 +53,10 @@ impl Preferences {
 
     /// Return whether the prompt prefix changed, only after a successful commit.
     pub fn save(&self, conn: &Connection) -> Result<bool> {
+        self.save_with_avatar(conn, AvatarChange::Keep)
+    }
+
+    pub fn save_with_avatar(&self, conn: &Connection, avatar: AvatarChange<'_>) -> Result<bool> {
         crate::atomic(conn, |db| {
             let renamed = set_user_name(db, self.user_name.as_deref())?;
             let rebio = set_user_bio(db, self.bio.as_deref())?;
@@ -54,26 +67,25 @@ impl Preferences {
             set(db, QUIET_HOURS, &self.quiet_hours)?;
             set(db, NOTIFICATIONS, &self.notifications)?;
             set(db, USER_INTRODUCED, &true)?;
+            if let AvatarChange::Replace(image) = avatar {
+                set_user_avatar(db, image)?;
+            }
             Ok(renamed || rebio)
         })
     }
 }
 
-/// Prefix of the per-person read-aloud voice keys.
-const VOICE_PREFIX: &str = "voice.";
-
-pub fn voice_key(person: &PersonId) -> String {
-    format!("{VOICE_PREFIX}{person}")
-}
-
 /// Whether this build reads `key`. Unknown keys remain opaque on open and migration.
 #[cfg(test)]
 pub(crate) fn is_known(key: &str) -> bool {
-    key.starts_with(VOICE_PREFIX)
-        || crate::plugin_state::reserved(key)
+    crate::plugin_state::reserved(key)
         || key.starts_with("scene.")
+        || key.starts_with("commitment.claim.")
         || [
             USER_NAME,
+            USER_ALIASES,
+            PINNED,
+            MUTED,
             USER_BIRTHDAY,
             USER_BIO,
             USER_INTRODUCED,
@@ -123,14 +135,28 @@ pub fn user_name(conn: &Connection) -> Result<Option<String>> {
 /// rewritten and the name reaches the model only through new ones.
 pub fn set_user_name(conn: &Connection, name: Option<&str>) -> Result<bool> {
     let name = name.map(str::trim).filter(|n| !n.is_empty());
-    if user_name(conn)?.as_deref() == name {
-        return Ok(false);
-    }
-    match name {
-        Some(n) => set(conn, USER_NAME, n)?,
-        None => unset(conn, USER_NAME)?,
-    }
-    Ok(true)
+    crate::atomic(conn, |db| {
+        let old = user_name(db)?;
+        if old.as_deref() == name {
+            return Ok(false);
+        }
+        let mut previous = previous_names(db)?;
+        if let Some(old) = old {
+            previous.insert(0, old);
+        }
+        previous.retain(|n| Some(n.as_str()) != name);
+        set(db, USER_ALIASES, &previous)?;
+        match name {
+            Some(n) => set(db, USER_NAME, n)?,
+            None => unset(db, USER_NAME)?,
+        }
+        Ok(true)
+    })
+}
+
+/// Resolve a name change without rewriting quotations, messages or other people's names.
+pub fn previous_names(conn: &Connection) -> Result<Vec<String>> {
+    Ok(get(conn, USER_ALIASES)?.unwrap_or_default())
 }
 
 pub fn user_bio(conn: &Connection) -> Result<Option<String>> {
@@ -181,7 +207,12 @@ pub fn user_birthday(conn: &Connection) -> Result<Option<MonthDay>> {
 }
 
 pub fn intensity(conn: &Connection) -> Result<Tier> {
-    Ok(get(conn, INTENSITY)?.unwrap_or_default())
+    // An old limited preference must never opt the user into unlimited usage.
+    match get::<String>(conn, INTENSITY)?.as_deref() {
+        None => Ok(Tier::default()),
+        Some("extra_high" | "max") => Ok(Tier::High),
+        Some(value) => Tier::parse(value).ok_or_else(|| Error::Invalid("unknown intensity".into())),
+    }
 }
 
 /// Missing key: the register default; stored `null`: the user turned quiet hours off.
@@ -194,10 +225,6 @@ pub fn quiet_hours(conn: &Connection, seed: &Seed) -> Result<Option<QuietHours>>
 
 pub fn notifications(conn: &Connection) -> Result<bool> {
     Ok(get(conn, NOTIFICATIONS)?.unwrap_or(true))
-}
-
-pub fn voice(conn: &Connection, person: &PersonId) -> Result<Option<String>> {
-    Ok(get::<Option<String>>(conn, &voice_key(person))?.flatten())
 }
 
 #[cfg(test)]
@@ -217,9 +244,20 @@ mod tests {
             }
         }
         assert!(seen >= 7, "{seen}");
-        assert!(is_known("voice.someone") && !is_known("voice") && !is_known("old.thing"));
+        assert!(!is_known("voice.someone") && !is_known("voice") && !is_known("old.thing"));
     }
     use crate::testing::*;
+
+    #[test]
+    fn previous_names_follow_the_save_and_do_not_include_the_current_name() {
+        let w = world();
+        for n in ["A", "B", "C", "B"] {
+            set_user_name(&w, Some(n)).unwrap();
+        }
+        assert_eq!(previous_names(&w).unwrap(), ["C", "A"]);
+        set_user_name(&w, None).unwrap();
+        assert_eq!(previous_names(&w).unwrap(), ["B", "C", "A"]);
+    }
 
     #[test]
     fn defaults_and_round_trips() {
@@ -235,10 +273,14 @@ mod tests {
 
         set(&w, USER_NAME, "someone").unwrap();
         set(&w, USER_BIRTHDAY, "02-29").unwrap();
+        for old in ["extra_high", "max"] {
+            set(&w, INTENSITY, &old).unwrap();
+            assert_eq!(intensity(&w).unwrap(), Tier::High);
+            assert_eq!(get::<String>(&w, INTENSITY).unwrap().as_deref(), Some(old));
+        }
         set(&w, INTENSITY, &Tier::Ultra).unwrap();
         set(&w, QUIET_HOURS, &None::<QuietHours>).unwrap();
         set(&w, NOTIFICATIONS, &false).unwrap();
-        set(&w, &voice_key(&p("p1")), "v2").unwrap();
         assert_eq!(user_name(&w).unwrap().as_deref(), Some("someone"));
         assert_eq!(
             user_birthday(&w).unwrap(),
@@ -247,7 +289,6 @@ mod tests {
         assert_eq!(intensity(&w).unwrap(), Tier::Ultra);
         assert_eq!(quiet_hours(&w, &seed).unwrap(), None);
         assert!(!notifications(&w).unwrap());
-        assert_eq!(voice(&w, &p("p1")).unwrap().as_deref(), Some("v2"));
 
         assert!(!set_user_name(&w, Some(" someone ")).unwrap(), "same name");
         assert!(set_user_name(&w, Some("other")).unwrap());

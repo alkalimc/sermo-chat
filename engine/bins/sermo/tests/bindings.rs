@@ -7,6 +7,16 @@ use std::path::PathBuf;
 fn export_bindings() {
     let path = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("run with cargo test"))
         .join("../../../frontend/ui/src/api/gen.ts");
+    let shortcuts = path.parent().unwrap().join("../lib/shortcuts.json");
+    let defaults = include_str!("../../../crates/application/src/engine/shortcuts.json");
+    if std::env::var("SERMO_UPDATE_BINDINGS").as_deref() == Ok("1") {
+        fs::write(&shortcuts, defaults).unwrap();
+    }
+    assert_eq!(
+        fs::read_to_string(shortcuts).unwrap(),
+        defaults,
+        "desktop shortcuts are out of date"
+    );
     let dir = tempfile::tempdir().unwrap();
     let export = || {
         let file = dir.path().join("gen.ts");

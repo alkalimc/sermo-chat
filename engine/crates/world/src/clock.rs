@@ -11,12 +11,21 @@ use crate::types::MonthDay;
 pub const MINUTE_MS: i64 = 60_000;
 pub const HOUR_MS: i64 = 60 * MINUTE_MS;
 pub const DAY_MS: i64 = 24 * HOUR_MS;
+pub(crate) const RESET_MINUTE: u32 = 4 * 60;
+const RESET_MS: i64 = RESET_MINUTE as i64 * MINUTE_MS;
 
 /// An instant (unix milliseconds) and the user's UTC offset at that instant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Now {
     pub ms: i64,
     pub offset_min: i32,
+    system_zone: bool,
+}
+
+impl From<i64> for Now {
+    fn from(ms: i64) -> Self {
+        Self::utc(ms)
+    }
 }
 
 /// A source of instants and local offsets supplied by the host.
@@ -51,15 +60,69 @@ pub struct InWorldDate {
 
 impl Now {
     pub fn new(ms: i64, offset_min: i32) -> Self {
-        Self { ms, offset_min }
+        Self {
+            ms,
+            offset_min,
+            system_zone: false,
+        }
     }
 
     pub fn utc(ms: i64) -> Self {
-        Self { ms, offset_min: 0 }
+        Self::new(ms, 0)
     }
 
-    /// The same offset at another instant.
+    /// Production clock. Fixed test clocks retain their supplied offset.
+    pub fn system(ms: i64, offset_min: i32) -> Self {
+        Self {
+            ms,
+            offset_min,
+            system_zone: true,
+        }
+    }
+
+    /// Start of a usage day, relative to the one containing this instant.
+    /// Resolve each 04:00 separately, including across 23/25-hour days.
+    pub fn usage_boundary(self, relative: i32) -> i64 {
+        self.usage_minute(i64::from(relative) * 1440)
+    }
+
+    /// A local wall-clock minute relative to the 04:00 reset.
+    pub(crate) fn usage_minute(self, minute: i64) -> i64 {
+        use chrono::TimeZone;
+        let local = (self.local_ms() - RESET_MS).div_euclid(DAY_MS) * DAY_MS
+            + RESET_MS
+            + minute * MINUTE_MS;
+        let fixed = local - i64::from(self.offset_min) * MINUTE_MS;
+        if !self.system_zone {
+            return fixed;
+        }
+        let Some(date) = chrono::DateTime::from_timestamp_millis(local) else {
+            return fixed;
+        };
+        // If the clock skipped 04:00, take the first real minute after it.
+        (0..=180)
+            .find_map(|n| {
+                chrono::Local
+                    .from_local_datetime(&(date.naive_utc() + chrono::Duration::minutes(n)))
+                    .earliest()
+                    .map(|t| t.timestamp_millis())
+            })
+            .unwrap_or(fixed)
+    }
+
+    pub fn usage_date(self) -> Date {
+        civil_from_days((self.local_ms() - RESET_MS).div_euclid(DAY_MS))
+    }
+
+    /// Preserve a fixed test zone, but resolve the system offset at the
+    /// target instant (a commitment can cross a DST boundary).
     pub fn at(self, ms: i64) -> Self {
+        if self.system_zone
+            && let Some(utc) = chrono::DateTime::from_timestamp_millis(ms)
+        {
+            let offset = utc.with_timezone(&chrono::Local).offset().local_minus_utc() / 60;
+            return Self::system(ms, offset);
+        }
         Self { ms, ..self }
     }
 
@@ -225,6 +288,8 @@ pub fn parse_due(s: &str, now: Now) -> Option<i64> {
     }
     let mut offset = now.offset_min;
     let mut minutes = 0i64;
+    let mut subminute = 0i64;
+    let mut explicit_zone = false;
     if let Some(rest) = rest {
         let (time, zone) = match rest.find(['Z', 'z', '+', '-']) {
             Some(i) => (&rest[..i], Some(&rest[i..])),
@@ -234,14 +299,28 @@ pub fn parse_due(s: &str, now: Now) -> Option<i64> {
         let h: i64 = digits(t.next()?, 2)?;
         let m: i64 = digits(t.next()?, 2)?;
         if let Some(sec) = t.next() {
-            let whole = sec.split('.').next()?;
-            let _: u8 = digits(whole, 2)?;
+            let (whole, fraction) = match sec.split_once('.') {
+                Some((s, f))
+                    if !f.is_empty() && f.len() <= 9 && f.bytes().all(|b| b.is_ascii_digit()) =>
+                {
+                    (s, f)
+                }
+                Some(_) => return None,
+                None => (sec, ""),
+            };
+            let seconds: i64 = digits(whole, 2)?;
+            if seconds >= 60 {
+                return None;
+            }
+            let ms = format!("{fraction:0<3}");
+            subminute = seconds * 1000 + ms[..3].parse::<i64>().ok()?;
         }
         if t.next().is_some() || h > 23 || m > 59 {
             return None;
         }
         minutes = h * 60 + m;
         if let Some(zone) = zone {
+            explicit_zone = true;
             offset = match zone {
                 "Z" | "z" => 0,
                 _ => {
@@ -249,7 +328,7 @@ pub fn parse_due(s: &str, now: Now) -> Option<i64> {
                     let (zh, zm) = zone[1..].split_once(':').unwrap_or((&zone[1..], "00"));
                     let zh: i32 = digits(zh, 2)?;
                     let zm: i32 = digits(zm, 2)?;
-                    if zh > 14 || zm > 59 {
+                    if zh > 14 || zm > 59 || (zh == 14 && zm != 0) {
                         return None;
                     }
                     sign * (zh * 60 + zm)
@@ -257,7 +336,16 @@ pub fn parse_due(s: &str, now: Now) -> Option<i64> {
             };
         }
     }
-    Some(days_from_civil(date) * DAY_MS + minutes * MINUTE_MS - i64::from(offset) * MINUTE_MS)
+    let local = days_from_civil(date) * DAY_MS + minutes * MINUTE_MS + subminute;
+    if !explicit_zone && now.system_zone {
+        use chrono::TimeZone;
+        let wall = chrono::DateTime::from_timestamp_millis(local)?.naive_utc();
+        return chrono::Local
+            .from_local_datetime(&wall)
+            .earliest()
+            .map(|t| t.timestamp_millis());
+    }
+    Some(local - i64::from(offset) * MINUTE_MS)
 }
 
 fn digits<T: std::str::FromStr>(s: &str, len: usize) -> Option<T> {
@@ -390,6 +478,31 @@ mod tests {
     }
 
     #[test]
+    fn local_reset_tracks_each_dates_offset() {
+        use chrono::{TimeZone, Timelike};
+        for (month, day) in [(3, 7), (10, 31), (12, 31)] {
+            let date = chrono::Local
+                .with_ymd_and_hms(2026, month, day, 12, 0, 0)
+                .unwrap();
+            let now = Now::system(
+                date.timestamp_millis(),
+                date.offset().local_minus_utc() / 60,
+            );
+            let start = chrono::Local
+                .timestamp_millis_opt(now.usage_boundary(0))
+                .unwrap();
+            let end = chrono::Local
+                .timestamp_millis_opt(now.usage_boundary(1))
+                .unwrap();
+            assert_eq!(start.hour(), 4);
+            assert_eq!(end.hour(), 4);
+            assert_eq!(start.date_naive().succ_opt(), Some(end.date_naive()));
+            let next = Now::system(end.timestamp_millis(), end.offset().local_minus_utc() / 60);
+            assert_eq!(next.usage_boundary(-1), start.timestamp_millis());
+        }
+    }
+
+    #[test]
     fn day_start_is_local_midnight() {
         let now = Now::new(10 * DAY_MS + 2 * HOUR_MS, 180);
         assert_eq!(now.local_day_start(), 10 * DAY_MS - 3 * HOUR_MS);
@@ -416,8 +529,14 @@ mod tests {
         );
         assert_eq!(
             parse_due("2026-01-02T15:30:00.5+08:00", now),
-            Some(day + 7 * HOUR_MS + 30 * MINUTE_MS)
+            Some(day + 7 * HOUR_MS + 30 * MINUTE_MS + 500)
         );
+        assert_eq!(
+            parse_due("2026-01-02T15:30:59Z", now),
+            Some(day + 15 * HOUR_MS + 30 * MINUTE_MS + 59000)
+        );
+        assert_eq!(parse_due("2026-01-02T15:30:99Z", now), None);
+        assert_eq!(parse_due("2026-01-02T15:30:00.bad", now), None);
         assert_eq!(
             parse_due("2026-01-02T01:00-02:00", now),
             Some(day + 3 * HOUR_MS)

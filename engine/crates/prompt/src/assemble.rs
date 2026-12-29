@@ -64,6 +64,7 @@ pub fn block_a(ctx: &Ctx<'_>, group: bool, proposing: bool) -> String {
 fn block_a_with(ctx: &Ctx<'_>, rules: &str, group: bool, proposing: bool) -> String {
     let mut parts = speech_parts(ctx, rules);
     parts.push(ctx.fill("harness.grounding", &[]));
+    parts.push(ctx.fill("harness.present", &[]));
     parts.push(ctx.fill("harness.citation", &[]));
     // Only a person quotes; the host's own turns have no such line.
     if rules == "harness.rules" {
@@ -171,13 +172,25 @@ pub fn persona_section(ctx: &Ctx<'_>, member: &Member<'_>) -> String {
     match member {
         Member::Person { name, persona } => {
             let mut parts = vec![heading(ctx, name)];
-            for body in [&persona.system, &persona.tone] {
+            for body in [&persona.identity, &persona.system, &persona.tone] {
                 if !body.trim().is_empty() {
                     parts.push(ctx.names.sub(body.trim()).into_owned());
                 }
             }
-            if !persona.lines.trim().is_empty() {
-                let lines = ctx.names.sub(persona.lines.trim()).into_owned();
+            // A voice sample can be a genuine quotation and still address
+            // someone else. Keep it in the corpus, out of the shared prefix.
+            let samples = persona
+                .lines
+                .lines()
+                .filter(|line| {
+                    let role = ctx.wording.get("user.you");
+                    (role.is_empty() || role.is_ascii() || !line.contains(role))
+                        && ctx.names.sub(line).as_ref() == *line
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            if !samples.trim().is_empty() {
+                let lines = samples.trim();
                 parts.push(format!(
                     "{}\n{lines}",
                     ctx.fill("harness.lines", &[("name", name)])
@@ -1560,6 +1573,7 @@ mod tests {
         assert!(!terminal.contains("harness.guide") && !app.contains("harness.guide"));
         // Neither a person's persona section nor block A for persons carries it.
         let person = Persona {
+            identity: String::new(),
             system: "SYS".into(),
             tone: String::new(),
             lines: String::new(),

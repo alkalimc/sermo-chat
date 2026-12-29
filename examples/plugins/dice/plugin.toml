@@ -1,5 +1,5 @@
 name = "dice"
-version = "0.1.0"
+version = "1.7.1"
 description = "Example plugin: a dice tool, a note about messages seen, and e-mail address masking in tool results."
 protocol = 1
 # Run from this folder. Use "python" on Windows.

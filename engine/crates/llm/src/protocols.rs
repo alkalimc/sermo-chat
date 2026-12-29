@@ -550,7 +550,7 @@ async fn a_long_rate_limit_is_final_and_typed() {
 }
 
 #[tokio::test]
-async fn models_speech_and_embeddings() {
+async fn models_and_embeddings() {
     let ep = endpoint(Protocol::AnthropicMessages);
     let list = r#"{"data":[{"id":"claude-a"},{"id":"claude-b"}]}"#;
     let t = Arc::new(MemoryTransport::new([
@@ -572,31 +572,19 @@ async fn models_speech_and_embeddings() {
             .starts_with("https://example.test/v1/models")
     );
     assert!(matches!(
-        llm.speech(&ep, "hi", "v").await,
-        Err(Error::Unsupported(_))
-    ));
-    assert!(matches!(
         llm.embed(&ep, &["a".into()]).await,
         Err(Error::Unsupported(_))
     ));
 
     let oa = endpoint(Protocol::OpenAiChat);
     let emb = r#"{"data":[{"index":1,"embedding":[0.5,1.5]},{"index":0,"embedding":[1.0,2.0]}]}"#;
-    let t = Arc::new(MemoryTransport::new([
-        Ok(Canned::ok([1u8, 2, 3])),
-        Ok(Canned::ok(emb)),
-    ]));
+    let t = Arc::new(MemoryTransport::new([Ok(Canned::ok(emb))]));
     let llm = Llm::new(t.clone(), Retry::none());
-    assert_eq!(llm.speech(&oa, "hello", "alloy").await.unwrap(), [1, 2, 3]);
     let v = llm.embed(&oa, &["a".into(), "b".into()]).await.unwrap();
     assert_eq!(v, [vec![1.0, 2.0], vec![0.5, 1.5]]);
     let sent = t.sent();
-    assert!(sent[0].url.ends_with("/audio/speech") && sent[1].url.ends_with("/embeddings"));
-    let b: Value = serde_json::from_slice(&sent[0].body).unwrap();
-    assert_eq!(
-        (b["input"].as_str(), b["voice"].as_str()),
-        (Some("hello"), Some("alloy"))
-    );
+    assert_eq!(sent.len(), 1);
+    assert!(sent[0].url.ends_with("/embeddings"));
 }
 
 #[test]
@@ -889,5 +877,39 @@ fn responses_snapshots_fill_gaps_without_repeating_tool_events() {
         .unwrap();
     assert!(
         matches!(events.as_slice(), [Event::Done(r)] if r.text() == "ok" && r.usage.output == 2)
+    );
+}
+
+#[test]
+fn untyped_gateway_errors_cannot_turn_into_success() {
+    for protocol in [
+        Protocol::OpenAiChat,
+        Protocol::OpenAiResponses,
+        Protocol::AnthropicMessages,
+    ] {
+        let mut decoder = decode::Decoder::new(protocol);
+        assert!(decoder.push(&json!({"error":null})).is_ok());
+        assert!(
+            decoder
+                .push(&json!({"error":{"message":"gateway error"}}))
+                .is_err()
+        );
+    }
+}
+
+#[test]
+fn incomplete_event_needs_no_redundant_status() {
+    let mut decoder = decode::Decoder::new(Protocol::OpenAiResponses);
+    let output = decoder
+        .push(&json!({"type":"response.incomplete","response":{
+            "incomplete_details":{"reason":"max_output_tokens"}
+        }}))
+        .unwrap();
+    assert!(matches!(output.last(), Some(Event::Done(r)) if r.stop == Stop::MaxTokens));
+    assert!(
+        decoder
+            .push(&json!({"error":{"message":"too late"}}))
+            .unwrap()
+            .is_empty()
     );
 }

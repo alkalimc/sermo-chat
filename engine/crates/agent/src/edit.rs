@@ -12,7 +12,6 @@ use std::sync::Arc;
 
 use api::events::{MessageAdded, MessageRemoved, WorldChange};
 use world::log;
-use world::quota::{CallKind, Decision};
 use world::{Actor, ChannelId, ChannelKind, MessageId, SegmentId, Shape, channel, message, seed};
 
 use crate::agent::{Agent, Event};
@@ -31,6 +30,7 @@ pub struct Regeneration(Pending<Arc<Agent>>);
 struct Pending<A: Deref<Target = Agent>> {
     agent: A,
     _guard: tokio::sync::OwnedMutexGuard<()>,
+    _linked: Vec<tokio::sync::OwnedMutexGuard<()>>,
     taken: Option<Taken>,
     turn: Turn,
     question: Option<String>,
@@ -41,10 +41,10 @@ impl<A: Deref<Target = Agent>> Drop for Pending<A> {
         // Tokio drops an aborted future without returning from drive(). Roll back
         // synchronously before releasing the channel to a queued turn or rewind.
         if let Some(taken) = self.taken.take()
-            && let Err(err) = self.agent.put_back(taken, &mut self.turn)
+            && self.agent.put_back(taken, &mut self.turn).is_err()
         {
             self.agent
-                .diagnose(&self.turn, "restore_failed", &err.to_string());
+                .diagnose(&self.turn, crate::diag::Event::RestoreFailed, None);
         }
     }
 }
@@ -62,26 +62,55 @@ struct Taken {
 }
 
 impl Agent {
+    /// An edit invalidates the log of every chat introduced by its offers.
+    /// Never destroy a segment while that conversation is answering. The
+    /// caller holds the source channel, so no new introductions can open.
+    pub(crate) fn lock_introductions(
+        &self,
+        source: &message::Message,
+        tail: bool,
+    ) -> Result<Vec<tokio::sync::OwnedMutexGuard<()>>> {
+        let linked = {
+            let conn = self.db();
+            let ids = message::action_sources(&conn, source, tail)?;
+            message::introductions(&conn, source.channel, &ids)?
+        };
+        let mut seen = std::collections::HashSet::from([source.channel]);
+        linked
+            .into_iter()
+            .filter(|(ch, _)| seen.insert(*ch))
+            .map(|(ch, _)| self.try_lock_channel(ch).ok_or(Error::Busy))
+            .collect()
+    }
+
     /// Delete one message of `ch`, the user's or a person's or the host's. Refused while a
     /// turn is running in the channel. `MessageRemoved` follows.
     pub fn delete_message(&self, ch: ChannelId, id: MessageId) -> Result<()> {
         let _turn = self.try_lock_channel(ch).ok_or(Error::Busy)?;
-        world::atomic(&self.db(), |conn| {
-            let m = message::get(conn, id)?;
-            if m.channel != ch {
+        let m = message::get(&self.db(), id)?;
+        let _linked = self.lock_introductions(&m, false)?;
+        let affected = world::atomic(&self.db(), |conn| {
+            if m.channel != ch || message::get(conn, id)? != m {
                 return Err(world::Error::Invalid(
                     "the message is in another channel".into(),
                 ));
             }
-            message::remove(conn, id)?;
-            Ok(())
+            Ok(message::remove_with_changes(conn, id)?.1)
         })?;
         self.emit(Event::MessageRemoved(MessageRemoved {
             channel: view::channel_id(ch),
             message: view::message_id(id),
         }));
-        self.changed(vec![WorldChange::Digest]);
+        self.history_changed(affected);
         Ok(())
+    }
+
+    fn history_changed(&self, channels: Vec<ChannelId>) {
+        let mut changes = vec![WorldChange::Digest];
+        changes.extend(channels.into_iter().map(|id| WorldChange::Channel {
+            id: view::channel_id(id),
+        }));
+        self.changed(changes);
     }
 
     /// Write the latest reply of a person or the host again, in place of the old one (a
@@ -136,11 +165,38 @@ impl<A: Deref<Target = Agent>> Pending<A> {
             if !c.has(&m.author) {
                 return Err(Error::NotRegenerable("regenerate_latest"));
             }
-            let before = message::history(&conn, ch, Some(id), 1)?.pop();
+            let mut before = message::history(&conn, ch, Some(id), 1)?.pop();
+            // A lookup acknowledgement is part of the same exchange. It is
+            // not an autonomous opening, nor the question to replay.
+            if let Some(source) = m
+                .attachment
+                .as_ref()
+                .and_then(|v| v.get("lookup_answer_for"))
+                .and_then(|v| v.as_i64())
+                && source < m.id.0
+                && let Ok(user) = message::get(&conn, MessageId(source))
+                && user.channel == m.channel
+                && crate::flows::original_user(&user)
+            {
+                before = Some(user);
+            } else if let Some(progress) = &before
+                && progress.author == m.author
+                && let Some(q) = progress
+                    .attachment
+                    .as_ref()
+                    .and_then(|v| v.get("progress_for"))
+                    .and_then(|v| v.as_i64())
+                && let Some(user) = message::history(&conn, ch, Some(progress.id), 1)?.pop()
+                && user.id.0 == q
+                && crate::flows::original_user(&user)
+            {
+                before = Some(user);
+            }
             let seeds = seed::for_message(&conn, id)?;
             let host = c.is_host_channel();
             (m, before, c.kind, seeds, host)
         };
+        let linked = agent.lock_introductions(&m, false)?;
         // An opening carries the seed it was delivered for; its words answer no one.
         let answers = seeds.is_empty() && before.as_ref().is_some_and(|b| b.author == Actor::User);
         let shape = match (m.author == Actor::Host, kind, answers) {
@@ -150,10 +206,14 @@ impl<A: Deref<Target = Agent>> Pending<A> {
             (_, _, true) => Shape::Direct,
             (_, _, false) => Shape::Opening,
         };
-        if let Decision::Exhausted { release_at } = agent.decide(CallKind::UserInitiated)? {
-            return Err(Error::QuotaExhausted { release_at });
-        }
         let mut turn = Turn::new(ch, m.author.clone(), shape);
+        turn.replaying = true;
+        turn.acknowledged = m
+            .attachment
+            .as_ref()
+            .and_then(|v| v.get("lookup_answer_for"))
+            .is_some();
+        turn.replacing = world::commitments::links(&m);
         turn.authorized = shape == Shape::Host
             && answers
             && before.as_ref().is_some_and(crate::flows::original_user);
@@ -162,6 +222,10 @@ impl<A: Deref<Target = Agent>> Pending<A> {
             .filter(|m| answers && crate::flows::original_user(m))
             .map(|m| m.text.clone());
         let asked = before.filter(|_| answers);
+        turn.question = asked
+            .as_ref()
+            .filter(|m| crate::flows::original_user(m))
+            .cloned();
         let (seg, from) = agent.replay_segment(ch, asked.as_ref().map_or(id, |m| m.id))?;
         let prepare = || -> Result<Taken> {
             if shape == Shape::Host && !host {
@@ -195,6 +259,7 @@ impl<A: Deref<Target = Agent>> Pending<A> {
         let pending = Self {
             agent,
             _guard: guard,
+            _linked: linked,
             taken: Some(taken),
             turn,
             question,
@@ -220,11 +285,26 @@ impl<A: Deref<Target = Agent>> Pending<A> {
             .expect("a regeneration can only finish once");
         match self.turn.message.filter(|_| result.is_ok()) {
             Some(new) => {
-                seed::relink(&agent.db(), &taken.seeds, new)?;
+                // The original may be put back on failure. Only a committed
+                // replacement invalidates its introductions, even on id reuse.
+                let original = taken.reply.original();
+                let affected = world::atomic(&agent.db(), |conn| {
+                    seed::relink(conn, &taken.seeds, new)?;
+                    let keep = world::commitments::links(&message::get(conn, new)?);
+                    let mut obsolete = world::commitments::links(original);
+                    obsolete.retain(|id| !keep.contains(id));
+                    world::commitments::retire(conn, &obsolete)?;
+                    message::invalidate_summaries(conn, original)?;
+                    if original.tool_calls.is_some() {
+                        message::retire_introductions(conn, original.channel, &[original.id])
+                    } else {
+                        Ok(Vec::new())
+                    }
+                })?;
                 if let Actor::Person(p) = &taken.reply.original().author {
                     agent.replied(self.turn.channel, p)?;
                 }
-                agent.changed(vec![WorldChange::Digest]);
+                agent.history_changed(affected);
                 Ok(())
             }
             None => {
@@ -314,6 +394,7 @@ impl Agent {
             let (mime, bytes) = world::picture::get(&self.db(), &hash)?
                 .ok_or(Error::NotRegenerable("regenerate_question"))?;
             Some(request::Image {
+                file_name: meta.file_name,
                 mime,
                 data_base64: media::base64_encode(&bytes),
             })

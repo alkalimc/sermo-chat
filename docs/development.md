@@ -14,7 +14,7 @@ python3 -m unittest discover -s engine
 python3 engine/test_portable.py
 ```
 
-The manifest check validates workspace membership, dependency declarations, local versions in `Cargo.lock`, submodule sources and release metadata. It permits uninitialized submodules. Any initialized source checkout must be clean and at the recorded commit.
+The manifest check validates workspace membership, dependency declarations, local versions in `Cargo.lock`, submodule sources and release metadata. It also rejects extra executable targets, including binaries discovered automatically in library crates. A full checkout additionally verifies the target list through offline Cargo metadata. The manifest-only check permits uninitialized submodules. Any initialized source checkout must be clean and at the recorded commit.
 
 The last command runs the tests for `api`, `world`, `plugin-api`, `plugin`, `llm`, `model`, `model-service` and `media`. It builds a temporary workspace from the product sources, allows Cargo to prune unused lockfile entries and rejects newly resolved package versions or checksums. Cargo may still need to fetch third-party dependencies. The product lockfile stays unchanged.
 
@@ -35,14 +35,14 @@ The Rust workspace lives under `engine/`. Engine libraries are in `crates/`, cli
 | Task lifetime | `agent-bridge` implements `AgentPort`, constructs the agent lazily and tracks background jobs. The application receives a command port. Clients receive only task controls and metering. A save transition holds an `AgentPause` guard until both connections have switched. A cancelled caller releases its reservation only after the blocking task finishes opening the database. |
 | Models and network | `model::Client` binds a model to its profile and credentials. `llm` handles compatibility, streaming and retries over `Transport`. `model-service` supplies HTTP, proxy configuration and the system keychain. |
 | Extensions | `plugin-api` separates settings management from conversation hooks. `plugin` owns manifest discovery, child processes, time limits and protocol validation. |
-| Startup | `runtime::Runtime::open` assembles the engine, bridge, system services, plugin host and shared event sink. The [launcher](../engine/bins/sermo/src/launch.rs) chooses the interface before opening the runtime. `sermo` owns Tauri and links the `sermo-cli` library for terminal interaction and visibility checks. |
+| Startup | `runtime::Runtime::open` assembles the engine, bridge, system services, plugin host and shared event sink. The [launcher](../engine/bins/sermo/src/launch.rs) chooses the interface before opening the runtime. `sermo` owns Tauri and links the `sermo-terminal` library for terminal interaction and visibility checks. |
 | Corpus and retrieval | `folio` reads the compiled corpus. `index` searches it, `eval` scores results and `retrieval-cli` implements inspection, search, evaluation, calibration and benchmarks. |
 
 For example, the desktop and terminal clients both call `send_message`. The engine forwards the request through `AgentPort`. The bridge posts the message and schedules the reply. The agent builds the model request using `prompt`, executes tools and records the result. Both the engine and agent emit events through the same tracked `Sink`, so a later database refresh can skip messages already delivered to this client.
 
-Each client opens its own runtime in its own process. Both use the same Rust implementation and save format. The desktop adapts the API and events through Tauri in `engine/bins/sermo/src/lib.rs`. The terminal calls the API directly in `engine/bins/sermo-cli/src/chat/session.rs`. Its full-screen, line editor and scripted modes share the session, including confirmations, interruption and usage reporting. The terminal reads its session meter through the agent bridge.
+Each invocation starts one runtime for the selected interface. Both launch modes use the same Rust implementation and save format. The desktop adapts the API and events through Tauri in `engine/bins/sermo/src/lib.rs`. The terminal calls the API directly in `engine/crates/sermo-terminal/src/chat/session.rs`. Its full-screen, line editor and scripted modes share the session, including confirmations, interruption and usage reporting. The terminal reads its session meter through the agent bridge.
 
-The full-screen adapter in `chat/session/panel.rs` builds a view of the current channel and translates selections into session operations. `chat/tui/` owns terminal I/O, drafts, keyboard and mouse input, layout and colors. `chat/show.rs` routes streamed events to the visible conversation so arrivals elsewhere keep their unread badges. Keep domain rules in the shared engine. Run `cargo test --locked -p sermo-cli` from `engine/` to exercise the scripted engine and in-memory terminal.
+The full-screen adapter in `chat/session/panel.rs` builds a view of the current channel and translates selections into session operations. `chat/tui/` owns terminal I/O, drafts, keyboard and mouse input, layout and colors. `chat/show.rs` routes streamed events to the visible conversation so arrivals elsewhere keep their unread badges. Keep domain rules in the shared engine. Run `cargo test --locked -p sermo-terminal` from `engine/` to exercise the scripted engine and in-memory terminal.
 
 ### Calling a model
 
@@ -80,7 +80,13 @@ The agent supplies cache hints and the complete stored history. The adapter budg
 
 Keep user content, attachments, attributed messages, model output and the state needed to continue a conversation in the main database. Store references to pack resources by stable ID. Never write assembled prompts, retrieved passages, tool schemas, plugin prompt lines or provider request buffers to a save. A model reply or summary may itself quote earlier material.
 
-The world connection creates temporary log tables in memory. A turn may reuse an active segment on that connection. On a miss the agent rebuilds the prefix with current resources, the latest eligible summary and bounded recent history. A channel revision invalidates other clients' stale segments. A memory withdrawal marks the affected messages and summaries ineligible for automatic replay, including after a rewind. Deleting a single message invalidates rendered copies in the channel cache. Independently generated memories and summaries remain separate records.
+The world connection creates temporary log tables in memory. A turn may reuse an active segment on that connection. On a miss the agent rebuilds the prefix with current resources, the latest eligible summary and bounded recent history. A channel revision invalidates other clients' stale segments. A memory withdrawal marks the affected messages and summaries ineligible for automatic replay, including after a rewind. Deleting a single message drops the channel cache and retires summaries written since that message. Memories from earlier wrap-ups remain separate records.
+
+### Editing a conversation
+
+- Deleting a user message keeps later text and clears the actions of that turn up to the next user message or independent opening. Quotes lose the link to the deleted message. Rewind takes the selected message and the rest of its channel tail back together. Neither operation automatically runs tools or pays for a new reply.
+- A service line from a find suggestion carries the original channel and message IDs in its attachment. Removing the offer retires its introductions and invalidates affected caches. A successful regeneration retires the old introductions. A cancellation preserves them. Leave unlinked legacy notices, independent conversations, created groups and user edits intact. Return a busy error if an introduced conversation is answering.
+- To erase a retracted memory, pass the opaque `FactList.save` token from the displayed list to `purge_fact`. Every replacement of the open database changes the token, including reopening the same name. Permanent removal also clears linked reminders and prevents reuse of the fact ID. New openings validate the source and record delivery in the message commit transaction, before publishing the message or notifying the desktop.
 
 Read named fields and skip unknown optional data. Preserve opaque values when editing known fields. Unknown actions have no effect and retain their original array positions. Validate required fields, permissions and layout compatibility even when extensions are present. For a layout change, update the world schema, the migration ladder and fixtures together.
 
@@ -117,9 +123,9 @@ The full check requires a clean working tree inside each submodule and a matchin
 
 | Dependency | Version authority |
 | --- | --- |
-| Product crates | `engine/Cargo.toml` sets release `1.2.0`. Product crates inherit it and local library references pair their path with `=1.2.0`. |
-| Shared retrieval crates | Each package in `engine/core/` declares `1.1.0`. Workspace references use `=1.1.0` and the corresponding local path. |
-| Forge | The project version and `sermo_forge.__version__` match the product. The Hatch hook enforces `compiler-version = "1.0.0"` from `forge/pyproject.toml` and checks that compiler sources and their licence are present. |
+| Product crates | `engine/Cargo.toml` sets release `1.7.1`. Product crates inherit it and local library references pair their path with `=1.7.1`. |
+| Shared retrieval crates | Each package in `engine/core/` declares `1.7.1`. Workspace references use `=1.7.1` and the corresponding local path. |
+| Forge | The project version and `sermo_forge.__version__` match the product. The Hatch hook enforces `compiler-version = "1.7.1"` from `forge/pyproject.toml` and checks that compiler sources and their licence are present. |
 | UI | `frontend/ui/package.json` tracks the product release. It also selects the pnpm version. The UI repository owns `pnpm-lock.yaml`. |
 
 Declare every Rust dependency once in `[workspace.dependencies]` with its exact `=major.minor.patch` version (including prerelease suffixes). Consumers inherit the version with `workspace = true` and select features locally. Keep the Specta packages together. Review the release notes, update the pins, run `cargo update -p <package> --precise <version>` from `engine/` and review the lockfile. CI uses Rust 1.100.1.
@@ -187,6 +193,16 @@ UPDATE_SNAPSHOTS=1 cargo test --locked --manifest-path engine/Cargo.toml -p mode
 git diff -- engine/crates/api/tests/tools.snapshot.json forge/src/sermo_forge/wording_keys.txt
 ```
 
+## Local usage and data
+
+The meter records completed calls. Character conversations, automatic visits, group turns and wrap-ups share the character window. The host uses its own window even on the same model. Each row retains its own billing mode. Group history by shape, channel, model and billing before projecting it. Use the rolling hour clipped at the current usage day’s start. Resolve each local 04:00 independently through `Now::usage_boundary` to handle daylight saving. Civil dates and birthdays continue to use the calendar.
+
+**TODO(calibration)** Re-measure representative character and host traffic after prompt assembly, retrieval and tool loops settle. The temporary `Quota::call_points` baseline is 3,000 raw tokens per request, giving 60,000 / 120,000 / 240,000 tokens per hour. Count uncached input, cached input and output once each. Sum before dividing. A request with unknown usage consumes one request equivalent without inventing token counts. Keep the 80 requests/hour High setting independent of this calibration.
+
+Local diagnostics use typed events and two rotating 512 KiB files. Collect versions, feature settings and module status through the report allowlist. Keep messages, prompts, server responses, credentials, URLs, save names, file paths and plugin stderr out of those records. The logging preference applies across saves. Clearing the logs is separate from disabling future writes.
+
+The media cache uses at most the configured budget and 5% of available space including reclaimable cache after a 512 MiB reserve. Eviction only targets managed cache entries. Save compatibility follows the schema version and the required database objects. Compatible extra fields with defaults or nullable fields and extension tables can share the current version. Breaking changes need an explicit migration.
+
 ## Building the combined client
 
 Build the [UI](#full-checks) first. To embed it directly into one executable, run the following from the product root.
@@ -195,7 +211,7 @@ Build the [UI](#full-checks) first. To embed it directly into one executable, ru
 cargo build --locked --manifest-path engine/Cargo.toml --release -p sermo --features custom-protocol
 ```
 
-The output is `engine/target/release/sermo` (`sermo.exe` on Windows). It includes the terminal commands and the web assets. Distribute the client with the [required license notices](../README.md#licence). The separate `sermo-cli` binary remains available for development on machines without a webview. The save migration tool is still built separately.
+The output is `engine/target/release/sermo` (`sermo.exe` on Windows). It includes the terminal commands and the web assets. Distribute the client with the [required license notices](../README.md#licence). The terminal interface is an internal library. Both launch modes use the same executable. The save migration tool is still built separately.
 
 For the macOS app bundle, use the following command instead of the Cargo build above. On Windows run `../../../frontend/ui/node_modules/.bin/tauri.cmd build --bundles nsis -- --locked` from the same directory.
 
@@ -205,6 +221,21 @@ For the macOS app bundle, use the following command instead of the Cargo build a
   ../../../frontend/ui/node_modules/.bin/tauri build --bundles app -- --locked
 )
 ```
+
+For a local macOS test build, copy the bundle to an empty output directory, include the notices and sign it before packaging. Replace the ad hoc signature with your distribution signing and notarization process for public releases.
+
+```sh
+mkdir -p build
+out=$(mktemp -d "$PWD/build/mac.XXXXXXXX")
+app="$out/Sermo.app"
+ditto engine/target/release/bundle/macos/Sermo.app "$app"
+licenses="$app/Contents/Resources/Licenses"
+for name in Sermo Core Relay Lucide; do test -s "$licenses/$name.txt" || exit 1; done
+codesign --force --deep --options runtime --sign - "$app"
+scripts/package-macos.sh "$app" "$out/Sermo.dmg"
+```
+
+The packaging script verifies the image, mounts it read-only and checks the application signature, executable and Applications shortcut. On Windows run the interactive NSIS installer to choose the installation directory.
 
 Open the app from the desktop, then run the executable inside the installed app in a terminal. Confirm that it starts chat and that `--help` and `leaks` work with redirected output. The Windows executable uses the console subsystem so the shell waits for chat. When launched with its own console it detaches before opening the window. A console may appear briefly. Use `--tui` for terminals that start Sermo in a new console.
 
@@ -222,7 +253,7 @@ A stable signing identity can reduce repeated Keychain prompts across local buil
 
 ```sh
 security find-identity -p codesigning
-codesign --force --deep --sign sermo engine/target/release/bundle/macos/Sermo.app
+codesign --force --deep --options runtime --sign sermo engine/target/release/bundle/macos/Sermo.app
 codesign --verify --deep --strict engine/target/release/bundle/macos/Sermo.app
 ```
 

@@ -128,6 +128,13 @@ impl Drop for Visit<'_> {
     }
 }
 
+struct GroupRoute {
+    members: Vec<PersonId>,
+    targets: Vec<Actor>,
+    fixed: bool,
+    host_first: bool,
+}
+
 impl Agent {
     // ---- user turns ----
 
@@ -171,6 +178,7 @@ impl Agent {
         let text = api::cites::strip(&stored.text);
         let kept = projection::meta::MessageMeta {
             picture: meta.picture.clone(),
+            file_name: meta.file_name.clone(),
             picture_lost: meta.picture_lost,
             ..projection::meta::MessageMeta::default()
         };
@@ -213,6 +221,7 @@ impl Agent {
             .as_deref()
             .and_then(|hash| world::picture::get(&self.db(), hash).ok().flatten())
             .map(|(mime, bytes)| Image {
+                file_name: kept.file_name.clone(),
                 mime,
                 data_base64: media::base64_encode(&bytes),
             });
@@ -249,22 +258,47 @@ impl Agent {
         if text.trim().is_empty() && image.is_none() {
             return Err(Error::Invalid("empty message".into()));
         }
+        let ch = channel::get(&self.db(), channel)?;
+        let favorites = ch.is_favorites();
         // Validate before ending away mode or opening a write transaction.
         // Keep the bytes paired with the exact image sent to the model.
         let image = if let Some(image) = image {
-            let kind = self.log_kind(&self.db(), channel)?;
-            let max = self
-                .role_for(kind)
-                .ok()
-                .and_then(|(role, _)| role.model.max_image_bytes);
-            Some(
-                picture::prepare(image, &self.config.agent.picture, max)
-                    .map_err(|_| Error::InvalidImage)?,
-            )
+            // The first speaker receives the attachment. The group log itself
+            // uses the chat role even when the host speaks first.
+            let kind = if ch.is_host_channel()
+                || (ch.kind == ChannelKind::Group
+                    && ch.has(&Actor::Host)
+                    && self.group_route(&ch, text, reply_to)?.host_first)
+            {
+                LogKind::Host
+            } else {
+                LogKind::Person
+            };
+            if image.file_name.is_some() {
+                let bytes = media::document::validate(&image)
+                    .ok_or_else(|| Error::Invalid("document".into()))?;
+                if !favorites {
+                    let (role, _) = self.role_for(kind)?;
+                    if !role.accepts_document(&image.mime) {
+                        return Err(Error::DocumentRejected);
+                    }
+                }
+                let mut image = image;
+                image.data_base64 = media::base64_encode(&bytes);
+                Some((image, bytes))
+            } else {
+                let max = self
+                    .role_for(kind)
+                    .ok()
+                    .and_then(|(role, _)| role.model.max_image_bytes);
+                Some(
+                    picture::prepare(image, &self.config.agent.picture, max)
+                        .map_err(|_| Error::InvalidImage)?,
+                )
+            }
         } else {
             None
         };
-        let favorites = channel::get(&self.db(), channel)?.is_favorites();
         // Writing to anyone means he is back; a note to himself is to no one.
         if !favorites {
             self.end_away(true)?;
@@ -280,6 +314,7 @@ impl Agent {
         let stored = world::atomic(&conn, |conn| {
             let mut meta = meta.clone();
             if let Some((i, bytes)) = &image {
+                meta.file_name.clone_from(&i.file_name);
                 meta.picture = Some(world::picture::put(conn, &i.mime, bytes)?);
             }
             let attachment = (!meta.is_empty())
@@ -340,7 +375,15 @@ impl Agent {
         }
         let mut said = None;
         let first = {
+            let offered = self.steering.offer(&posted);
             let _turn = self.lock_channel(posted.original.channel).await;
+            // Receipt belongs to this invocation. A later explicit retry of
+            // the same stored message has its own outcome.
+            if let Some(mut receipt) = offered
+                && let Ok(result) = receipt.try_recv()
+            {
+                return result;
+            }
             // Taken back between the post and now: nothing to answer.
             match message::get(&self.db(), posted.message()) {
                 Ok(m) if m == posted.original => {}
@@ -348,10 +391,6 @@ impl Agent {
                 Err(error) => return Err(error.into()),
             }
             let ch = channel::get(&self.db(), posted.original.channel)?;
-            if let Decision::Exhausted { release_at } = self.decide(CallKind::UserInitiated)? {
-                self.exhausted_line(release_at)?;
-                return Err(Error::QuotaExhausted { release_at });
-            }
             if ch.is_host_channel() {
                 self.host_turn(&posted).await
             } else if ch.kind == ChannelKind::Group {
@@ -398,6 +437,7 @@ impl Agent {
         let ch = stored.channel;
         let message = stored.id;
         let _turn = self.try_lock_channel(ch).ok_or(Error::Busy)?;
+        let _linked = self.lock_introductions(&stored, true)?;
         let out = world::atomic(&self.db(), |conn| {
             if message::get(conn, message)? != stored {
                 return Err(world::Error::Invalid("the message changed".into()));
@@ -415,6 +455,9 @@ impl Agent {
                 id: view::fact_id(*f),
             })
             .collect();
+        changes.extend(out.changed.into_iter().map(|id| WorldChange::Channel {
+            id: view::channel_id(id),
+        }));
         changes.push(WorldChange::Digest);
         self.changed(changes);
         Ok(out.text)
@@ -441,17 +484,9 @@ impl Agent {
             &conn,
             tier,
             kind,
-            now.ms,
+            now,
             &self.config.world.quota,
         )?)
-    }
-
-    /// The host's fixed line when the quota is used up: no model call.
-    fn exhausted_line(&self, release_at: Option<i64>) -> Result<()> {
-        let when = release_at
-            .map(|ms| world::clock::local_time(self.now().at(ms)))
-            .unwrap_or_default();
-        self.host_line("host.quota_exhausted", &[("when", &when)])
     }
 
     /// A fixed line of the host's, from the corpus wording, shown in its channel.
@@ -517,7 +552,16 @@ impl Agent {
             Some(quote) => format!("{quote}\n{}", posted.text),
             None => posted.text.clone(),
         };
+        let names = self.segment_names(seg)?;
+        let listener = self.corpus.wording.fill(
+            "harness.listener",
+            &names,
+            &[("role", self.corpus.wording.get("user.you"))],
+        );
         let mut parts: Vec<&str> = vec![&words, &tag];
+        if original_user(&posted.original) {
+            parts.push(&listener);
+        }
         parts.extend(lines.iter().map(String::as_str));
         parts.extend(plugin_lines.iter().map(String::as_str));
         parts.push(&context);
@@ -557,6 +601,7 @@ impl Agent {
     async fn host_turn(&self, posted: &Posted) -> Result<()> {
         let mut turn = Turn::new(posted.original.channel, Actor::Host, Shape::Host);
         turn.authorized = posted.authorized;
+        turn.question = original_user(&posted.original).then(|| posted.original.clone());
         if posted.authorized {
             turn.note_source = Some(posted.text.clone());
         }
@@ -587,6 +632,7 @@ impl Agent {
             .await?;
         let speaker = Actor::Person(person.clone());
         let mut turn = Turn::new(posted.original.channel, speaker.clone(), Shape::Direct);
+        turn.question = original_user(&posted.original).then(|| posted.original.clone());
         let mut lines = Vec::new();
         // A colleague spoke here since the owner last did: say who answers now, or the
         // log's last voice carries on.
@@ -635,17 +681,41 @@ impl Agent {
         posted: &Posted,
         name: &str,
     ) -> Result<Vec<String>> {
-        if let Some(material) = self.conversation_material(seg, turn, posted.message())? {
-            return Ok(material);
+        let mut lines =
+            if let Some(material) = self.conversation_material(seg, turn, posted.message())? {
+                material
+            } else {
+                let query = self.posted_query(posted, name)?;
+                self.attachment(
+                    seg,
+                    turn,
+                    &query,
+                    crate::focus::addressed(&posted.text, name),
+                    Vec::new(),
+                )?
+            };
+        if turn.question.is_some()
+            && let Some(me) = turn.speaker.person()
+        {
+            let plans = world::commitments::owned(&self.db(), turn.channel, me)?;
+            if !plans.is_empty() {
+                let summaries: Vec<_> = plans
+                    .iter()
+                    .filter(|p| !turn.replacing.contains(&p.id))
+                    .take(self.config.agent.opening.memories.min(4) as usize)
+                    .map(|p| self.plan_brief(p))
+                    .collect();
+                if !summaries.is_empty() {
+                    let data = serde_json::to_string(&summaries)?;
+                    lines.push(self.corpus.wording.fill(
+                        "harness.commitments",
+                        &self.segment_names(seg)?,
+                        &[("items", &data)],
+                    ));
+                }
+            }
         }
-        let query = self.posted_query(posted, name)?;
-        self.attachment(
-            seg,
-            turn,
-            &query,
-            crate::focus::addressed(&posted.text, name),
-            Vec::new(),
-        )
+        Ok(lines)
     }
 
     /// A quoted message is a more precise anchor than the most recent topic.
@@ -678,18 +748,28 @@ impl Agent {
             Intent::Topic => return Ok(topic(wording, latest).to_owned()),
             Intent::Followup => {}
         }
-        let earlier = message::history(&self.db(), ch, before, 16)?;
-        for m in earlier.iter().rev().filter(|m| original_user(m)) {
-            match intent(wording, &m.text) {
-                Intent::Conversation => break,
-                Intent::Followup => continue,
-                Intent::Topic => {
-                    return Ok(topic(wording, &m.text)
-                        .chars()
-                        .take(EARLIER_QUERY_CHARS)
-                        .collect());
+        // Read only model-visible rows, in bounded pages. Tool chatter and
+        // long handoffs should not displace the actual question.
+        let db = self.db();
+        let mut cursor = before;
+        loop {
+            let earlier = message::context_history(&db, ch, cursor, 64)?;
+            for m in earlier.iter().rev().filter(|m| original_user(m)) {
+                match intent(wording, &m.text) {
+                    Intent::Conversation => return Ok(String::new()),
+                    Intent::Followup => continue,
+                    Intent::Topic => {
+                        return Ok(topic(wording, &m.text)
+                            .chars()
+                            .take(EARLIER_QUERY_CHARS)
+                            .collect());
+                    }
                 }
             }
+            if earlier.len() < 64 {
+                break;
+            }
+            cursor = earlier.first().map(|m| m.id);
         }
         Ok(latest.to_owned())
     }
@@ -765,7 +845,7 @@ impl Agent {
         let names = self.segment_names(seg)?;
         let (role, _) = self.role_for(self.turn_kind(turn)?)?;
         let roll = &self.config.agent.roll;
-        let window = roll.window(role.model.context_window);
+        let window = roll.window(role.model.effective_context_window());
         let m = crate::focus::material(
             &self.ctx(&names),
             resp,
@@ -820,7 +900,13 @@ impl Agent {
                 visit.turn.channel,
                 joined,
                 visit.turn.shape,
-                question.unwrap_or_default(),
+                visit
+                    .turn
+                    .question
+                    .as_ref()
+                    .map(|m| m.text.as_str())
+                    .or(question)
+                    .unwrap_or_default(),
             )
             .await?;
         }
@@ -1076,19 +1162,39 @@ impl Agent {
         Ok(())
     }
 
-    /// Explicit mentions and replies have a fixed audience. Ordinary prose can
-    /// still widen to a collective round or ask the classifier for help.
-    async fn group_turn(&self, posted: &Posted) -> Result<()> {
-        let (members, has_host) = {
-            let conn = self.db();
-            let ch = channel::get(&conn, posted.original.channel)?;
-            let people = bond::filter_disabled(&conn, ch.persons())?;
-            (self.corpus.personas.filter(people), ch.has(&Actor::Host))
-        };
-        let (mut targets, fixed) = self.group_addressees(posted, &members, has_host)?;
+    fn group_route(
+        &self,
+        ch: &channel::Channel,
+        text: &str,
+        reply_to: Option<MessageId>,
+    ) -> Result<GroupRoute> {
+        let people = bond::filter_disabled(&self.db(), ch.persons())?;
+        let members = self.corpus.personas.filter(people);
+        let (mut targets, fixed) =
+            self.group_addressees(ch.id, text, reply_to, &members, ch.has(&Actor::Host))?;
         if fixed {
             targets.truncate(self.config.agent.group.collective_max.max(1) as usize);
         }
+        let host_first = targets.first() == Some(&Actor::Host)
+            && (fixed || (targets.len() == 1 && !self.is_collective(text)));
+        Ok(GroupRoute {
+            members,
+            targets,
+            fixed,
+            host_first,
+        })
+    }
+
+    /// Explicit mentions and replies have a fixed audience. Ordinary prose can
+    /// still widen to a collective round or ask the classifier for help.
+    async fn group_turn(&self, posted: &Posted) -> Result<()> {
+        let ch = channel::get(&self.db(), posted.original.channel)?;
+        let GroupRoute {
+            members,
+            targets,
+            fixed,
+            host_first,
+        } = self.group_route(&ch, &posted.text, posted.original.reply_to)?;
         let host = targets.iter().position(|a| *a == Actor::Host);
         let named: Vec<_> = targets.iter().filter_map(Actor::person).cloned().collect();
         if let Some(at) = host {
@@ -1110,14 +1216,14 @@ impl Agent {
                     self.round(
                         posted.original.channel,
                         &mut spoken,
-                        after.iter().cloned().collect(),
+                        after.iter().cloned().map(|p| (p, Actor::User)).collect(),
                         &[],
                     )
                     .await?;
                 }
                 return Ok(());
             }
-            if named.is_empty() && !self.is_collective(&posted.text) {
+            if host_first {
                 return self
                     .host_group_turn(posted.original.channel, Some(posted))
                     .await;
@@ -1161,6 +1267,7 @@ impl Agent {
         turn.private_instructions = Some(self.host_group_instructions(ch, &names));
         if let Some(p) = posted {
             turn.authorized = original_user(&p.original);
+            turn.question = turn.authorized.then(|| p.original.clone());
         }
         match posted {
             Some(p) => self.user_entry(&turn, seg, p, &lines).await?,
@@ -1236,6 +1343,7 @@ impl Agent {
         let names = self.segment_names(seg)?;
         let speaker = Actor::Person(addressed.clone());
         let mut turn = Turn::new(posted.original.channel, speaker, Shape::Group);
+        turn.question = original_user(&posted.original).then(|| posted.original.clone());
         let name = self.display(addressed.as_str())?;
         let mut lines =
             vec![
@@ -1253,7 +1361,12 @@ impl Agent {
         // message is the only thing that starts another.
         let handed = std::mem::take(&mut turn.hand_off);
         let mut spoken = vec![addressed.clone()];
-        let queue = turns.iter().skip(1).cloned().collect();
+        let queue = turns
+            .iter()
+            .skip(1)
+            .cloned()
+            .map(|p| (p, Actor::User))
+            .collect();
         self.round(posted.original.channel, &mut spoken, queue, &handed)
             .await?;
         if spoken.len() > 1 || turn.speech_only() {
@@ -1288,8 +1401,13 @@ impl Agent {
         if let Some(p) = pick.filter(|p| self.has_persona(p.as_str())) {
             // The ordinary interjection is the end of the turn: a hand-off line on it is
             // stripped like any other but starts nothing.
-            self.interject(posted.original.channel, &p, "harness.interject")
-                .await?;
+            self.interject(
+                posted.original.channel,
+                &p,
+                "harness.interject",
+                &Actor::User,
+            )
+            .await?;
         }
         Ok(())
     }
@@ -1302,18 +1420,22 @@ impl Agent {
         &self,
         ch: ChannelId,
         spoken: &mut Vec<PersonId>,
-        mut queue: VecDeque<PersonId>,
+        mut queue: VecDeque<(PersonId, Actor)>,
         first_hand_off: &[String],
     ) -> Result<()> {
         let cap = self.config.agent.group.collective_max as usize;
         let mut handed = self.hand_off_targets(ch, first_hand_off, spoken)?;
         loop {
+            // A collective request is addressed to each speaker. An explicit
+            // hand-off keeps its actual initiator even when others speak first.
             for p in handed {
-                if !queue.contains(&p) {
-                    queue.push_back(p);
+                if !queue.iter().any(|(waiting, _)| waiting == &p)
+                    && let Some(from) = spoken.last()
+                {
+                    queue.push_back((p, Actor::Person(from.clone())));
                 }
             }
-            let Some(next) = queue.pop_front() else {
+            let Some((next, listener)) = queue.pop_front() else {
                 break;
             };
             if spoken.len() >= cap {
@@ -1326,7 +1448,9 @@ impl Agent {
             if !self.unprompted_allowed()? {
                 break;
             }
-            let names = self.interject(ch, &next, "harness.chorus").await?;
+            let names = self
+                .interject(ch, &next, "harness.chorus", &listener)
+                .await?;
             spoken.push(next);
             handed = self.hand_off_targets(ch, &names, spoken)?;
         }
@@ -1339,7 +1463,7 @@ impl Agent {
         Ok(quota::status(
             &conn,
             tier,
-            self.now().ms,
+            self.now(),
             &self.config.world.quota,
         )?)
     }
@@ -1417,30 +1541,37 @@ impl Agent {
         )?)
     }
 
-    async fn interject(&self, ch: ChannelId, person: &PersonId, key: &str) -> Result<Vec<String>> {
+    async fn interject(
+        &self,
+        ch: ChannelId,
+        person: &PersonId,
+        key: &str,
+        listener: &Actor,
+    ) -> Result<Vec<String>> {
         let seg = self.current_segment(ch)?;
         let seg = self.admit(ch, seg, person, None).await?;
         let names = self.segment_names(seg)?;
         let name = self.display(person.as_str())?;
         let mut turn = Turn::new(ch, Actor::Person(person.clone()), Shape::Interject);
-        // His own matching units: the reason he speaks.
-        let last_user = message::history(&self.db(), ch, None, 8)?
-            .into_iter()
-            .rev()
-            .find(|m| m.author == Actor::User);
         let mut lines = vec![self.corpus.wording.fill(key, &names, &[("name", &name)])];
-        if let Some(m) = last_user {
-            if let Some(material) = self.conversation_material(seg, &mut turn, m.id)? {
-                lines.extend(material);
-            } else {
-                let query = self.retrieval_query(ch, &m.text, Some(m.id))?;
-                lines.extend(self.attachment(
-                    seg,
-                    &mut turn,
-                    &query,
-                    "",
-                    vec![person.0.clone()],
-                )?);
+        // No implicit lookup on the last reply: it may belong to a different
+        // member. Shared evidence for the initiating turn is already in the log.
+        match listener {
+            Actor::User => lines.push(self.corpus.wording.fill(
+                "harness.listener",
+                &names,
+                &[("role", self.corpus.wording.get("user.you"))],
+            )),
+            other => {
+                let who = match other.person() {
+                    Some(p) => self.display(p.as_str())?,
+                    None => self.corpus.host_name.clone(),
+                };
+                lines.push(
+                    self.corpus
+                        .wording
+                        .fill("harness.peer", &names, &[("listener", &who)]),
+                );
             }
         }
         lines.push(self.context_line(seg, None)?);
@@ -1533,7 +1664,13 @@ impl Agent {
             }
         }
         let mut spoken: Vec<PersonId> = from.person().cloned().into_iter().collect();
-        self.round(group, &mut spoken, queue, &[]).await?;
+        self.round(
+            group,
+            &mut spoken,
+            queue.into_iter().map(|p| (p, from.clone())).collect(),
+            &[],
+        )
+        .await?;
         Ok(Some(id))
     }
 
@@ -1572,7 +1709,7 @@ impl Agent {
         let kind = if post.prompted {
             CallKind::UserInitiated
         } else {
-            CallKind::Opening
+            CallKind::HostLine
         };
         if self.chat().is_err() || !self.decide(kind)?.allowed() {
             return Ok(());
@@ -1678,6 +1815,7 @@ impl Agent {
     pub async fn found_opening(
         &self,
         ch: ChannelId,
+        source: MessageId,
         by: Option<&PersonId>,
         topic: &str,
     ) -> Result<()> {
@@ -1685,6 +1823,13 @@ impl Agent {
         if topic.trim().is_empty() {
             return Ok(());
         }
+        let original = message::get(&self.db(), source)?;
+        let _source = self.try_lock_channel(original.channel).ok_or(Error::Busy)?;
+        let _target = if original.channel == ch {
+            None
+        } else {
+            Some(self.try_lock_channel(ch).ok_or(Error::Busy)?)
+        };
         let name = self.proposer(by)?;
         let seg = self.ensure_segment(ch, None).await?;
         let names = self.segment_names(seg)?;
@@ -1693,31 +1838,47 @@ impl Agent {
             &names,
             &[("name", &name), ("topic", topic)],
         );
-        let said = message::history(&self.db(), ch, None, 50)?
-            .iter()
-            .any(|m| m.author == Actor::User && m.text == text);
-        if said {
-            return Ok(());
-        }
-        let meta = projection::meta::MessageMeta {
-            service: true,
-            ..projection::meta::MessageMeta::default()
-        };
         let now = self.now();
-        self.append_user(seg, &text, None)?;
         let conn = self.db();
-        let attachment =
-            serde_json::to_value(&meta).map_err(|e| world::Error::Invalid(e.to_string()))?;
-        let id = message::append(
-            &conn,
-            ch,
-            &Actor::User,
-            &text,
-            None,
-            Some(&attachment),
-            now.ms,
-        )?;
-        let stored = message::get(&conn, id)?;
+        let Some(stored) = world::atomic(&conn, |conn| {
+            // Loading a segment may have yielded to a deletion or rewind.
+            // Check the offer again in the same transaction as the new line.
+            let offer = message::get(conn, source)?;
+            let to = channel::get(conn, ch)?;
+            let offered = projection::meta::actions(offer.tool_calls.as_ref()).any(|(_, action)| {
+                matches!(action, api::views::ToolAction::FindPeople { topic: ref query, ref persons }
+                    if query == topic && persons.iter().any(|p| to.person().is_some_and(|id| id.as_str() == p.id.0)))
+            });
+            if original != offer || !offered || offer.author.person() != by {
+                return Err(world::Error::Invalid("the suggestion changed".into()));
+            }
+            let said = message::history(conn, ch, None, 50)?.iter().any(|m| {
+                m.author == Actor::User
+                    && m.text == text
+                    && m.attachment
+                        .as_ref()
+                        .is_some_and(|meta| meta["found_from"] == source.0)
+            });
+            if said {
+                return Ok(None);
+            }
+            let attachment = serde_json::json!({"service": true, "found_from": source.0, "found_in": offer.channel.0});
+            let bytes = request::to_bytes(&request::user(&text, None));
+            world::log::append(conn, seg, world::log::Role::User, &bytes, now.ms)?;
+            let id = message::append(
+                conn,
+                ch,
+                &Actor::User,
+                &text,
+                None,
+                Some(&attachment),
+                now.ms,
+            )?;
+            message::get(conn, id).map(Some)
+        })?
+        else {
+            return Ok(());
+        };
         let shown = view::message(&conn, &stored, now.offset_min);
         drop(conn);
         self.emit(Event::MessageAdded(MessageAdded { message: shown }));
@@ -1791,11 +1952,11 @@ impl Agent {
             return Ok(None);
         }
         if !self.decide(CallKind::UserInitiated)?.allowed() {
-            self.note_wrapup(ch, "wrapup skipped", "the quota is used up");
+            self.note_wrapup(diag::Event::WrapupSkipped);
             return Ok(None);
         }
         let Some(author) = self.wrapup_author(ch)? else {
-            self.note_wrapup(ch, "wrapup skipped", "nobody to write it");
+            self.note_wrapup(diag::Event::WrapupSkipped);
             return Ok(None);
         };
         let names = self.segment_names(seg)?;
@@ -1856,7 +2017,7 @@ impl Agent {
                 self.append(seg, &request::tool_results(results))?;
             }
             let Some(mut args) = turn.wrapped else {
-                self.note_wrapup(ch, "wrapup without a call", &reply.text());
+                self.note_wrapup(diag::Event::WrapupMissingCall);
                 return Ok(None);
             };
             // A promise may have been added or edited while the model was responding.
@@ -1892,11 +2053,7 @@ impl Agent {
                 });
             }
             if outcome.facts.is_empty() && outcome.hurt.is_none() && outcome.settled.is_empty() {
-                self.note_wrapup(
-                    ch,
-                    "wrapup wrote nothing",
-                    &format!("{:?}", outcome.skipped),
-                );
+                self.note_wrapup(diag::Event::WrapupEmpty);
             }
             self.changed(changes);
             Ok(if summary { outcome.summary } else { None })
@@ -2032,13 +2189,10 @@ impl Agent {
     }
 
     /// One line in the diagnostics log about a wrap-up that wrote no memory.
-    pub(crate) fn note_wrapup(&self, ch: ChannelId, what: &str, text: &str) {
-        let channel = ch.to_string();
+    pub(crate) fn note_wrapup(&self, event: diag::Event) {
         diag::record(
             &self.config.logs,
-            self.now().ms,
-            &[("what", what), ("channel", &channel)],
-            text,
+            diag::Record::new(self.now().ms, diag::Area::Wrapup, event),
         );
     }
 
@@ -2134,6 +2288,7 @@ impl Agent {
 
     async fn presence_inner(&self, opened: bool) -> Result<PresenceOutcome> {
         let now = self.now();
+        fact::lapse_overdue(&self.db(), now.ms, self.config.world.seed.lapse_ms())?;
         // The very first open: the host's pre-written welcome, no model call, so it is
         // instant, free and the same with or without an endpoint.
         if opened && self.host_never_spoke()? {
@@ -2195,7 +2350,11 @@ impl Agent {
                     self.wrapup_ended(channel).await?;
                 }
                 Call::HostLine(d) => {
-                    let d = self.persona_digest(d);
+                    let mut d = self.persona_digest(d);
+                    // The person handling a due plan speaks for themselves.
+                    // Keep it in explicit digests, not in a second automatic alert.
+                    d.items
+                        .retain(|w| !matches!(w.activity, Activity::PlanDue { .. }));
                     if !d.is_empty() {
                         out.host_spoke = self.host_harness(&d).await?;
                         // Announced once the host has had its turn, whether or not it
@@ -2243,25 +2402,27 @@ impl Agent {
                 settings::quiet_hours(&conn, &self.config.world.seed)?
                     .is_some_and(|q| world::clock::in_quiet_hours(&q, now))
             };
-            if held || !self.decide(CallKind::Opening)?.allowed() {
+            if held || !self.decide(CallKind::HostLine)?.allowed() {
                 return Ok(());
             }
             let ch = channel::host(&self.db())?;
             let Some(guard) = self.try_lock_channel(ch) else {
                 return Ok(());
             };
-            // Marked first: a reminder is acted on once, and a failure says so below.
-            fact::mark_delivered(&self.db(), f.id)?;
-            let ran = self.remind(ch, &f.text).await;
+            let Some(claim) = world::commitments::Claim::acquire(&self.db(), f.id, now.ms)? else {
+                continue;
+            };
+            let ran = self.remind(ch, &claim).await;
             drop(guard);
             let outcome = if ran.is_ok() {
                 world::Outcome::Done
             } else {
                 world::Outcome::Lapsed
             };
-            fact::close(&self.db(), f.id, outcome)?;
-            if let Err(e) = ran {
-                self.host_line("host.reminder_failed", &[("text", &f.text)])?;
+            let finished = claim.finish_host(&self.db(), outcome)?;
+            claim.release(&self.db(), None)?;
+            if finished && let Err(e) = ran {
+                self.host_line("host.reminder_failed", &[("text", &claim.fact.text)])?;
                 drop(e);
             }
             self.changed(vec![WorldChange::Digest]);
@@ -2271,7 +2432,8 @@ impl Agent {
 
     /// One reminder's turn. Nothing is said in the host's channel when the host had
     /// nothing to say and nothing is on its way back from a group.
-    async fn remind(&self, ch: ChannelId, text: &str) -> Result<()> {
+    async fn remind(&self, ch: ChannelId, claim: &world::commitments::Claim) -> Result<()> {
+        let text = claim.fact.text.as_str();
         let seg = self.ensure_segment(ch, None).await?;
         let names = self.segment_names(seg)?;
         let lines = [
@@ -2287,6 +2449,7 @@ impl Agent {
         )?;
         let mut turn = Turn::new(ch, Actor::Host, Shape::Host);
         turn.reminder = true;
+        turn.claim = Some(claim.clone());
         self.run(&mut turn, self.config.agent.turn_loop.max_steps)
             .await?;
         let reporting = self
@@ -2295,7 +2458,7 @@ impl Agent {
             .unwrap_or_else(|e| e.into_inner())
             .iter()
             .any(|p| p.report_back);
-        if turn.message.is_none() && !reporting {
+        if turn.message.is_none() && !reporting && claim.valid(&self.db())? {
             self.host_line("host.reminder_done", &[("text", text)])?;
         }
         Ok(())
@@ -2313,7 +2476,7 @@ impl Agent {
         let planned = {
             let conn = self.db();
             let tier = settings::intensity(&conn)?;
-            let status = quota::status(&conn, tier, now.ms, &self.config.world.quota)?;
+            let status = quota::status(&conn, tier, now, &self.config.world.quota)?;
             let pace = self.config.world.pacing.get(tier);
             let limits = seed::Limits {
                 seed: &self.config.world.seed,
@@ -2401,7 +2564,7 @@ impl Agent {
         let held = {
             let conn = self.db();
             let tier = settings::intensity(&conn)?;
-            let status = quota::status(&conn, tier, now.ms, &self.config.world.quota)?;
+            let status = quota::status(&conn, tier, now, &self.config.world.quota)?;
             status.band != Band::Open
                 || world::away::is_away(&conn)?
                 || settings::quiet_hours(&conn, &self.config.world.seed)?
@@ -2426,7 +2589,7 @@ impl Agent {
         let planned = {
             let conn = self.db();
             let tier = settings::intensity(&conn)?;
-            let status = quota::status(&conn, tier, now.ms, &self.config.world.quota)?;
+            let status = quota::status(&conn, tier, now, &self.config.world.quota)?;
             let pace = self.config.world.pacing.get(tier);
             let limits = seed::Limits {
                 seed: &self.config.world.seed,
@@ -2463,8 +2626,8 @@ impl Agent {
         }
         // The conversation is already closed, so a failure here would not be tried again;
         // it is logged and the other conversations still get their wrap-up.
-        if let Err(e) = self.run_wrapup(ch, false).await {
-            self.note_wrapup(ch, "wrapup failed", &e.to_string());
+        if self.run_wrapup(ch, false).await.is_err() {
+            self.note_wrapup(diag::Event::Failed);
         }
         Ok(())
     }
@@ -2486,7 +2649,7 @@ impl Agent {
     /// The user's recent words that hit an enabled person's own units today.
     fn words_hits(&self, now: world::clock::Now) -> Result<Vec<WordsHit>> {
         let enabled = self.corpus.personas.filter(bond::enabled(&self.db())?);
-        let since = now.local_day_start();
+        let since = now.usage_boundary(0);
         let mut out = Vec::new();
         for p in enabled {
             let msgs = message::user_words_seen_by(&self.db(), &p, since, 3)?;
@@ -2559,14 +2722,32 @@ impl Agent {
     /// Run a planned opening. Returns whether he spoke (the seed is then used). A line he
     /// was to post in a group for a promise goes out once his own chat is free.
     async fn opening(&self, o: &Opening) -> Result<bool> {
-        let (spoke, said) = self.opening_turn(o).await?;
+        let claim = if let SeedKind::Plan(id) = o.kind {
+            let Some(c) = world::commitments::Claim::acquire(&self.db(), id, self.now().ms)? else {
+                return Ok(false);
+            };
+            Some(c)
+        } else {
+            None
+        };
+        let result = self.opening_turn(o, claim.clone()).await;
+        if let Some(c) = claim {
+            let retry = (!matches!(&result, Ok((true, _))))
+                .then(|| self.now().ms.saturating_add(5 * world::clock::MINUTE_MS));
+            c.release(&self.db(), retry)?;
+        }
+        let (spoke, said) = result?;
         if let Some((person, group, words)) = said {
             self.say_in_group(&person, group, &words).await?;
         }
         Ok(spoke)
     }
 
-    async fn opening_turn(&self, o: &Opening) -> Result<(bool, Said)> {
+    async fn opening_turn(
+        &self,
+        o: &Opening,
+        claim: Option<world::commitments::Claim>,
+    ) -> Result<(bool, Said)> {
         let none = |spoke| Ok((spoke, None));
         if !self.has_persona(o.person.as_str()) || !self.decide(CallKind::Opening)?.allowed() {
             return none(false);
@@ -2581,13 +2762,13 @@ impl Agent {
         if !self.append_opening(seg, &mut turn, o)? {
             return none(false);
         }
+        turn.opening = Some(o.clone());
+        turn.claim = claim;
         self.run(&mut turn, self.config.agent.turn_loop.max_steps)
             .await?;
         let Some(msg) = turn.message else {
             return none(false);
         };
-        let now = self.now();
-        seed::delivered(&self.db(), o, msg, now.ms)?;
         if settings::notifications(&self.db())? {
             let text = message::get(&self.db(), msg)?.text;
             self.emit(Event::Notification(Notification {
@@ -2620,7 +2801,10 @@ impl Agent {
         let mut lines = vec![w.fill("harness.opening", &names, &[("name", &name)])];
         let fact_text = match o.fact {
             Some(f) if self.readers_may_see(o.channel, &o.person, f)? => {
-                Some(fact::get(&self.db(), f)?.text)
+                let fact = fact::get(&self.db(), f)?;
+                let text = fact.text.clone();
+                turn.opening_fact = Some(fact);
+                Some(text)
             }
             Some(_) => return Ok(false),
             None => None,
@@ -2685,6 +2869,9 @@ struct TopicHits<'a> {
 }
 
 impl seed::TopicMatch for TopicHits<'_> {
+    fn can_speak(&self, person: &PersonId) -> bool {
+        self.agent.has_persona(person.as_str())
+    }
     fn matches(&self, seed: &seed::Candidate, group: &channel::Channel) -> bool {
         let Some(topic) = group.topic.as_deref().filter(|t| !t.trim().is_empty()) else {
             return false;

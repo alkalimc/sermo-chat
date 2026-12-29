@@ -755,12 +755,24 @@ async fn a_repeated_refusal_fails_the_turn_and_leaves_a_line_in_the_log() {
     assert!(!log_bytes(&e.agent, ch).contains("hard time"));
     assert!(!log_bytes(&e.agent, ch).contains("encountered"));
     assert_eq!(meter(&e.agent).len(), 2);
-    // Both answers are in the diagnostics log, with who and which model, but not the prompt.
-    let log = std::fs::read_to_string(e._dir.0.join("logs/sermo.log")).unwrap();
-    assert_eq!(log.lines().count(), 2);
-    assert!(log.contains("what=refused channel="));
-    assert!(log.contains("speaker=ann model=p/"));
-    assert!(log.contains("hard time") && log.contains("encountered an error"));
+    // Diagnostics include only fixed categories, timing and counts.
+    let log = std::fs::read_to_string(e._dir.0.join("logs/events.jsonl")).unwrap();
+    let rows: Vec<Value> = log
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(
+        rows.iter().filter(|row| row["event"] == "refused").count(),
+        2
+    );
+    let requests: Vec<_> = rows
+        .iter()
+        .filter(|row| row["operation"] == "model_request")
+        .collect();
+    assert_eq!(requests.len(), 2);
+    assert!(requests.iter().all(|row| row["elapsed_ms"].is_u64()));
+    assert!(!log.contains(r#""ann""#) && !log.contains("model-a"));
+    assert!(!log.contains("hard time") && !log.contains("encountered an error"));
     assert!(!log.contains("brew tea"));
 }
 
@@ -1772,35 +1784,23 @@ async fn cache_writes_on_the_messages_protocol_cost_a_third_term() {
 }
 
 #[tokio::test]
-async fn an_exhausted_window_stops_calls_with_the_hosts_fixed_line() {
-    let e = env_with(endpoints(WireApi::Responses, true, None), |c| {
-        c.world.quota.window_1h.middle = 10.0;
-        c.world.quota.call_points = 1.0;
+async fn an_exhausted_window_still_allows_user_turns() {
+    let mut ep = endpoints(WireApi::Responses, true, None);
+    ep.profiles[0].models[0].billing = None;
+    let e = env_with(ep, |c| {
+        c.world.quota.window_1h.middle = 1.0;
     });
     let ch = direct(&e, "ann");
-    e.fake.push([say("one")]);
+    e.fake.push([say("one"), say("two")]);
     e.agent.send(ch, "hi", None).await.unwrap();
-    let err = e.agent.send(ch, "again", None).await.unwrap_err();
-    assert!(matches!(
-        err,
-        agent::Error::QuotaExhausted {
-            release_at: Some(_)
-        }
-    ));
-    assert_eq!(e.fake.bodies().len(), 1, "no call was made");
-    let host = e.agent.with_world(|w| channel::host(w).unwrap());
-    let line = e.agent.history(host, None, 5).unwrap().pop().unwrap();
-    assert!(
-        line.text
-            .starts_with("The quota for this period is used up")
-    );
-    // The user's message is kept.
+    e.agent.send(ch, "again", None).await.unwrap();
+    assert_eq!(e.fake.bodies().len(), 2);
     assert!(
         e.agent
             .history(ch, None, 5)
             .unwrap()
             .iter()
-            .any(|m| m.text == "again")
+            .any(|m| m.text == "two")
     );
 }
 
@@ -3438,8 +3438,16 @@ async fn a_group_made_for_a_purpose_says_why_and_tells_every_member() {
 async fn a_found_person_is_told_why_when_the_user_takes_them() {
     let e = env(WireApi::Chat);
     let bo = direct(&e, "bo");
+    let ann = direct(&e, "ann");
+    let offer = |ch, author, topic: &str, who: &str| {
+        e.agent.with_world(|w| {
+        let actions = json!([{"tool": "find_people", "topic": topic, "persons": [{"id": who, "name": who}]}]);
+        world::message::append(w, ch, &author, "Try here", Some(&actions), None, T0).unwrap()
+    })
+    };
+    let source = offer(ann, Actor::Person(p("ann")), "forge blade steel", "bo");
     e.agent
-        .found_opening(bo, Some(&p("ann")), "forge blade steel")
+        .found_opening(bo, source, Some(&p("ann")), "forge blade steel")
         .await
         .unwrap();
     // No model call; the line is in the person's log and shown as a service line.
@@ -3457,13 +3465,15 @@ async fn a_found_person_is_told_why_when_the_user_takes_them() {
     assert!(log_bytes(&e.agent, bo).contains("forge blade steel"));
     // Taking the same person again does not repeat it.
     e.agent
-        .found_opening(bo, Some(&p("ann")), "forge blade steel")
+        .found_opening(bo, source, Some(&p("ann")), "forge blade steel")
         .await
         .unwrap();
     assert_eq!(e.agent.history(bo, None, 5).unwrap().len(), 1);
     // The host's own find offers say it was the host.
     let cy = direct(&e, "dee");
-    e.agent.found_opening(cy, None, "tea").await.unwrap();
+    let host = e.agent.with_world(|w| channel::host(w).unwrap());
+    let other = offer(host, Actor::Host, "tea", "dee");
+    e.agent.found_opening(cy, other, None, "tea").await.unwrap();
     assert!(
         e.agent.history(cy, None, 5).unwrap()[0]
             .text
@@ -3474,6 +3484,22 @@ async fn a_found_person_is_told_why_when_the_user_takes_them() {
     e.agent.send(bo, "tell me about steel", None).await.unwrap();
     let body = String::from_utf8(e.fake.bodies()[0].clone()).unwrap();
     assert!(body.contains("suggested you could help"), "{body}");
+    // Retracting the result removes only its introduction, including from the
+    // next model request. It cannot erase the conversation the user started.
+    e.agent.delete_message(ann, source).unwrap();
+    assert_eq!(e.agent.history(bo, None, 50).unwrap().len(), 2);
+    assert_eq!(e.agent.history(cy, None, 50).unwrap().len(), 1);
+    assert!(
+        e.agent
+            .found_opening(bo, source, Some(&p("ann")), "forge blade steel")
+            .await
+            .is_err()
+    );
+    e.fake.push([say("Of course.")]);
+    e.agent.send(bo, "again", None).await.unwrap();
+    let next = String::from_utf8(e.fake.bodies()[1].clone()).unwrap();
+    assert!(!next.contains("suggested you could help"), "{next}");
+    assert!(next.contains("Steel, then."), "{next}");
 }
 
 const FIND: &str = "\u{21d2} find:";
@@ -4263,7 +4289,7 @@ async fn a_say_line_for_no_group_of_hers_posts_nothing() {
 }
 
 fn diagnostics(e: &Env) -> String {
-    std::fs::read_to_string(e._dir.0.join("logs/sermo.log")).unwrap_or_default()
+    std::fs::read_to_string(e._dir.0.join("logs/events.jsonl")).unwrap_or_default()
 }
 
 #[tokio::test]
@@ -4282,8 +4308,8 @@ async fn an_idle_wrapup_that_fails_or_writes_nothing_leaves_a_line_and_stops_not
     ]);
     e.agent.tick(false).await.unwrap();
     let log = diagnostics(&e);
-    assert!(log.contains("what=wrapup failed channel="), "{log}");
-    assert!(log.contains("what=wrapup wrote nothing channel="), "{log}");
+    assert!(log.contains(r#""event":"failed""#), "{log}");
+    assert!(log.contains(r#""event":"wrapup_empty""#), "{log}");
     assert_eq!(e.fake.left(), 0);
 }
 
@@ -5235,5 +5261,150 @@ async fn wrapup_sees_the_proposed_owner_without_turning_a_refusal_into_a_plan() 
                 .with_world(|w| fact::review_plans(w, ch, &p("ann"), 8).unwrap())
                 .is_empty()
         );
+    }
+}
+
+#[tokio::test]
+async fn a_plan_purged_while_the_opening_is_in_flight_cannot_send_a_message_or_notify() {
+    let e = env(WireApi::Chat);
+    let ch = e.agent.open_direct(&p("ann")).unwrap();
+    let id = e.agent.with_world(|w| {
+        let new = NewFact::plan(
+            Actor::Person(p("ann")),
+            Audience::Participants(ch),
+            world::Owner::Both,
+            T0 - 60_000,
+            "Tea together at noon",
+        );
+        fact::write(w, &new, T0 - 3_600_000).unwrap().id()
+    });
+    e.sink.take();
+    let hold = Hold::new(2);
+    e.fake.hold(&hold);
+    e.fake.push([say("It is noon. Tea at the pier?")]);
+    let agent = e.agent.clone();
+    let task = tokio::spawn(async move { agent.on_event().await });
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while hold.seen() == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the opening never reached the fake endpoint");
+    e.agent.with_world(|w| {
+        fact::retract(w, id).unwrap();
+        fact::purge(w, id).unwrap();
+    });
+    hold.release();
+    assert!(task.await.unwrap().unwrap().is_none());
+    let events = e.sink.take();
+    assert!(!events.iter().any(|event| matches!(
+        event,
+        agent::Event::MessageAdded(_) | agent::Event::Notification(_)
+    )));
+    assert!(e.agent.history(ch, None, 10).unwrap().is_empty());
+    e.agent.with_world(|w| {
+        assert!(world::message::last(w, ch).unwrap().is_none());
+        assert!(world::seed::unread_visits(w).unwrap().is_empty());
+    });
+}
+
+fn arrange(when: &str) -> Reply {
+    call(
+        "follow_up",
+        json!({"action":"set", "text":"bring the blue notebook","due":when}),
+    )
+}
+
+#[tokio::test]
+async fn follow_ups_are_owned_once_and_changes_commit_with_the_reply() {
+    for wire in WIRES {
+        let e = env(wire);
+        let ch = direct(&e, "ann");
+        e.fake
+            .push([arrange("2099-01-01T10:00"), say("I will remind you.")]);
+        e.agent.send(ch, "Remind me at ten", None).await.unwrap();
+        let all = || e.agent.with_world(|db| fact::all(db, false).unwrap());
+        let original = all()[0].clone();
+        assert_eq!(original.author, Actor::Person(p("ann")));
+        assert_eq!(original.audience, Audience::Participants(ch));
+        assert_eq!(original.owner, Some(world::Owner::Person));
+        let id = original.id.0.to_string();
+        let other = direct(&e, "bo");
+        e.fake.push([
+            call("follow_up", json!({"action":"cancel","id":id})),
+            say("Not mine."),
+        ]);
+        e.agent.send(other, "Cancel that", None).await.unwrap();
+        assert_eq!(all(), [original]);
+        e.fake.push([
+            call("follow_up", json!({"action":"list"})),
+            call(
+                "follow_up",
+                json!({"action":"set","id":id,"due":"2099-01-01T15:00"}),
+            ),
+            say("At three instead."),
+        ]);
+        e.agent.send(ch, "Change it to three", None).await.unwrap();
+        let rows = all();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].outcome, Some(world::Outcome::Dropped));
+        assert_eq!(rows[1].text, "bring the blue notebook");
+        assert_eq!(rows[1].due.unwrap() - rows[0].due.unwrap(), 5 * 3_600_000);
+        let cancel = call(
+            "follow_up",
+            json!({"action":"cancel","id":rows[1].id.0.to_string()}),
+        );
+        e.fake
+            .push([cancel.clone(), Reply::Rejected(400, "failed".into())]);
+        assert!(e.agent.send(ch, "Cancel it.", None).await.is_err());
+        assert_eq!(all(), rows, "failed response must not apply the tool");
+        e.fake.push([cancel, say("Cancelled.")]);
+        e.agent.send(ch, "Cancel it.", None).await.unwrap();
+        assert!(
+            all()
+                .iter()
+                .all(|r| r.outcome == Some(world::Outcome::Dropped))
+        );
+    }
+}
+
+#[tokio::test]
+async fn removing_the_question_or_regenerating_a_reply_retires_its_commitments() {
+    for host in [true, false] {
+        for replace in [true, false] {
+            let e = env(WireApi::Chat);
+            let ch = if host {
+                e.agent.with_world(|db| channel::host(db).unwrap())
+            } else {
+                direct(&e, "ann")
+            };
+            let op = if host {
+                call(
+                    "promise",
+                    json!({"person":"ann","text":"blue notebook","due":"2099-01-01T10:00"}),
+                )
+            } else {
+                arrange("2099-01-01T10:00")
+            };
+            e.fake.push([op, say("Agreed.")]);
+            let posted = e.agent.post(ch, "Tomorrow at ten", None).unwrap();
+            let source = posted.message();
+            e.agent.respond(posted).await.unwrap();
+            let reply = e
+                .agent
+                .with_world(|db| world::message::last(db, ch).unwrap().unwrap());
+            assert_eq!(world::commitments::links(&reply).len(), 1);
+            if replace {
+                e.fake.push([say("No time set.")]);
+                e.agent.regenerate(ch, reply.id).await.unwrap();
+            } else {
+                e.agent.delete_message(ch, source).unwrap();
+            }
+            e.agent.with_world(|db| {
+                assert!(fact::due_plans(db, i64::MAX).unwrap().is_empty());
+                assert!(fact::all(db, false).unwrap().is_empty());
+            });
+        }
     }
 }

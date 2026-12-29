@@ -12,6 +12,7 @@ repository.workspace = true
 unsafe_code = "forbid"
 
 [dependencies]
+fs2.workspace = true
 sha2.workspace = true
 serde.workspace = true
 api.workspace = true

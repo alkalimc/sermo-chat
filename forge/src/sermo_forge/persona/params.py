@@ -3,7 +3,7 @@
 Field names mirror the calibration register (`persona.prompt_tokens` is
 `Persona.prompt_tokens`). The defaults are the register's current values and this is the
 only place they are written; use sites take the struct as an argument. Overrides come
-from the `[persona]` table of an optional `params.toml`; missing keys keep their defaults.
+from the `[persona]` table of an optional `settings.toml`; missing keys keep their defaults.
 """
 
 from __future__ import annotations

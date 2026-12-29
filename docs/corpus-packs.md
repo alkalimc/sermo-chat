@@ -105,9 +105,9 @@ Return to the product root in a separate shell and test the resulting `.folio` w
 
 ```sh
 export SERMO_FOLIO=/path/to/sermo-artifacts/mywiki/mywiki.folio
-cargo run --locked --manifest-path engine/Cargo.toml --release -p sermo-cli -- inspect
-cargo run --locked --manifest-path engine/Cargo.toml --release -p sermo-cli -- search "query terms" --top-k 6
-cargo run --locked --manifest-path engine/Cargo.toml --release -p sermo-cli -- chat
+cargo run --locked --manifest-path engine/Cargo.toml --release -p sermo -- inspect
+cargo run --locked --manifest-path engine/Cargo.toml --release -p sermo -- search "query terms" --top-k 6
+cargo run --locked --manifest-path engine/Cargo.toml --release -p sermo -- chat
 ```
 
 ## 3. `Pack` fields overview
@@ -226,7 +226,7 @@ Each `ChunkTemplate(name, sources, max_chars=900, target=0, max_span=0, shape=""
 - `host.name`, `org.name`, `person.noun`, `person.noun_plural`
 - `user.title`, `user.you`, `pronoun.*`, `clock.in_world`
 
-The [generated wording list](development.md#generated-contracts) lives in `forge/src/sermo_forge/wording_keys.txt`. Its test reads `frontend/ui/src/i18n/en.ts`, `engine/crates/prompt/src/text.rs`, `engine/bins/sermo-cli/src/chat/text.rs`, `engine/crates/api/src/tools.rs` and the tool schema snapshot. Use the source templates to check English defaults and placeholders.
+The [generated wording list](development.md#generated-contracts) lives in `forge/src/sermo_forge/wording_keys.txt`. Its test reads `frontend/ui/src/i18n/en.ts`, `engine/crates/prompt/src/text.rs`, `engine/crates/sermo-terminal/src/chat/text.rs`, `engine/crates/api/src/tools.rs` and the tool schema snapshot. Use the source templates to check English defaults and placeholders.
 
 - Every UI template automatically resolves `{host}`, `{org}`, `{person}`, and `{people}`.
 - Every `harness.*` and `host.*` template resolves `{user}` and `{host}`.
@@ -358,7 +358,7 @@ def test_parse_article():
 
 A roster character becomes interactive once the `.folio` `prompts` table holds a `system` slot for them (plus optional `tone`, `capability`, and picked `lines` slots). Characters with fewer than `persona.min_own_units` (default `1`) voice/dialogue units are skipped so the generator never invents a voice from third-person prose alone.
 
-`./forge persona` calls the `persona` role in `$SERMO_HOME/endpoints.toml` (never falling back to `chat`), checks each reply against three gates (**meta leak**, **schema/token budget & user placeholder**, and **prescriptive capability/ignorance claims**), and caches raw replies in `<home>/<pack>/persona/raw/`. A full `forge build` recreates the prompt table. A subsequent `./forge persona` can restore matching cached entries and may make paid calls for missing or changed entries. Use `./forge persona --stale` to review changes offline.
+`./forge persona` calls the `persona` role in `$SERMO_HOME/settings.toml` (never falling back to `chat`), checks each reply against three gates (**meta leak**, **schema/token budget & user placeholder**, and **prescriptive capability/ignorance claims**), and caches raw replies in `<home>/<pack>/persona/raw/`. A full `forge build` recreates the prompt table. A subsequent `./forge persona` can restore matching cached entries and may make paid calls for missing or changed entries. Use `./forge persona --stale` to review changes offline.
 
 To customize prompts, section labels, gate lexicons (`meta_terms`, `meta_patterns`, `prescriptive_patterns`, `user_name_patterns`), unit filters (`title_kinds`, `line_drops`), or per-character `Correction` overrides, define `GENERATOR = Generator(...)` in `packs/<name>/persona.py` (`sermo_forge.persona.Generator`; prompt placeholders: `{name}`, `{forms}`, `{material}`, `{prompt_tokens}`, `{prompt_chars}`, `{capability_chars}`, `{tone_min}`, `{tone_max}`, `{user_rule}`, `{user_placeholder}`).
 

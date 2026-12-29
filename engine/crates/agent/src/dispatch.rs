@@ -24,7 +24,7 @@ use world::quota::CallKind;
 const LISTED_CHANNELS_MAX: usize = 12;
 
 /// Most reminders the host may have waiting at once.
-const PROMISES_MAX: usize = 20;
+const PROMISES_MAX: usize = world::commitments::MAX_PENDING;
 
 /// Most messages `recent` returns, and the most characters of them together.
 const RECENT_MESSAGES: u32 = 8;
@@ -199,6 +199,7 @@ impl Agent {
             SharedCall::Search(s) => Ok(Ok(self.search_results(turn, s, names)?)),
             SharedCall::GetChunk(g) => self.get_chunk(turn, g, names, seg),
             SharedCall::RequestJoin(r) => self.request_join(turn, &me, r, names),
+            SharedCall::FollowUp(p) => self.follow_up(turn, &me, p, names),
             SharedCall::AskHost(a) => self.ask_host(turn, &me, a, names),
             SharedCall::Wrapup(w) => {
                 if !turn.wrapup {
@@ -209,6 +210,115 @@ impl Agent {
                 Ok(Ok(self.say(names, "harness.done", &[])))
             }
         }
+    }
+
+    pub(crate) fn plan_brief(&self, p: &world::fact::Fact) -> serde_json::Value {
+        let at = self.now().at(p.due.unwrap_or_default());
+        let d = world::clock::in_world_date(at, self.corpus.year_offset);
+        let due = format!(
+            "{:04}-{:02}-{:02}T{}",
+            d.year,
+            d.month,
+            d.day,
+            world::clock::local_time(at)
+        );
+        serde_json::json!({"id":p.id.0.to_string(),"text":p.text,"due":due,"raised":p.delivered})
+    }
+
+    fn follow_up(
+        &self,
+        turn: &mut Turn,
+        me: &PersonId,
+        call: tools::FollowUp,
+        names: &Names,
+    ) -> Result<Outcome> {
+        use tools::FollowUpAction as Action;
+        use world::commitments::{self, Change};
+        let invalid = || self.refuse(names, "harness.error.unavailable", "follow_up");
+        // Neither forwarded material, a guest, nor a timer can arm a new timer.
+        if turn.question.is_none()
+            || !matches!(turn.shape, world::Shape::Direct | world::Shape::Group)
+        {
+            return Ok(Err(invalid()));
+        }
+        let owned = commitments::owned(&self.db(), turn.channel, me)?;
+        let now = self.now();
+        if call.action == Action::List {
+            let entries: Vec<_> = owned.iter().map(|p| self.plan_brief(p)).collect();
+            return Ok(Ok(serde_json::to_string(&entries)?));
+        }
+        let previous = match call.id.as_deref().map(str::trim).filter(|i| !i.is_empty()) {
+            Some(key) => {
+                let Some(old) = owned.iter().find(|f| f.id.0.to_string() == key) else {
+                    return Ok(Err(invalid()));
+                };
+                if turn
+                    .commitments
+                    .iter()
+                    .any(|op| op.previous().is_some_and(|f| f.id == old.id))
+                {
+                    return Ok(Err(invalid()));
+                }
+                Some(old.clone())
+            }
+            None => None,
+        };
+        if call.action != Action::Set {
+            let Some(previous) = previous else {
+                return Ok(Err(invalid()));
+            };
+            let outcome = if call.action == Action::Done {
+                world::Outcome::Done
+            } else {
+                world::Outcome::Dropped
+            };
+            turn.commitments.push(Change::End { previous, outcome });
+            return Ok(Ok(self.say(names, "harness.done", &[])));
+        }
+        let due = call.due.as_deref().unwrap_or_default().trim();
+        let Some(at) = world::clock::parse_due_in_world(due, now, self.corpus.year_offset) else {
+            return Ok(Err(self.refuse(names, "harness.error.due", due)));
+        };
+        if at <= now.ms {
+            return Ok(Err(self.refuse(names, "harness.error.due_past", due)));
+        }
+        let text = call
+            .text
+            .as_deref()
+            .or_else(|| previous.as_ref().map(|f| f.text.as_str()))
+            .unwrap_or_default()
+            .trim();
+        if fact::normalize(text).is_empty() || text.chars().count() > 500 {
+            return Ok(Err(invalid()));
+        }
+        let plan = NewFact::plan(
+            turn.speaker.clone(),
+            fact::channel_audience(turn.channel),
+            world::Owner::Person,
+            at,
+            text,
+        );
+        if previous.is_none() && owned.len() + turn.commitments.len() >= PROMISES_MAX {
+            return Ok(Err(self.refuse_with(
+                names,
+                "harness.error.promises_full",
+                &[("max", &PROMISES_MAX.to_string())],
+            )));
+        }
+        if let Some(duplicate) = fact::find_duplicate(&self.db(), &plan)?
+            && (!owned.iter().any(|p| p.id == duplicate.id) || previous.is_some())
+        {
+            return Ok(Err(invalid()));
+        }
+        if turn
+            .commitments
+            .iter()
+            .any(|op| matches!(op,Change::Set{plan:other,..} if other == &plan))
+        {
+            return Ok(Err(invalid()));
+        }
+        turn.commitments.push(Change::Set { previous, plan });
+        Ok(Ok(self.say(names, "harness.done", &[])))
     }
 
     /// One passage in full, with neighbours; the same for a person and for the host, and
@@ -618,7 +728,7 @@ impl Agent {
             let mut asked = Vec::new();
             for n in assemble::split_names(want) {
                 let Some(p) = self.person_named(&n, &roster)? else {
-                    self.diagnose(turn, "unknown member in a say line", group);
+                    self.diagnose(turn, crate::diag::Event::UnknownMember, None);
                     return Ok(());
                 };
                 if p != me && !asked.contains(&p) {
@@ -644,7 +754,7 @@ impl Agent {
         };
         match hit {
             Some(id) => turn.say = Some((id, words.chars().take(crate::flows::SAY_MAX).collect())),
-            None => self.diagnose(turn, "no group for a say line", group),
+            None => self.diagnose(turn, crate::diag::Event::MissingGroup, None),
         }
         Ok(())
     }
@@ -1039,7 +1149,7 @@ impl Agent {
         if at <= now.ms {
             return Ok(Err(self.refuse(names, "harness.error.due_past", due)));
         }
-        if fact::pending_promises(&self.db())? >= PROMISES_MAX {
+        if fact::pending_promises(&self.db())? + turn.commitments.len() >= PROMISES_MAX {
             let max = PROMISES_MAX.to_string();
             return Ok(Err(self.refuse_with(
                 names,
@@ -1071,10 +1181,22 @@ impl Agent {
         if fact::normalize(&new.text).is_empty() {
             return Ok(Err(self.refuse(names, "harness.error.refused", "empty")));
         }
-        let written = fact::write(&self.db(), &new, now.ms)?;
-        if let Some(refusal) = self.duplicate_receipt(written, names)? {
-            return Ok(Err(refusal));
+        let duplicate = fact::find_duplicate(&self.db(), &new)?;
+        if let Some(old) = duplicate
+            && !(turn.replacing.contains(&old.id) && fact::is_open(&old) && !old.delivered)
+        {
+            let duplicate = fact::Written::Duplicate {
+                existing: old.id,
+                retracted: old.retracted,
+            };
+            if let Some(refusal) = self.duplicate_receipt(duplicate, names)? {
+                return Ok(Err(refusal));
+            }
         }
+        turn.commitments.push(world::commitments::Change::Set {
+            previous: None,
+            plan: new.clone(),
+        });
         let said = match &person {
             Some(person) => {
                 let person_ref = view::person_ref(self.ix().folio(), person.as_str())?;
@@ -1091,11 +1213,6 @@ impl Agent {
             }
             None => self.say(names, "harness.promised.own", &[("due", due)]),
         };
-        if let fact::Written::New(id) = written {
-            self.changed(vec![api::events::WorldChange::Fact {
-                id: view::fact_id(id),
-            }]);
-        }
         Ok(Ok(said))
     }
 

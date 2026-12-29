@@ -73,6 +73,16 @@ pub fn connect_existing(path: &Path, key: Option<&str>) -> Result<Connection> {
     connect(path, key)
 }
 
+/// Revalidate an already open encrypted save. No creation or writable fallback.
+pub fn verify_key(path: &Path, password: &str) -> Result<()> {
+    if !is_encrypted(path) {
+        return Err(Error::Locked);
+    }
+    let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    prepare(conn, Some(password))?;
+    Ok(())
+}
+
 /// Open a file that must exist for reading only, and unlock it: nothing can be written
 /// through it. A file in write-ahead mode whose side files cannot be read this way is
 /// opened as [`connect_existing`] does, which still writes nothing for a read.

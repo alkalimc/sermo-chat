@@ -293,3 +293,17 @@ def test_noncooperating_edit_during_key_lookup_discards_key(engine_files):
 
     with pytest.raises(EndpointsError, match="changed"):
         persona_target(endpoints, lookup)
+
+
+def test_role_specific_billing_from_the_desktop_is_readable():
+    model = Endpoints.from_toml("""
+[[profile]]
+name = "qa"
+base_url = "https://invalid.example"
+wire_api = "chat"
+[[profile.model]]
+id = "gemini-4-hydrogen"
+chat_billing = "request"
+host_billing = "token"
+""").profiles[0].models[0]
+    assert (model.chat_billing, model.host_billing) == ("request", "token")

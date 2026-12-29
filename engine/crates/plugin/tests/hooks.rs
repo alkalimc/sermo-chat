@@ -430,7 +430,7 @@ description = "Choose a cue."
     std::fs::write(&file, manifest).unwrap();
     let h = Host::new(dir.clone(), None, "1.3.0");
     h.set_enabled("probe", true).unwrap();
-    let switches = || std::fs::read(dir.join("enabled.toml")).unwrap();
+    let switches = || std::fs::read(dir.join("settings.toml")).unwrap();
     let original = switches();
     let mut toy = Fixture.pack().clone();
     let missing = toy.clone();

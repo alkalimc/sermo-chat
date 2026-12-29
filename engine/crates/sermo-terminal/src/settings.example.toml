@@ -1,0 +1,88 @@
+# Sermo · settings.toml
+# 退出客户端后编辑，保存后运行 config --check。去掉行首 # 即可启用。
+# 身份、头像、置顶、安静时段和强度随存档。密钥与代理密码只放系统钥匙串。
+# 根设置写在第一个 [分组] 之前。
+# language = "corpus"   # corpus 跟随语料，en 英语
+# theme = "system"      # system / light / dark，TUI 和桌面共用
+# notification_preview = true  # 关闭时隐藏通知中的头像、姓名和正文
+# unread_badge = true          # 托盘未读数
+# run_in_background = true     # 关闭窗口后继续运行
+# spellcheck = true            # 输入框的系统拼写检查
+# send_key = "enter"    # enter 回车，mod 组合键
+# diagnostics = true
+# update_check = false
+
+# [appearance]
+# size = "regular"      # small / regular / large
+# reduce = false
+# compact = false
+# hidePreview = false
+# wide = false
+# lightPreset = "classic"    # classic / day
+# darkPreset = "night"       # tinted / night
+# accent = "teal"            # teal / blue / green / rose / amber / violet / red / slate / gold
+# dayAccent = "blue"         # classicAccent、dayAccent、tintedAccent、nightAccent 可单独设置
+# largeEmoji = true
+# doubleClickReply = true
+# quickReply = true
+
+# [shortcuts]           # Mod 对应 macOS Command 或 Windows Ctrl
+# search = "Mod+K"
+# find = "Mod+F"
+# settings = "Mod+,"
+# first = "Mod+Alt+Home"
+# last = "Mod+Alt+End"
+# page_prev = "Mod+PageUp"
+# page_next = "Mod+PageDown"
+# prev = "Alt+ArrowUp"
+# next = "Alt+ArrowDown"
+# unread = "Alt+Shift+ArrowDown"
+# previous_reply = "Mod+ArrowUp"
+# next_reply = "Mod+ArrowDown"
+# menu = "Shift+F10"
+# favorites = "Mod+0"
+# pin1 = "Mod+1"
+# pin2 = "Mod+2"
+# pin3 = "Mod+3"
+# pin4 = "Mod+4"
+# pin5 = "Mod+5"
+# pin6 = "Mod+6"
+# pin7 = "Mod+7"
+# pin8 = "Mod+8"
+
+# [shot]
+# theme = "system"           # system 跟随聊天主题，也可选 classic / day / tinted / night
+# dates = false
+# sender = true
+# background = true
+# colorful = true            # 按发送者为引用着色
+
+# [network]
+# mode = "system"       # direct / system / manual
+# proxy = "http://127.0.0.1:7890"
+# no_proxy = "localhost"
+# username = ""
+
+# [media]
+# cache_gb = 3.0
+
+# 端点可重复。名称与本机钥匙串中的名称对应。
+# [[profile]]
+# name = "example"
+# base_url = "https://example.invalid/v1"
+# wire_api = "/v1/chat/completions"
+# [[profile.model]]
+# id = "gemini-4-hydrogen"
+# context_window = 90000
+# chat_billing = "request"
+# host_billing = "token"
+# native_tools = true
+
+# [roles]
+# chat = { profile = "example", model = "gemini-4-hydrogen" }
+# host = { profile = "example", model = "gemini-4-hydrogen" }
+# persona = { profile = "example", model = "gemini-4-hydrogen" }
+
+# 模组授权仅授予已经检查过的本机模组。建议通过 /plugins 授权。
+# [plugins.grants]
+# example = ["hook:message"]

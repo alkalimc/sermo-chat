@@ -1,8 +1,7 @@
-//! Quota: one rolling hour of calls over the usage meter, and its three bands. A call is
-//! the unit every endpoint shares: a request-billed call counts 1, a token-billed call its
-//! points over `quota.call_points`. The agent records every call's usage; this module only
-//! keeps the books and decides. The tier without a window has no bands at all.
+//! Local intensity has independent operator and host windows. Count request
+//! rows once, token rows by raw token volume and never use provider prices.
 
+use crate::clock::Now;
 use rusqlite::Connection;
 
 use crate::params::{Cost, Quota};
@@ -148,7 +147,7 @@ pub enum Band {
     Open,
     /// Unprompted speech and interjections are off; user-initiated calls proceed.
     Quiet,
-    /// No new calls until the release time.
+    /// Automatic activity pauses. Manual conversations remain available.
     Exhausted,
 }
 
@@ -180,7 +179,7 @@ pub struct Status {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CallKind {
     /// Anything the user started: a turn, a request and its steps, the host answering,
-    /// the wrap-up of a conversation. Never blocked before the window is used up.
+    /// the wrap-up of a conversation. Always allowed by local intensity settings.
     UserInitiated,
     /// A person speaking first with a seed (a due commitment included).
     Opening,
@@ -195,7 +194,7 @@ pub enum Decision {
     Allow,
     /// Blocked by the quiet band: unprompted speech is off.
     Quiet,
-    /// Blocked until `release_at`; the host explains with the pack's fixed line.
+    /// Automatic activity is paused until `release_at`.
     Exhausted {
         release_at: Option<i64>,
     },
@@ -217,23 +216,22 @@ fn band_of(u: f64, quota: &Quota) -> Band {
     }
 }
 
-/// What a meter row counts for in the window: one for a request-billed call, else its
-/// points over `quota.call_points`. A SQL fragment over `meter`; `?3` is `call_points`.
-const CALLS: &str = "CASE WHEN requests > 0 THEN 1.0 ELSE points / ?3 END";
-
-/// The `call_points` divisor, kept off zero so a bad value cannot make a free call.
-fn call_points(quota: &Quota) -> f64 {
-    quota.call_points.max(1.0)
-}
-
-/// `(at, calls)` of the meter rows in `(now - WINDOW_MS, now]`, oldest first.
-fn rows(conn: &Connection, now: i64, quota: &Quota) -> Result<Vec<(i64, f64)>> {
-    let mut stmt = conn.prepare(&format!(
-        "SELECT at, {CALLS} AS n FROM meter WHERE at > ?1 AND at <= ?2 AND n > 0 ORDER BY at"
-    ))?;
-    let rows = stmt.query_map((now - WINDOW_MS, now, call_points(quota)), |r| {
-        Ok((r.get(0)?, r.get(1)?))
-    })?;
+/// Sum in raw token units before dividing once. A missing payload counts as one request.
+fn rows(conn: &Connection, now: Now, quota: &Quota, host: bool) -> Result<Vec<(i64, f64)>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT at, sum(CASE WHEN requests > 0 OR (uncached=0 AND cached=0 AND output=0)
+             THEN ?3 ELSE 1.0*uncached + cached + output END) FROM meter
+             WHERE at > ?1 AND at <= ?2 AND (shape='host')=?4 GROUP BY at ORDER BY at",
+    )?;
+    let rows = stmt.query_map(
+        (
+            (now.ms - WINDOW_MS).max(now.usage_boundary(0) - 1),
+            now.ms,
+            quota.call_points.max(1.),
+            host,
+        ),
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
@@ -253,7 +251,16 @@ fn release(rows: &[(i64, f64)], target: f64) -> Option<i64> {
     rows.last().map(|r| r.0 + WINDOW_MS)
 }
 
-pub fn status(conn: &Connection, tier: Tier, now: i64, quota: &Quota) -> Result<Status> {
+pub fn status(conn: &Connection, tier: Tier, now: impl Into<Now>, quota: &Quota) -> Result<Status> {
+    status_for(conn, tier, now, quota, false)
+}
+pub fn status_for(
+    conn: &Connection,
+    tier: Tier,
+    now: impl Into<Now>,
+    quota: &Quota,
+    host: bool,
+) -> Result<Status> {
     let Some(limit) = quota.window_1h.get(tier) else {
         return Ok(Status {
             tier,
@@ -263,8 +270,10 @@ pub fn status(conn: &Connection, tier: Tier, now: i64, quota: &Quota) -> Result<
             release_at: None,
         });
     };
-    let rows = rows(conn, now, quota)?;
-    let calls: f64 = rows.iter().map(|r| r.1).sum();
+    let now = now.into();
+    let rows = rows(conn, now, quota, host)?;
+    let unit = quota.call_points.max(1.);
+    let calls = rows.iter().map(|r| r.1).sum::<f64>() / unit;
     let used = if limit > 0.0 {
         calls / limit
     } else {
@@ -274,9 +283,11 @@ pub fn status(conn: &Connection, tier: Tier, now: i64, quota: &Quota) -> Result<
     let target = match band {
         Band::Open => None,
         Band::Quiet => Some(limit * quota.quiet_at),
-        Band::Exhausted => Some(limit),
+        Band::Exhausted => Some(limit * quota.quiet_at.min(1.0)),
     };
-    let release_at = target.and_then(|t| release(&rows, t));
+    let release_at = target
+        .and_then(|t| release(&rows, t * unit))
+        .map(|ms| ms.min(now.usage_boundary(1)));
     Ok(Status {
         tier,
         band,
@@ -296,42 +307,101 @@ pub fn can_call(
     conn: &Connection,
     tier: Tier,
     kind: CallKind,
-    now: i64,
+    now: impl Into<Now>,
     quota: &Quota,
 ) -> Result<Decision> {
-    Ok(decide(&status(conn, tier, now, quota)?, kind))
+    Ok(decide(
+        &status_for(conn, tier, now, quota, kind == CallKind::HostLine)?,
+        kind,
+    ))
 }
 
 pub fn decide(status: &Status, kind: CallKind) -> Decision {
     match (status.band, kind) {
+        (_, CallKind::UserInitiated) => Decision::Allow,
         (Band::Exhausted, _) => Decision::Exhausted {
             release_at: status.release_at,
         },
-        (Band::Quiet, CallKind::UserInitiated) => Decision::Allow,
         (Band::Quiet, _) => Decision::Quiet,
         (Band::Open, _) => Decision::Allow,
     }
 }
 
 /// Calls per shape in the window ending at `now`, for the spending breakdown.
-pub fn spent_by_shape(conn: &Connection, now: i64, quota: &Quota) -> Result<Vec<(Shape, f64)>> {
-    let mut stmt = conn.prepare(&format!(
-        "SELECT shape, sum({CALLS}) FROM meter WHERE at > ?1 AND at <= ?2 GROUP BY shape ORDER BY shape"
-    ))?;
-    let rows = stmt.query_map((now - WINDOW_MS, now, call_points(quota)), |r| {
-        Ok((r.get(0)?, r.get(1)?))
-    })?;
+pub fn spent_by_shape(
+    conn: &Connection,
+    now: impl Into<Now>,
+    _quota: &Quota,
+) -> Result<Vec<(Shape, f64)>> {
+    let now = now.into();
+    let mut stmt = conn.prepare_cached(
+        "SELECT shape, count(*) FROM meter WHERE at > ?1 AND at <= ?2 GROUP BY shape ORDER BY shape"
+    )?;
+    let rows = stmt.query_map(
+        ((now.ms - WINDOW_MS).max(now.usage_boundary(0) - 1), now.ms),
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
 /// Metered totals of one call shape over a span.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct ShapeTotals {
+    pub unreported: u64,
     pub calls: u64,
     pub uncached: u64,
     pub cached: u64,
     pub output: u64,
     pub points: f64,
+}
+
+fn totals(r: &rusqlite::Row<'_>) -> rusqlite::Result<ShapeTotals> {
+    let n = |i: usize| r.get::<_, i64>(i).map(|v| v.max(0) as u64);
+    Ok(ShapeTotals {
+        calls: n(1)?,
+        uncached: n(2)?,
+        cached: n(3)?,
+        output: n(4)?,
+        points: r.get(5)?,
+        unreported: n(6)?,
+    })
+}
+
+const TOTALS: &str = "shape, count(*), sum(uncached), sum(cached), sum(output), sum(points),
+                sum(uncached = 0 AND cached = 0 AND output = 0)";
+
+pub struct UsageRow {
+    pub per_request: bool,
+    pub shape: Shape,
+    pub channel: Option<ChannelId>,
+    pub model: String,
+    pub totals: ShapeTotals,
+}
+
+/// Local analysis only. The meter has no conversation text.
+pub fn usage_rows(conn: &Connection, start: i64, end: i64) -> Result<Vec<UsageRow>> {
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT {TOTALS}, channel, model, requests > 0 FROM meter
+        WHERE at >= ?1 AND at < ?2 GROUP BY shape, channel, model, requests > 0"
+    ))?;
+    let rows = stmt.query_map((start, end), |r| {
+        Ok(UsageRow {
+            shape: r.get(0)?,
+            channel: r.get(7)?,
+            model: r.get(8)?,
+            per_request: r.get(9)?,
+            totals: totals(r)?,
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+pub fn earlier_usage(conn: &Connection, start: i64) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM meter WHERE at < ?1)",
+        [start],
+        |r| r.get(0),
+    )?)
 }
 
 /// Totals per shape over `(since, until]`, in shape order.
@@ -340,23 +410,10 @@ pub fn totals_by_shape(
     since: i64,
     until: i64,
 ) -> Result<Vec<(Shape, ShapeTotals)>> {
-    let mut stmt = conn.prepare(
-        "SELECT shape, count(*), sum(uncached), sum(cached), sum(output), sum(points)
-         FROM meter WHERE at > ?1 AND at <= ?2 GROUP BY shape ORDER BY shape",
-    )?;
-    let rows = stmt.query_map((since, until), |r| {
-        let n = |i: usize| r.get::<_, i64>(i).map(|v| v.max(0) as u64);
-        Ok((
-            r.get::<_, Shape>(0)?,
-            ShapeTotals {
-                calls: n(1)?,
-                uncached: n(2)?,
-                cached: n(3)?,
-                output: n(4)?,
-                points: r.get(5)?,
-            },
-        ))
-    })?;
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT {TOTALS} FROM meter WHERE at > ?1 AND at <= ?2 GROUP BY shape ORDER BY shape"
+    ))?;
+    let rows = stmt.query_map((since, until), |r| Ok((r.get::<_, Shape>(0)?, totals(r)?)))?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
@@ -462,7 +519,10 @@ mod tests {
 
     /// Middle tier at 10 calls an hour.
     fn few() -> Quota {
-        let mut q = Quota::default();
+        let mut q = Quota {
+            quiet_at: 0.8,
+            ..Default::default()
+        };
         q.window_1h.middle = 10.0;
         q
     }
@@ -496,7 +556,7 @@ mod tests {
     }
 
     #[test]
-    fn a_token_call_of_call_points_counts_as_one() {
+    fn token_volume_is_calibrated_without_prices() {
         let w = world();
         let q = few();
         spend(&w, T0, call_pts(&q));
@@ -548,12 +608,178 @@ mod tests {
         assert_eq!(st.band, Band::Exhausted);
         assert_eq!(
             st.release_at,
-            Some(T0 + HOUR),
-            "the first row leaves, 9 < 10"
+            Some(T0 + HOUR + 2000),
+            "automatic activity resumes below the quiet threshold"
         );
-        assert!(!decide(&st, CallKind::UserInitiated).allowed());
+        assert!(decide(&st, CallKind::UserInitiated).allowed());
+        assert!(!decide(&st, CallKind::Opening).allowed());
         assert_eq!(s(T0 + HOUR).band, Band::Quiet, "9 left, 9 >= 8");
         assert_eq!(s(T0 + HOUR + 9000).band, Band::Open);
+    }
+
+    #[test]
+    fn missing_usage_counts_as_one_call_but_never_fabricates_tokens() {
+        let w = crate::World::in_memory().unwrap();
+        record_call(
+            &w,
+            100,
+            Shape::Host,
+            None,
+            "m",
+            Usage::default(),
+            Charge::Points(0.0),
+        )
+        .unwrap();
+        let rows = totals_by_shape(&w, 99, 100).unwrap();
+        assert_eq!(rows[0].1.unreported, 1);
+        assert_eq!(rows[0].1.uncached, 0);
+        assert_eq!(
+            spent_by_shape(&w, 100, &Quota::default()).unwrap()[0].1,
+            1.0
+        );
+    }
+
+    #[test]
+    fn standard_intensities_pause_only_automatic_activity_at_the_rph_limit() {
+        for (tier, limit) in [(Tier::Low, 20), (Tier::Middle, 40), (Tier::High, 80)] {
+            let w = world();
+            let q = Quota::default();
+            for _ in 0..limit - 1 {
+                request(&w, T0);
+            }
+            assert_eq!(status(&w, tier, T0, &q).unwrap().band, Band::Open);
+            request(&w, T0);
+            let at_limit = status(&w, tier, T0, &q).unwrap();
+            assert_eq!(at_limit.band, Band::Exhausted);
+            assert!(!decide(&at_limit, CallKind::Opening).allowed());
+            assert!(decide(&at_limit, CallKind::UserInitiated).allowed());
+            assert_eq!(status(&w, tier, T0 + HOUR, &q).unwrap().band, Band::Open);
+        }
+    }
+    #[test]
+    fn host_and_chat_budgets_are_independent_even_on_the_same_model() {
+        let w = world();
+        let q = Quota::default();
+        let tokens = Usage {
+            uncached: 100_000,
+            cached: 100_000,
+            output: 40_000,
+        };
+        record_call(
+            &w,
+            T0,
+            Shape::Direct,
+            None,
+            "shared",
+            tokens,
+            Charge::Request,
+        )
+        .unwrap();
+        record_call(
+            &w,
+            T0,
+            Shape::Host,
+            None,
+            "shared",
+            tokens,
+            Charge::Points(0.001),
+        )
+        .unwrap();
+        let chat = status(&w, Tier::High, T0, &q).unwrap();
+        assert_eq!(chat.window.unwrap().calls, 1.);
+        let host = status_for(&w, Tier::High, T0, &q, true).unwrap();
+        assert_eq!(host.band, Band::Exhausted);
+        assert!(
+            can_call(&w, Tier::High, CallKind::Opening, T0, &q)
+                .unwrap()
+                .allowed()
+        );
+        assert!(
+            !can_call(&w, Tier::High, CallKind::HostLine, T0, &q)
+                .unwrap()
+                .allowed()
+        );
+    }
+
+    #[test]
+    fn exact_token_limit_and_mixed_billing_on_the_same_model() {
+        let w = world();
+        let q = Quota::default();
+        for at in 1..=15 {
+            record_call(
+                &w,
+                at,
+                Shape::Host,
+                None,
+                "m",
+                Usage {
+                    uncached: 4000,
+                    ..Default::default()
+                },
+                Charge::Points(4000.),
+            )
+            .unwrap();
+        }
+        let st = status_for(&w, Tier::Low, 15, &q, true).unwrap();
+        assert_eq!(st.band, Band::Exhausted);
+        assert_eq!(st.release_at, Some(1 + WINDOW_MS));
+        assert_eq!(st.u, 1.);
+        record_call(
+            &w,
+            16,
+            Shape::Host,
+            None,
+            "m",
+            Usage::default(),
+            Charge::Request,
+        )
+        .unwrap();
+        let rows = usage_rows(&w, 0, 17).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows.iter().find(|r| r.per_request).unwrap().totals.calls, 1);
+        assert_eq!(
+            rows.iter().find(|r| !r.per_request).unwrap().totals.calls,
+            15
+        );
+    }
+
+    #[test]
+    fn both_roles_release_at_four_at_the_local_offset() {
+        for offset in [-420, 330, 480] {
+            let reset = Now::new(100 * crate::clock::DAY_MS, offset).usage_boundary(0);
+            let now = Now::new(reset - 1, offset);
+            let w = world();
+            let mut q = Quota::default();
+            q.window_1h.high = 1.;
+            request(&w, now.ms);
+            record_call(
+                &w,
+                now.ms,
+                Shape::Host,
+                None,
+                "m",
+                Usage::default(),
+                Charge::Request,
+            )
+            .unwrap();
+            for host in [true, false] {
+                assert_eq!(
+                    status_for(&w, Tier::High, now, &q, host)
+                        .unwrap()
+                        .release_at,
+                    Some(reset)
+                );
+                assert_eq!(
+                    status_for(&w, Tier::High, now.at(reset), &q, host)
+                        .unwrap()
+                        .u,
+                    0.
+                );
+            }
+            assert!(spent_by_shape(&w, now.at(reset), &q).unwrap().is_empty());
+            assert_ne!(now.usage_date(), now.at(reset).usage_date());
+            assert_eq!(now.at(reset).local_minute(), 240);
+        }
     }
 
     #[test]
@@ -591,10 +817,7 @@ mod tests {
         spend(&w, T0, 3000);
         request(&w, T0);
         let by = spent_by_shape(&w, T0, &q).unwrap();
-        assert_eq!(
-            by,
-            vec![(Shape::Direct, 2.0), (Shape::Wrapup, 17.5 / 3000.0)]
-        );
+        assert_eq!(by, vec![(Shape::Direct, 2.0), (Shape::Wrapup, 1.0)]);
         assert_eq!(cache_hit(&w, T0, WINDOW_MS).unwrap(), Some(30.0 / 3040.0));
         assert_eq!(cache_hit(&w, T0 - DAY, WINDOW_MS).unwrap(), None);
     }

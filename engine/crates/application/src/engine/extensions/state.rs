@@ -23,7 +23,7 @@ impl Engine {
             "save" => {
                 let version = p.state_version.ok_or("permission")?;
                 let w = self.w();
-                data::without_wait(&w, || {
+                data::for_callback(&w, || {
                     if write {
                         let Some(expected) = args.get("expected") else {
                             return Err(world::Error::Invalid("expected".into()));
@@ -42,7 +42,13 @@ impl Engine {
                     }
                     Ok(record)
                 })
-                .map_err(|_| "conflict")
+                .map_err(|e| {
+                    if data::is_busy(&e) {
+                        "busy"
+                    } else {
+                        "conflict"
+                    }
+                })
             }
             "session" => {
                 let mut run = self.extensions.run();

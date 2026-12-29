@@ -220,7 +220,7 @@ wheels = [
 
 [[package]]
 name = "sermo-forge"
-version = "1.2.0"
+version = "1.7.1"
 source = { editable = "." }
 dependencies = [
     { name = "anthropic" },

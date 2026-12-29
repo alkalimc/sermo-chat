@@ -1,4 +1,4 @@
-"""`$SERMO_HOME/endpoints.toml`, read the same way the engine reads it.
+"""`$SERMO_HOME/settings.toml`, read the same way the engine reads it.
 
 The engine's serde types are the contract; these dataclasses mirror them field for field
 (unknown keys rejected, duplicate profiles rejected, roles must name a defined profile).
@@ -63,7 +63,10 @@ def sermo_home() -> Path:
 
 
 def default_path() -> Path:
-    return sermo_home() / "endpoints.toml"
+    root = sermo_home()
+    settings = root / "settings.toml"
+    old = root / "endpoints.toml"
+    return old if old.is_file() and not settings.exists() else settings
 
 
 @dataclass(frozen=True)
@@ -79,6 +82,8 @@ class Model:
     price_out: float | None = None
     #: "token" (default) or "request": a flat fee per call whatever its size.
     billing: str | None = None
+    chat_billing: str | None = None
+    host_billing: str | None = None
     #: False: the endpoint emulates function calling (the engine reads it; forge ignores it).
     native_tools: bool | None = None
     vision: bool | None = None
@@ -113,8 +118,9 @@ class Model:
             )
         ):
             raise EndpointsError("endpoints file: invalid model price or price ratio")
-        if self.billing is not None and self.billing not in BILLINGS:
-            raise EndpointsError("endpoints file: `billing` must be token or request")
+        for name in ("billing", "chat_billing", "host_billing"):
+            if getattr(self, name) is not None and getattr(self, name) not in BILLINGS:
+                raise EndpointsError(f"endpoints file: `{name}` must be token or request")
 
 
 @dataclass(frozen=True)
@@ -169,7 +175,6 @@ class Role:
 class Roles:
     chat: Role
     host: Role | None = None
-    tts: Role | None = None
     persona: Role | None = None
 
 
@@ -191,7 +196,7 @@ class Endpoints:
             return
         if not isinstance(roles, Roles) or not isinstance(roles.chat, Role):
             raise EndpointsError("[roles] needs a chat role")
-        for name in ("chat", "host", "tts", "persona"):
+        for name in ("chat", "host", "persona"):
             role = getattr(roles, name)
             if role is not None and (not isinstance(role, Role) or role.profile not in seen):
                 raise EndpointsError(f"role `{name}` names a profile which is not defined")
@@ -207,22 +212,22 @@ class Endpoints:
         return model is not None and model.billing == "request"
 
     @classmethod
-    def from_toml(cls, text: str) -> Endpoints:
+    def from_toml(cls, text: str, *, shared: bool = False) -> Endpoints:
         try:
             raw = tomllib.loads(text)
         except tomllib.TOMLDecodeError as exc:
             raise EndpointsError(f"endpoints file: invalid TOML at line {exc.lineno}") from None
-        _only(raw, {"profile", "roles"}, "the file")
+        if not shared:
+            _only(raw, {"profile", "roles"}, "the file")
         profiles = tuple(_profile(p) for p in _array(raw, "profile"))
         roles = None
         if "roles" in raw:
             r = raw["roles"]
-            _only(r, {"chat", "host", "tts", "persona"}, "[roles]")
+            _only(r, {"chat", "host", "persona"}, "[roles]")
             if "chat" not in r:
                 raise EndpointsError("[roles] has no `chat` role")
             roles = Roles(chat=_role(r["chat"], "chat"),
                           host=_role(r["host"], "host") if "host" in r else None,
-                          tts=_role(r["tts"], "tts") if "tts" in r else None,
                           persona=_role(r["persona"], "persona") if "persona" in r else None)
         return cls(profiles=profiles, roles=roles)
 
@@ -232,12 +237,12 @@ class Endpoints:
         if not path.exists():
             raise EndpointsError(
                 f"no endpoints file at {path}",
-                "copy the maintainer's endpoints.toml there, or pass --endpoints PATH")
+                "configure model profiles there, or pass --endpoints PATH")
         try:
             text = path.read_text(encoding="utf-8")
         except (OSError, UnicodeError):
             raise EndpointsError(f"could not read endpoints file at {path}") from None
-        return replace(cls.from_toml(text), _source=path)
+        return replace(cls.from_toml(text, shared=path.name == "settings.toml"), _source=path)
 
 
 def _only(table: Any, allowed: set[str], where: str) -> None:

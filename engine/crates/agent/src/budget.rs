@@ -66,6 +66,7 @@ fn message_size(message: &Message) -> usize {
         bytes += match part {
             Part::Text(s) => s.len(),
             Part::Image { .. } => 3072,
+            Part::Document { .. } => 4096,
             Part::ToolCall {
                 id,
                 name,

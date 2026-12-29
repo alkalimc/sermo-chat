@@ -47,9 +47,18 @@ pub struct Pack(pub compatibility::VersionStamp);
 
 impl Pack {
     pub fn from_folio(path: &Path) -> anyhow::Result<Self> {
-        let folio = folio::Folio::open(path).with_context(|| format!("{}", path.display()))?;
-        compatibility::check_chat(folio.manifest())?;
-        Ok(Self(compatibility::running(Some(folio.manifest()))))
+        let folio =
+            folio::Folio::open_snapshot(path).with_context(|| format!("{}", path.display()))?;
+        let save_range = compatibility::check_chat(&folio)?;
+        // Match the chat reader's typed catalog pass. Research readers are free
+        // to ignore optional chat columns, but a bound save must be usable.
+        folio
+            .persons_with_facets()
+            .context("reading the chat catalog")?;
+        Ok(Self(compatibility::running(
+            Some(folio.manifest()),
+            save_range,
+        )))
     }
 }
 

@@ -1,0 +1,24 @@
+# AyuGram interaction review
+
+The macOS comparison covered AyuGram’s drawer, account editor, settings menus, chat appearance, advanced settings and the Shot preview for a selected public post. The [AyuGram Desktop source at b4ae06c](https://github.com/AyuGram/AyuGramDesktop/tree/b4ae06c3e4b9831027c863e5dbb0a70fe8b66404/Telegram/SourceFiles) supplemented floating Qt menus that were inaccessible to inspection. Sermo checks use Chromium and WebKit with synthetic conversations.
+
+| Area | Decision in Sermo |
+| --- | --- |
+| Reply, quote, text copy | Keep reply and jump to source. Copy text copies the entire message. Use keyboard copy for a selection. Remove the separate command to ask someone about a phrase. |
+| Edit, delete, send again | Keep resend with dependent-message handling and regenerate for the latest reply. No scheduled outgoing messages or rescheduling menu. |
+| Forward, select, Shot | Preserve selection scroll position and header height. Shot puts the portrait on the final bubble in each run, on the right for the user and the left for incoming messages. Preview, copy and save share one PNG. Keep controls stationary, preserve scroll on redraw and hide private details immediately. Offer reply colours only for selected quotes. |
+| Images, files, sources | Offer attachment actions by content and endpoint support. Keep source inspection. Speech, reactions, translations and remote message metadata need distinct product support. |
+| Conversation menu | Keep profile, search, selection, notifications, pinning, read state and archiving where applicable. Membership and deletion follow local save semantics. Public topics, bot administration and polls have no local target. |
+| Direct and assistant profiles | The title and panel button both toggle info. The conversation and the docked panel share one moving edge. Center the portrait and identity above Talk, Mute and Pin. Show shared groups and media only where they exist. Keep trust and plans on individual profiles. |
+| Group info | Use the same action strip with Add people, Mute and Pin. Keep rename and photo editing next to their targets. Search members inline. Close the member card to return to the same list and query. |
+| Shared content | Open photos, files and links inside the side panel. Select an item to locate the original message, including messages outside the initial history page. Load local photo thumbnails on demand. |
+| Chat controls | Four chat palettes with nine accents remembered separately for each, large standalone emoji, a hover reply button and double-click reply. A text selection keeps the native copy action. Enter sends by default. Chat settings can switch to Cmd or Ctrl with Enter. |
+| Left drawer | Profile, new group, people, saved messages, archived chats, settings, night mode and away state fit the local model. Calls, broadcast channels, server read receipts and ghost mode depend on Telegram services. |
+| Account, privacy and notifications | The identity row, account entry and overflow action open the same editor. Keep per-chat mute, notification routing and optional idle locking with the existing save password. Place the lock inside the empty search field. |
+| Appearance, chat and animation | Keep theme, text size, reduced motion and compact rows. Retain stable header and portrait positions across chat changes. Only the pin rotates. |
+| Folders and filters | Archive, search, pins and roster states cover the common local cases. Keep one roster comparator and exclude disabled members outside the roster. |
+| Advanced and downloads | Network settings, cache, spelling, tray icon, badge, background operation and an optional macOS quit warning. Attachments are selected explicitly. |
+| Language, scaling and power | Keep corpus and device language choices distinct. Respect platform scale and motion settings. Video acceleration, premium emoji and a call battery budget have no corresponding workload. |
+| AyuGram preferences | Adopt compact menus, capture and useful diagnostics. Reports can be inspected and disabled. Avoid enabling automatic uploads or reproducing account-specific modification switches. |
+| Help, premium, stars, gifts and business | Keep project diagnostics and help local. Exclude paid Telegram services. Use usage and intensity for local request control. |
+| Sermo-specific settings | Preload saves in settings and show the forms together with the list. Sort by last write descending, then natural name. Retain corpus selection, save management, endpoint and model roles, tool protocol, add-ons, usage, quiet hours and memory. An incoming follow-up belongs to a character and its save. |

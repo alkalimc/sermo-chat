@@ -269,9 +269,14 @@ pub fn write(conn: &Connection, new: &NewFact, now: i64) -> Result<Written> {
     }
     let (audience_kind, audience_ref) = new.audience.encode();
     conn.execute(
+        // SQLite can reuse the largest id after DELETE. A stale Restore or
+        // Purge command must never address a newly written memory.
         "INSERT INTO fact(author, audience_kind, audience_ref, kind, subject, owner,
-                          due, text, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                          due, text, created_at, id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9,
+            1 + max(coalesce((SELECT max(id) FROM fact), 0),
+                    coalesce((SELECT CAST(value AS INTEGER) FROM save_meta
+                              WHERE key = 'fact.purged_through'), 0)))",
         rusqlite::params![
             new.author,
             audience_kind,
@@ -313,6 +318,40 @@ pub fn retract(conn: &Connection, id: FactId) -> Result<()> {
     })
 }
 
+/// Permanently remove one retracted fact and its reminders. Retraction
+/// already reversed any trust change. Only the numeric id floor survives.
+pub fn purge(conn: &Connection, id: FactId) -> Result<()> {
+    crate::atomic(conn, |conn| {
+        let fact = get(conn, id)?;
+        if !fact.retracted {
+            return Err(Error::Invalid("only deleted memories can be purged".into()));
+        }
+        erase(conn, &fact)
+    })
+}
+
+/// Also used by rewind inside its own transaction. A rewind undoes a live
+/// hurt, but must not fire the retraction trigger on the retained log.
+pub(super) fn erase(conn: &Connection, fact: &Fact) -> Result<()> {
+    debug_assert!(!conn.is_autocommit());
+    if fact.kind == FactKind::Hurt && !fact.retracted {
+        trust::undo_hurt(conn, fact)?;
+    }
+    let id = fact.id;
+    conn.execute(
+        "DELETE FROM seed WHERE kind IN ('plan', 'memory') AND ref = ?1",
+        [id.0.to_string()],
+    )?;
+    conn.execute("DELETE FROM fact WHERE id = ?1", [id])?;
+    conn.execute(
+        "INSERT INTO save_meta(key, value) VALUES ('fact.purged_through', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value
+             WHERE CAST(save_meta.value AS INTEGER) < ?1",
+        [id],
+    )?;
+    Ok(())
+}
+
 /// Undo a delete. Restoring a hurt takes its trust again.
 pub fn restore(conn: &Connection, id: FactId) -> Result<()> {
     crate::atomic(conn, |conn| {
@@ -329,7 +368,8 @@ pub fn restore(conn: &Connection, id: FactId) -> Result<()> {
 }
 
 /// Edit = retract + a new fact by the user with the same kind, audience, subject, owner and
-/// due.
+/// due. A plan is an active trigger: editing its wording must keep the
+/// original speaker, lifecycle and links to the conversation.
 /// When the new text repeats an existing fact, that fact is returned (restored if it was
 /// deleted: the user wrote it again on purpose).
 pub fn edit(conn: &Connection, id: FactId, text: &str, now: i64) -> Result<FactId> {
@@ -346,6 +386,19 @@ pub fn edit(conn: &Connection, id: FactId, text: &str, now: i64) -> Result<FactI
         };
         if normalize(text).is_empty() {
             return Err(Error::Invalid("a memory needs some text".into()));
+        }
+        if old.kind == FactKind::Plan {
+            if let Some(existing) = find_duplicate(conn, &new)?
+                && existing.id != id
+            {
+                return Err(Error::Invalid("duplicate plan".into()));
+            }
+            if old.text != text {
+                conn.execute("UPDATE fact SET text = ?2 WHERE id = ?1", (id, text))?;
+                conn.execute("UPDATE channel SET context_epoch = context_epoch + 1, history_revision = history_revision + 1
+                    WHERE id IN (SELECT channel FROM fact_channels WHERE fact_id=?1)",[id])?;
+            }
+            return Ok(id);
         }
         retract(conn, id)?;
         match write(conn, &new, now)? {
@@ -504,6 +557,15 @@ pub fn channel_audience(channel: ChannelId) -> Audience {
     Audience::Participants(channel)
 }
 
+pub fn has_due_plan(conn: &Connection, now: i64) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM fact WHERE kind='plan' AND retracted=0
+        AND delivered=0 AND due<=?1)",
+        [now],
+        |r| r.get(0),
+    )?)
+}
+
 /// Plans due by `now` and not yet brought up.
 pub fn due_plans(conn: &Connection, now: i64) -> Result<Vec<Fact>> {
     query(
@@ -568,6 +630,24 @@ pub fn belongs_here(f: &Fact, channel: ChannelId, partner: Option<&PersonId>) ->
         Audience::Own(p) => Some(p) == partner,
         Audience::World => false,
     }
+}
+
+/// Narrow by author and audience in SQLite. A normal turn must not
+/// materialize every memory just to see whether it has an upcoming plan.
+pub(crate) fn authored_plans(
+    conn: &Connection,
+    author: &Actor,
+    ch: ChannelId,
+    partner: Option<&PersonId>,
+) -> Result<Vec<Fact>> {
+    let mut rows=query(conn,
+        "kind = 'plan' AND author = ?1 AND retracted = 0 AND (outcome IS NULL OR outcome = 'raised')
+        AND ((audience_kind = 'participants' AND audience_ref = ?2)
+        OR (audience_kind = 'self' AND audience_ref = ?3))",
+        (author,ch.0.to_string(),partner))?;
+    rows.retain(|f| belongs_here(f, ch, partner));
+    rows.sort_unstable_by_key(|f| (f.due, f.id));
+    Ok(rows)
 }
 
 /// Rank by deadline before limiting. Use the same selection for listing and
@@ -636,10 +716,18 @@ pub fn lapse_overdue(conn: &Connection, now: i64, grace_ms: i64) -> Result<Vec<F
         "kind = 'plan' AND retracted = 0 AND delivered = 0 AND due IS NOT NULL AND due <= ?1",
         [now.saturating_sub(grace_ms)],
     )?;
-    for f in &overdue {
-        close(conn, f.id, Outcome::Lapsed)?;
+    let mut expired = Vec::new();
+    for f in overdue {
+        if conn.execute(
+            "UPDATE fact SET delivered = 1, outcome = 'lapsed'
+            WHERE id = ?1 AND delivered = 0 AND retracted = 0 AND outcome IS NULL",
+            [f.id],
+        )? == 1
+        {
+            expired.push(f);
+        }
     }
-    Ok(overdue)
+    Ok(expired)
 }
 
 /// Plans raised and then left open more than `stay_ms` past their time lapse, so the
@@ -800,6 +888,37 @@ mod tests {
         restore(&w, first.id()).unwrap();
         assert!(!get(&w, first.id()).unwrap().retracted);
         assert!(write(&w, &note(aud, " . "), 5).is_err());
+    }
+
+    #[test]
+    fn purge_is_selective_and_does_not_reuse_ids_or_keep_duplicate_text() {
+        let w = world();
+        let first = write(&w, &note(Audience::World, "red"), 1).unwrap().id();
+        let blue = note(Audience::World, "blue");
+        let second = write(&w, &blue, 2).unwrap().id();
+        assert!(purge(&w, second).is_err());
+        for id in [first, second] {
+            retract(&w, id).unwrap();
+            for kind in ["memory", "plan", "words"] {
+                w.execute(
+                    "INSERT INTO seed(person, kind, ref, created_at) VALUES ('ann', ?1, ?2, 1)",
+                    (kind, id.0.to_string()),
+                )
+                .unwrap();
+            }
+        }
+        purge(&w, second).unwrap();
+        assert!(get(&w, first).unwrap().retracted);
+        assert!(restore(&w, second).is_err());
+        let seeds: i64 = w
+            .query_row("SELECT count(*) FROM seed", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(seeds, 4);
+        purge(&w, first).unwrap();
+        let fresh = write(&w, &blue, 3).unwrap();
+        assert!(matches!(fresh, Written::New(_)));
+        assert!(fresh.id().0 > second.0);
+        assert_eq!(counts(&w).unwrap(), (1, 0));
     }
 
     #[test]

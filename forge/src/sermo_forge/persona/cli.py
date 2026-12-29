@@ -46,7 +46,7 @@ def register(app: typer.Typer, *, resolve: Callable[[str, Path | None], tuple[Pa
                             "generator version as current (the host never). Only after "
                             "checking that what changed does not touch them.")] = None,
         endpoints: Annotated[Path | None, typer.Option(
-            "--endpoints", help="Endpoints file (default: $SERMO_HOME/endpoints.toml).")]
+            "--endpoints", help="Endpoints file (default: $SERMO_HOME/settings.toml).")]
             = None,
     ) -> None:
         """Network: generate personas with the `persona` endpoint role, gate them, and

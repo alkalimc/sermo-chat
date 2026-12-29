@@ -81,11 +81,34 @@ pub(crate) fn about_speaker(w: &Wording, text: &str) -> bool {
     cues(w, "harness.personal_followup").any(|cue| cue == text)
 }
 
+// Require the entire utterance to fit. A date or greeting followed by
+// a person, an event or another topic should still reach the index.
+fn check_in(w: &Wording, part: &str) -> bool {
+    fn consume<'a>(w: &Wording, key: &'static str, part: &'a str) -> &'a str {
+        cues(w, key)
+            .filter_map(|cue| part.strip_prefix(cue))
+            .min_by_key(|rest| rest.len())
+            .unwrap_or(part)
+            .trim_start()
+    }
+    let part = consume(w, "harness.checkin_subject", part);
+    let part = consume(w, "harness.checkin_time", part);
+    let part = consume(w, "harness.checkin_subject", part);
+    let part = consume(w, "harness.checkin_adverb", part);
+    cues(w, "harness.checkin_phrase").any(|cue| {
+        part.strip_prefix(cue).is_some_and(|end| {
+            end.is_empty() || cues(w, "harness.checkin_end").any(|cue| cue == end.trim())
+        })
+    })
+}
 pub(crate) fn intent(w: &Wording, text: &str) -> Intent {
     let text = trim(text).to_lowercase().replace('\u{2019}', "'");
     let exact = |key| cues(w, key).any(|cue| text == cue);
     let mentions = |key| cues(w, key).any(|cue| contains(&text, cue));
-    let smalltalk = |part: &str| cues(w, "harness.smalltalk").any(|cue| cue == trim(part));
+    let smalltalk = |part: &str| {
+        let part = trim(part);
+        cues(w, "harness.smalltalk").any(|cue| cue == part) || check_in(w, part)
+    };
     let greeting = text
         .split([',', '!', '?', '，', '！', '？', '。'])
         .filter(|part| !trim(part).is_empty())

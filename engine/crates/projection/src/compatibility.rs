@@ -2,22 +2,10 @@
 //! Schema migrations and file I/O stay with the owner of the database.
 use api::views::VersionChange;
 pub use api::views::VersionStamp;
-use semver::{Version, VersionReq};
+pub use releases::release;
 
-/// App releases and release tags use the same SemVer order. Build metadata
-/// does not affect precedence.
-pub fn release(text: &str) -> Option<Version> {
-    let text = text.trim();
-    let mut version = Version::parse(text.strip_prefix(['v', 'V']).unwrap_or(text)).ok()?;
-    version.build = semver::BuildMetadata::EMPTY;
-    Some(version)
-}
-
-fn matches(range: &str, release: Option<&str>) -> bool {
-    let Some(version) = release.and_then(|v| Version::parse(v.trim()).ok()) else {
-        return false;
-    };
-    range.len() <= 256 && VersionReq::parse(range).is_ok_and(|r| r.matches(&version))
+fn matches(range: &str, version: Option<&str>) -> bool {
+    version.is_some_and(|text| releases::accepts(range, text))
 }
 
 /// Files without a pack binding predate release ranges. Bind them on first use.
@@ -74,12 +62,12 @@ pub fn stamp_view(s: world::meta::Stamp) -> VersionStamp {
 }
 
 #[cfg(feature = "corpus")]
-pub fn running(manifest: Option<&folio::Manifest>) -> VersionStamp {
+pub fn running(manifest: Option<&folio::Manifest>, pack_range: Option<String>) -> VersionStamp {
     VersionStamp {
         app: Some(api::VERSION.to_owned()),
         pack: manifest.map(|m| m.pack.clone()),
         pack_version: manifest.map(|m| m.pack_version.trim().to_owned()),
-        pack_range: manifest.and_then(|m| m.chat_versions.saves.clone()),
+        pack_range,
         pack_fingerprint: manifest
             .map(|m| m.build_fingerprint.clone())
             .filter(|s| !s.is_empty()),
@@ -90,20 +78,48 @@ pub fn running(manifest: Option<&folio::Manifest>) -> VersionStamp {
 /// Search consumers never start a chat. Validate both the foreground corpus
 /// and the independently opened index used by the agent.
 #[cfg(feature = "corpus")]
-pub fn check_chat(m: &folio::Manifest) -> folio::Result<()> {
-    if let Some(req) = &m.chat_versions.app
+pub fn check_chat(folio: &folio::Folio) -> folio::Result<Option<String>> {
+    let m = folio.manifest();
+    let invalid = || folio::Error::UnmetRequirement {
+        requirement: "chat_versions".into(),
+    };
+    let raw = folio
+        .manifest_field::<std::collections::BTreeMap<String, String>>("chat_versions")
+        .map_err(|_| invalid())?;
+    if m.requires.iter().any(|r| r == "chat_versions") != raw.is_some()
+        || raw.as_ref().is_some_and(|map| {
+            map.is_empty()
+                || map.iter().any(|(k, v)| {
+                    !matches!(k.as_str(), "app" | "saves") || v.is_empty() || v.len() > 256
+                })
+        })
+    {
+        return Err(invalid());
+    }
+    folio
+        .conversation()
+        .map_err(|_| folio::Error::UnmetRequirement {
+            requirement: "conversation".into(),
+        })?;
+    folio
+        .check_prompt_slots()
+        .map_err(|_| folio::Error::UnmetRequirement {
+            requirement: "prompts".into(),
+        })?;
+    let mut fields = raw.unwrap_or_default();
+    if let Some(req) = fields.get("app")
         && !matches(req, Some(api::VERSION))
     {
         return Err(folio::Error::UnmetRequirement {
             requirement: format!("app {req} (running {})", api::VERSION),
         });
     }
-    if let Some(req) = &m.chat_versions.saves
+    if let Some(req) = fields.get("saves")
         && (m.pack.trim().is_empty() || !matches(req, Some(&m.pack_version)))
     {
         return Err(folio::Error::UnmetRequirement {
             requirement: format!("save releases {req} (pack {})", m.pack_version),
         });
     }
-    Ok(())
+    Ok(fields.remove("saves"))
 }

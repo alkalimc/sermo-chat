@@ -105,6 +105,8 @@ class Generator:
     #: declares a user-name placeholder (`{user_placeholder}` is replaced by it). Material
     #: and output keep the placeholder verbatim; only runtime assembly substitutes it.
     user_rule: str = ""
+    #: Ordered roster fields used to render the identity line locally.
+    identity_fields: tuple[str, ...] = ()
     #: Regular expressions for other names for the user in generated text (a made-up
     #: name, a title followed by something other than the placeholder).
     user_name_patterns: tuple[str, ...] = ()
@@ -129,9 +131,11 @@ class Generator:
     def schema(self, host: bool) -> dict[str, Any]:
         """JSON schema of one output, strict-mode compatible (every property required, no
         extras). Counts and lengths are the gates' job: not every endpoint enforces them."""
-        props: dict[str, Any] = {name: {"type": "string"} for name in self.fields(host)}
+        generated = [key for key in self.fields(host)
+                     if key != "capability_line" or not self.identity_fields]
+        props: dict[str, Any] = {name: {"type": "string"} for name in generated}
         props["tone_rules"] = {"type": "array", "items": {"type": "string"}}
-        return {"type": "object", "properties": props, "required": list(self.fields(host)),
+        return {"type": "object", "properties": props, "required": generated,
                 "additionalProperties": False}
 
     def user_line(self, placeholder: str) -> str:
@@ -146,7 +150,7 @@ class Generator:
         for part in (CODE_VERSION, self.system, self.user, self.host_system, self.host_user,
                      json.dumps(self.schema(True), sort_keys=True),
                      json.dumps(dict(self.labels), sort_keys=True, ensure_ascii=False),
-                     repr(self.title_kinds), repr(self.line_drops), self.user_rule,
+                     repr(self.title_kinds), repr(self.line_drops), self.user_rule, repr(self.identity_fields),
                      placeholder, repr(self.host),
                      model, reasoning or "", repr(params.prompt_values()),
                      str(params.material_tokens), str(params.story_tokens),

@@ -14,28 +14,37 @@ pub struct ChatRole {
 }
 
 impl ChatRole {
+    pub fn accepts_document(&self, mime: &str) -> bool {
+        match mime {
+            "application/pdf" => self.model.sees(),
+            "text/plain" => self.profile.wire_api != api::endpoints::WireApi::Chat,
+            _ => false,
+        }
+    }
+
     /// The chat role of an endpoints file. A model the profile does not list is known
     /// only by name: no forced tool, no window, default prices.
     pub fn resolve(endpoints: &Endpoints) -> Result<Self> {
-        Self::from_role(endpoints, &Self::roles(endpoints)?.chat)
+        Self::from_role(endpoints, &Self::roles(endpoints)?.chat, false)
     }
 
     /// The host role; the chat role where the file has none.
     pub fn resolve_host(endpoints: &Endpoints) -> Result<Self> {
         let roles = Self::roles(endpoints)?;
-        Self::from_role(endpoints, roles.host.as_ref().unwrap_or(&roles.chat))
+        Self::from_role(endpoints, roles.host.as_ref().unwrap_or(&roles.chat), true)
     }
 
     fn roles(endpoints: &Endpoints) -> Result<&api::endpoints::Roles> {
         endpoints.roles.as_ref().ok_or(Error::NoEndpoint)
     }
 
-    fn from_role(endpoints: &Endpoints, role: &api::endpoints::Role) -> Result<Self> {
+    fn from_role(endpoints: &Endpoints, role: &api::endpoints::Role, host: bool) -> Result<Self> {
         let profile = endpoints
             .profile(&role.profile)
             .ok_or(Error::NoEndpoint)?
             .clone();
-        let model = model::resolve(&profile, &role.model);
+        let mut model = model::resolve(&profile, &role.model);
+        model.billing = Some(model.billing_for(host));
         Ok(Self {
             profile,
             model,
@@ -89,6 +98,15 @@ mod tests {
         let r = ChatRole::resolve(&e).unwrap();
         assert_eq!(r.prices().unwrap().cached_input, 0.1);
         assert_eq!(r.cache_write_ratio(), Some(1.5));
+        assert!(r.per_request());
+        assert!(!ChatRole::resolve_host(&e).unwrap().per_request());
+        let mut overrides = e.clone();
+        let m = &mut overrides.profiles[0].models[0];
+        m.host_billing = Some(api::endpoints::Billing::Request);
+        m.chat_billing = Some(api::endpoints::Billing::Token);
+        let overrides = Endpoints::from_toml(&overrides.to_toml().unwrap()).unwrap();
+        assert!(ChatRole::resolve_host(&overrides).unwrap().per_request());
+        assert!(!ChatRole::resolve(&overrides).unwrap().per_request());
         let unlisted = Endpoints::from_toml(
             "[[profile]]\nname='p'\nbase_url='http://localhost'\nwire_api='chat'\n[roles]\nchat={profile='p', model='typed'}\n",
         )

@@ -1,9 +1,8 @@
-//! Channels, history, groups, the commands that start a model turn, and read-aloud.
+//! Channels, history, groups, the commands that start a model turn.
 
-use world::{channel, message, settings};
+use world::{channel, message};
 
-use super::{ActiveSave, Engine, io};
-use api::cites;
+use super::{ActiveSave, Engine};
 use api::error::{ApiError, ApiResult};
 use api::events::WorldChange;
 use api::types::*;
@@ -15,16 +14,6 @@ use projection::meta::{MessageMeta, actions};
 const HISTORY_MAX: u32 = 500;
 /// Most messages one search across the conversations returns.
 const SEARCH_MAX: u32 = 100;
-
-/// `text` as it is read aloud: scene lines (whole lines, as the screen sets them apart)
-/// and citation marks are not speech.
-fn spoken(text: &str, open: &str, close: &str) -> String {
-    let speech: Vec<&str> = text
-        .lines()
-        .filter(|l| cites::scene_inner(l, open, close).is_none())
-        .collect();
-    cites::strip(&speech.join("\n"))
-}
 
 impl Engine {
     /// Channels with something in them, and the host's own; a direct channel opened and
@@ -298,7 +287,12 @@ impl ActiveSave<'_> {
         let ch = self.open_direct_impl(person)?;
         self.ports
             .agent
-            .found_opened(ch.clone(), Self::proposer(&stored.author), topic)
+            .found_opened(
+                ch.clone(),
+                msg.clone(),
+                Self::proposer(&stored.author),
+                topic,
+            )
             .await?;
         Ok(ch)
     }
@@ -490,116 +484,21 @@ impl ActiveSave<'_> {
     pub(crate) fn delete_group_impl(&self, ch: &ChannelId) -> ApiResult<()> {
         let id = convert::world_channel(ch)?;
         let now = self.now().ms;
-        {
+        let affected = {
+            let _pause = self.ports.agent.pause()?;
             let w = self.w();
             if channel::get(&w, id).map_err(world_err)?.kind != world::ChannelKind::Group {
                 return Err(ApiError::Invalid {
                     field: "channel".into(),
                 });
             }
-            channel::delete_group(&w, id, now).map_err(world_err)?;
-        }
-        self.changed(vec![WorldChange::Channel { id: ch.clone() }]);
+            channel::delete_group_with_changes(&w, id, now).map_err(world_err)?
+        };
+        let mut changes = vec![WorldChange::Channel { id: ch.clone() }, WorldChange::Digest];
+        changes.extend(affected.into_iter().map(|id| WorldChange::Channel {
+            id: convert::channel_id(id),
+        }));
+        self.changed(changes);
         Ok(())
-    }
-}
-
-impl Engine {
-    // ---- read-aloud ----
-
-    fn tts_role(&self) -> ApiResult<Option<(api::endpoints::Profile, String)>> {
-        let endpoints = self.current_endpoints();
-        let Some(role) = endpoints.roles.clone().and_then(|r| r.tts) else {
-            return Ok(None);
-        };
-        let profile = endpoints
-            .profile(&role.profile)
-            .cloned()
-            .ok_or(ApiError::NotFound)?;
-        Ok(Some((profile, role.model)))
-    }
-
-    /// One message's speech, from the cache when it was synthesised before.
-    pub(crate) async fn tts_play_impl(&self, id: &MessageId) -> ApiResult<MediaFile> {
-        let _access = self.endpoint_reader()?;
-        let (profile, model) = self.tts_role()?.ok_or(ApiError::Invalid {
-            field: "tts".into(),
-        })?;
-        let (text, voice) = {
-            let w = self.w();
-            let m = message::get(&w, convert::world_message(id)?).map_err(world_err)?;
-            let voice = match m.author.person() {
-                Some(p) => settings::voice(&w, p).map_err(world_err)?,
-                None => None,
-            };
-            (m.text, voice)
-        };
-        let (open, close) = self.corpus.as_ref().map_or_else(
-            || (String::new(), String::new()),
-            |c| c.manifest.scene_marker.clone(),
-        );
-        let text = spoken(&text, &open, &close);
-        if text.trim().is_empty() {
-            return Err(ApiError::Invalid {
-                field: "message".into(),
-            });
-        }
-        let key = media::CacheKey::speech(&profile, &model, voice.as_deref(), &text);
-        let file = |p: std::path::PathBuf| MediaFile {
-            path: p.to_string_lossy().into_owned(),
-        };
-        if let Some(path) = self.media.get(&key) {
-            return Ok(file(path));
-        }
-        let speech = self
-            .ports
-            .llm
-            .speech(&profile, &model, voice.as_deref(), &text)
-            .await?;
-        let path = self
-            .media
-            .put(&key, &speech.ext, &speech.bytes)
-            .map_err(io)?;
-        Ok(file(path))
-    }
-
-    pub(crate) async fn tts_voices_impl(&self) -> ApiResult<Vec<String>> {
-        let _access = self.endpoint_reader()?;
-        match self.tts_role()? {
-            Some((profile, model)) => self.ports.llm.voices(&profile, &model).await,
-            None => Ok(Vec::new()),
-        }
-    }
-}
-
-impl ActiveSave<'_> {
-    pub(crate) fn set_voice_impl(&self, person: &PersonId, voice: Option<String>) -> ApiResult<()> {
-        if self.corpus()?.person(&person.0).is_none() {
-            return Err(ApiError::NotFound);
-        }
-        let key = settings::voice_key(&world_person(person));
-        let w = self.w();
-        match voice.map(|v| v.trim().to_owned()).filter(|v| !v.is_empty()) {
-            Some(v) => settings::set(&w, &key, &v),
-            None => settings::unset(&w, &key),
-        }
-        .map_err(world_err)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::spoken;
-
-    #[test]
-    fn scene_lines_are_not_read() {
-        assert_eq!(
-            spoken("*waves*\nHello. *sits* Well.\n*leaves*", "*", "*"),
-            "Hello. *sits* Well."
-        );
-        assert_eq!(spoken("(a) b", "(", ")"), "(a) b");
-        assert_eq!(spoken("plain", "", ""), "plain");
-        assert_eq!(spoken("Yes. [#voice:ab12] Go.", "*", "*"), "Yes. Go.");
-        assert_eq!(spoken("[# not an id] ok", "*", "*"), "[# not an id] ok");
     }
 }

@@ -11,6 +11,7 @@
 //! sample notification at startup when `$SERMO_NOTIFY_TEST` is set (see `banner::preview`).
 
 mod banner;
+mod gate;
 #[cfg(any(target_os = "macos", windows, test))]
 mod grid;
 mod launch;
@@ -31,16 +32,24 @@ pub fn run() -> anyhow::Result<()> {
     if let Some(terminal) = launch::terminal() {
         return terminal.run(env!("CARGO_PKG_NAME"));
     }
-    desktop();
+    let home = application::home::Home::from_env();
+    home.prepare_root()?;
+    if let Some(_instance) = gate::claim_window(home.root())? {
+        desktop(home);
+    }
     Ok(())
 }
 
-fn desktop() {
+fn desktop(home: application::home::Home) {
     let bindings = builder();
     let builder = tauri::Builder::default();
     // The menu bar is macOS's; elsewhere it would sit inside the window.
     #[cfg(target_os = "macos")]
-    let builder = builder.menu(shell::app_menu);
+    let builder = builder.menu(shell::app_menu).on_menu_event(|app, event| {
+        if event.id.as_ref() == "app-quit" && !shell::warn_quit(app) {
+            app.exit(0);
+        }
+    });
     builder
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_dialog::init())
@@ -48,19 +57,30 @@ fn desktop() {
         .on_window_event(|window, event| match event {
             WindowEvent::CloseRequested { api, .. } => {
                 api.prevent_close();
-                shell::hide(window.app_handle());
+                shell::close_window(window.app_handle());
             }
-            WindowEvent::Focused(true) => shell::seen(window.app_handle()),
+            WindowEvent::Focused(true) => {
+                banner::refresh_permission(window.app_handle());
+                shell::seen(window.app_handle());
+            }
             _ => {}
         })
         .setup(move |app| {
             bindings.mount_events(app)?;
-            shell::start(app)
+            shell::start(app, home)
         })
         .build(tauri::generate_context!())
         .expect("the app failed to start")
         .run(|app, event| {
             // Clicking the Dock icon brings the hidden window back.
+            #[cfg(target_os = "macos")]
+            if let RunEvent::ExitRequested {
+                code: None, api, ..
+            } = &event
+                && shell::warn_quit(app)
+            {
+                api.prevent_exit();
+            }
             #[cfg(target_os = "macos")]
             if let RunEvent::Reopen { .. } = event {
                 shell::show(app);
@@ -94,21 +114,71 @@ mod commands {
     use api::Api;
     use api::{ApiResult, endpoints::*, types::*, views::*};
 
+    macro_rules! runtime_for {
+        (diagnostics, $app:ident) => {
+            match crate::shell::for_diagnostics(&$app) {
+                Ok(runtime) => runtime,
+                Err(report) => return Ok(report),
+            }
+        };
+        ($name:ident, $app:ident) => {
+            crate::shell::current(&$app)?
+        };
+    }
+
+    macro_rules! execute {
+        (device_settings, $app:ident,) => {
+            crate::shell::preferences(&$app)
+        };
+        ($name:ident, $app:ident, $($arg:ident),*) => {{
+            if stringify!($name) != "log_out" && crate::gate::locked(&$app) {
+                return Err(api::ApiError::Locked);
+            }
+            let __runtime = runtime_for!($name,$app);
+            let start = std::time::Instant::now();
+            let result = __runtime.engine.$name($($arg),*).await;
+            if let Err(error) = &result {
+                __runtime.engine.command_failed(stringify!($name), error, start.elapsed().as_millis() as u64);
+            } else {
+                __runtime.engine.command_completed(stringify!($name), start.elapsed().as_millis() as u64);
+            }
+            match stringify!($name) {
+                "unlock" | "log_out" | "switch_save" | "rename_save" | "set_home_location" =>
+                    crate::gate::refresh(&$app, result.is_ok()),
+                // Even a failed rekey can reopen the same save on a fresh connection.
+                "set_password" => crate::gate::refresh(&$app, true),
+                "app_status" => crate::gate::refresh(&$app, false),
+                _ => {}
+            }
+            if result.is_ok() && stringify!($name) == "set_device_setting" {
+                let handle = $app.clone();
+                let _ = $app.run_on_main_thread(move || crate::shell::sync_dock(&handle));
+            }
+            if crate::gate::locked(&$app) {
+                return Err(api::ApiError::Locked);
+            }
+            result
+        }};
+    }
+
     macro_rules! handlers {
         ($($(#[$doc:meta])* fn $name:ident($($arg:ident: $ty:ty),*) -> $ret:ty;)*) => {
             $(
                 $(#[$doc])*
                 #[tauri::command]
                 async fn $name(app: tauri::AppHandle, $($arg: $ty),*) -> ApiResult<$ret> {
-                    crate::shell::current(&app)?.engine.$name($($arg),*).await
+                    execute!($name,app,$($arg),*)
                 }
             )*
 
             pub(super) fn collect() -> tauri_specta::Commands<tauri::Wry> {
                 tauri_specta::collect_commands![
                     $($name,)*
+                    crate::gate::screen_guard,
                     crate::shell::set_native_locale,
+                    crate::banner::take_notification,
                     crate::picker::pick_image,
+                    crate::picker::save_shot,
                 ]
             }
         };

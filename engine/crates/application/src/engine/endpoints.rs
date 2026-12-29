@@ -13,6 +13,7 @@ use api::endpoints::{
 use api::error::{ApiError, ApiResult};
 use api::port::{EndpointSelection, KeyStore};
 use api::views::*;
+use save_store::config_file;
 
 fn invalid(field: &str) -> ApiError {
     ApiError::Invalid {
@@ -100,10 +101,15 @@ fn reserve(path: &Path, write: bool) -> ApiResult<Reservation> {
     Ok(Reservation(file, u64::from_le_bytes(bytes)))
 }
 
+pub(super) fn decode(text: &str) -> ApiResult<Endpoints> {
+    let mut doc: toml::Table = toml::from_str(text).map_err(|_| io("invalid settings.toml"))?;
+    doc.retain(|key, _| matches!(key, "profile" | "roles"));
+    Endpoints::from_toml(&toml::to_string(&doc).map_err(io)?).map_err(io)
+}
 fn read(path: &Path) -> ApiResult<(Option<String>, Endpoints)> {
     match fs::read_to_string(path) {
         Ok(text) => {
-            let parsed = Endpoints::from_toml(&text).map_err(io)?;
+            let parsed = decode(&text)?;
             Ok((Some(text), parsed))
         }
         Err(e) if e.kind() == ErrorKind::NotFound => Ok((None, Endpoints::default())),
@@ -146,7 +152,6 @@ enum KeyEdit<'a> {
 struct Edit<'a> {
     engine: &'a Engine,
     file: Reservation,
-    original: Option<String>,
     next: Endpoints,
 }
 
@@ -203,8 +208,13 @@ impl Edit<'_> {
                     .is_none_or(|p| !same_origin(&old.base_url, &p.base_url))
             });
         let _pause = reassign.then(|| ports.agent.pause()).transpose()?;
-        replace(&path, &text)?;
-        let rollback = || match &self.original {
+        let mut prefs = config_file::Edit::open(self.engine.home.root()).map_err(io)?;
+        if decode(prefs.original().unwrap_or(""))? != previous {
+            return Err(ApiError::Busy);
+        }
+        prefs.merge(&text, &["roles", "profile"]).map_err(io)?;
+        prefs.commit().map_err(io)?;
+        let rollback = || match prefs.original() {
             Some(original) => replace(&path, original),
             None => fs::remove_file(&path).map_err(io),
         };
@@ -239,7 +249,7 @@ impl Engine {
         }
         let path = self.home.endpoints();
         let file = reserve(&path, true)?;
-        let (original, next) = read(&path)?;
+        let (_, next) = read(&path)?;
         // A stale editor must not set a key on a profile another client replaced.
         if next != self.current_endpoints() {
             return Err(ApiError::Busy);
@@ -247,7 +257,6 @@ impl Engine {
         Ok(Edit {
             engine: self,
             file,
-            original,
             next,
         })
     }
@@ -287,10 +296,9 @@ impl Engine {
                             let Roles {
                                 chat,
                                 host,
-                                tts,
                                 persona,
                             } = roles;
-                            [Some(chat), host.as_ref(), tts.as_ref(), persona.as_ref()]
+                            [Some(chat), host.as_ref(), persona.as_ref()]
                                 .into_iter()
                                 .flatten()
                                 .all(|role| role.profile != p.name)
@@ -370,7 +378,6 @@ impl Engine {
                 e.roles = Some(Roles {
                     chat,
                     host,
-                    tts: None,
                     persona: None,
                 })
             }
@@ -403,14 +410,9 @@ impl Engine {
         let renamed = target != name;
         if renamed {
             for role in edit.next.roles.iter_mut().flat_map(|r| {
-                [
-                    Some(&mut r.chat),
-                    r.host.as_mut(),
-                    r.tts.as_mut(),
-                    r.persona.as_mut(),
-                ]
-                .into_iter()
-                .flatten()
+                [Some(&mut r.chat), r.host.as_mut(), r.persona.as_mut()]
+                    .into_iter()
+                    .flatten()
             }) {
                 if role.profile == name {
                     role.profile.clone_from(&target);
@@ -433,7 +435,6 @@ impl Engine {
         if edit.next.profile(name).is_none() {
             return Err(ApiError::NotFound);
         }
-        // Validation rejects removal of a profile still referenced by any role.
         edit.next.profiles.retain(|p| p.name != name);
         edit.commit(KeyEdit::Remove(name))
     }
@@ -477,7 +478,6 @@ impl Engine {
                     e.roles = Some(Roles {
                         chat,
                         host: None,
-                        tts: None,
                         persona: None,
                     })
                 }
@@ -487,13 +487,7 @@ impl Engine {
                 None if host.is_none() => {}
                 None => return Err(invalid("chat")),
             },
-            // Only read-aloud and the host can be unset; the chat role is replaced, not removed.
             (RoleKind::Chat, None) => return Err(invalid("role")),
-            (RoleKind::Tts, tts) => match e.roles.as_mut() {
-                Some(r) => r.tts = tts,
-                None if tts.is_none() => {}
-                None => return Err(invalid("chat")),
-            },
         }
         edit.commit(KeyEdit::None)
     }

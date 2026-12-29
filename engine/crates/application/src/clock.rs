@@ -10,7 +10,7 @@ pub struct LocalClock;
 impl Clock for LocalClock {
     fn now(&self) -> Now {
         let t = chrono::Local::now();
-        Now::new(t.timestamp_millis(), t.offset().local_minus_utc() / 60)
+        Now::system(t.timestamp_millis(), t.offset().local_minus_utc() / 60)
     }
 }
 
@@ -24,4 +24,16 @@ impl Clock for FixedClock {
     fn now(&self) -> Now {
         self.0
     }
+}
+
+/// Accept explicit offsets and unambiguous local times, including across DST.
+pub fn local_due(input: &str) -> Option<api::types::Timestamp> {
+    if let Ok(at) = chrono::DateTime::parse_from_rfc3339(input) {
+        return Some(api::types::Timestamp(at.to_rfc3339()));
+    }
+    let at = chrono::NaiveDateTime::parse_from_str(input, "%Y-%m-%dT%H:%M")
+        .ok()?
+        .and_local_timezone(chrono::Local)
+        .single()?;
+    Some(api::types::Timestamp(at.to_rfc3339()))
 }

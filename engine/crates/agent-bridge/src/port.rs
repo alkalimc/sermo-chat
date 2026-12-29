@@ -141,13 +141,16 @@ impl AgentPort for Port {
     async fn found_opened(
         &self,
         channel: ChannelId,
+        source: MessageId,
         by: Option<PersonId>,
         topic: String,
     ) -> ApiResult<()> {
         let agent = self.0.agent().await?;
         let ch = world_channel(&channel)?;
         let by = by.map(|p| world::PersonId(p.0));
-        Ok(agent.found_opening(ch, by.as_ref(), &topic).await?)
+        Ok(agent
+            .found_opening(ch, world_message(&source)?, by.as_ref(), &topic)
+            .await?)
     }
 
     async fn members_changed(

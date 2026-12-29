@@ -56,6 +56,11 @@ mod tests {
 
     #[test]
     fn versions_compare_by_number_not_text() {
+        assert!(is_newer("v1.7.1.1", "1.7.1"));
+        assert!(is_newer("v2.0.0", "1.9.12"));
+        assert!(!is_newer("v1.7.1.1", "1.7.1+rev.1"));
+        assert!(is_newer("v1.7.0-rc10", "v1.7.0-rc2"));
+        assert!(is_newer("v1.7.0", "1.7.0-rc0"));
         assert!(is_newer("v1.0.1", "1.0.0"));
         assert!(is_newer("1.10.0", "1.9.9"));
         assert!(is_newer("2.0.0", "1.99.99"));

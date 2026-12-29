@@ -173,12 +173,106 @@ pub fn delete_saved(conn: &Connection, id: MessageId) -> Result<()> {
 /// lose the link; memories already written from the conversation stay, since a wrap-up
 /// covers a whole conversation and names no message. Returns the message as it was.
 pub fn remove(conn: &Connection, id: MessageId) -> Result<Message> {
+    remove_with_changes(conn, id).map(|(message, _)| message)
+}
+
+fn invalidate_context(conn: &Connection, m: &Message) -> Result<()> {
+    crate::log::forget(conn, m.channel)?;
+    invalidate_summaries(conn, m)
+}
+
+pub fn invalidate_summaries(conn: &Connection, m: &Message) -> Result<()> {
+    conn.execute(
+        "UPDATE channel_summary SET usable = 0 WHERE channel = ?1 AND at >= ?2 AND usable = 1",
+        (m.channel, m.at),
+    )?;
+    Ok(())
+}
+
+/// The actions made obsolete by one edit. A single user turn can have
+/// several speakers. Stop at the next user turn or independent opening.
+/// A rewind, on the other hand, cuts the entire tail of the channel.
+pub fn action_sources(conn: &Connection, m: &Message, tail: bool) -> Result<Vec<MessageId>> {
+    if !tail && (m.author != Actor::User || channel::get(conn, m.channel)?.is_favorites()) {
+        return Ok(m.tool_calls.is_some().then_some(m.id).into_iter().collect());
+    }
+    let mut stmt = conn.prepare(
+        "SELECT id FROM message WHERE channel = ?1 AND id >= ?2 AND tool_calls IS NOT NULL
+           AND (?3 OR (id < coalesce((SELECT min(id) FROM message WHERE channel = ?1
+               AND id > ?2 AND author = 'user'), 9223372036854775807)
+             AND id < coalesce((SELECT min(message) FROM seed WHERE channel = ?1
+               AND message > ?2), 9223372036854775807)))",
+    )?;
+    Ok(stmt
+        .query_map((m.channel, m.id, tail), |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+/// Only engine-authored service lines carrying an explicit link qualify.
+/// Old unlinked text, saved copies and ordinary conversations are independent.
+pub fn introductions(
+    conn: &Connection,
+    source: ChannelId,
+    ids: &[MessageId],
+) -> Result<Vec<(ChannelId, MessageId)>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let ids = serde_json::to_string(&ids.iter().map(|id| id.0).collect::<Vec<_>>())?;
+    let mut stmt = conn.prepare(
+        "SELECT channel, id FROM message WHERE author = 'user' AND attachment IS NOT NULL
+           AND json_extract(attachment, '$.service') = 1
+           AND json_extract(attachment, '$.found_in') = ?1
+           AND json_extract(attachment, '$.found_from') IN (SELECT value FROM json_each(?2))",
+    )?;
+    Ok(stmt
+        .query_map((source, ids), |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+/// A find result can have introduced its topic in another conversation.
+pub fn retire_introductions(
+    conn: &Connection,
+    source: ChannelId,
+    ids: &[MessageId],
+) -> Result<Vec<ChannelId>> {
+    crate::atomic(conn, |conn| {
+        let mut changed = Vec::new();
+        for (channel, line) in introductions(conn, source, ids)? {
+            let m = get(conn, line)?;
+            invalidate_context(conn, &m)?;
+            crate::scene::take(conn, &m)?;
+            remove_row(conn, &m)?;
+            if !changed.contains(&channel) {
+                changed.push(channel);
+            }
+        }
+        Ok(changed)
+    })
+}
+
+/// Return every affected channel, including a chat introduced by a suggestion.
+pub fn remove_with_changes(conn: &Connection, id: MessageId) -> Result<(Message, Vec<ChannelId>)> {
     crate::atomic(conn, |conn| {
         let m = get(conn, id)?;
         crate::scene::take(conn, &m)?;
-        crate::log::forget(conn, m.channel)?;
+        invalidate_context(conn, &m)?;
+        crate::commitments::remove_source(conn, &m, false)?;
+        let sources = action_sources(conn, &m, false)?;
+        for source in &sources {
+            if *source != id {
+                conn.execute(
+                    "UPDATE message SET tool_calls = NULL WHERE id = ?1",
+                    [source],
+                )?;
+            }
+        }
         remove_row(conn, &m)?;
-        Ok(m)
+        let mut changed = retire_introductions(conn, m.channel, &sources)?;
+        if !changed.contains(&m.channel) {
+            changed.push(m.channel);
+        }
+        Ok((m, changed))
     })
 }
 
@@ -267,6 +361,23 @@ pub fn history(
     limit: u32,
 ) -> Result<Vec<Message>> {
     read_history(conn, channel, before, limit, false)
+}
+
+/// Visit shared content candidates without loading blobs or paging through chat history.
+pub fn shared_candidates(
+    conn: &Connection,
+    channel: ChannelId,
+    mut visit: impl FnMut(Message) -> Result<()>,
+) -> Result<()> {
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT {COLUMNS} FROM message WHERE channel = ?1 AND
+         (text LIKE '%http://%' OR text LIKE '%https://%' OR
+          json_type(attachment, '$.picture') = 'text') ORDER BY id DESC"
+    ))?;
+    for row in stmt.query_map([channel], read)? {
+        visit(row?)?;
+    }
+    Ok(())
 }
 
 /// Only the model-facing history excludes rows retired by a withdrawal.

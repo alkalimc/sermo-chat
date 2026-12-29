@@ -255,8 +255,6 @@ text_enum! {
         #[default]
         Middle = "middle",
         High = "high",
-        ExtraHigh = "extra_high",
-        Max = "max",
         /// No windows; only the daily experience limits apply.
         Ultra = "ultra",
     }
@@ -338,7 +336,10 @@ mod tests {
         for a in [Actor::User, Actor::Host, Actor::Person("p1".into())] {
             assert_eq!(Actor::parse(a.as_str()), a);
         }
-        assert_eq!(Tier::parse("extra_high"), Some(Tier::ExtraHigh));
+        assert_eq!(
+            Tier::ALL,
+            &[Tier::Low, Tier::Middle, Tier::High, Tier::Ultra]
+        );
         assert_eq!(Mode::default(), Mode::Frozen);
     }
 }

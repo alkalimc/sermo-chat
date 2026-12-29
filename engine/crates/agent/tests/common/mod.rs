@@ -612,7 +612,7 @@ pub fn endpoints(wire: WireApi, forced_tool: bool, window: Option<u32>) -> Endpo
     let window = window.map_or(String::new(), |w| format!("context_window = {w}\n"));
     Endpoints::from_toml(&format!(
         "[[profile]]\nname = 'p'\nbase_url = 'http://127.0.0.1:9/v1'\nwire_api = '{wire}'\n\
-         [[profile.model]]\nid = 'model-a'\nforced_tool = {forced_tool}\n{window}\
+         [[profile.model]]\nid = 'model-a'\nbilling='token'\nforced_tool = {forced_tool}\n{window}\
          [roles]\nchat = {{ profile = 'p', model = 'model-a' }}\n"
     ))
     .unwrap()

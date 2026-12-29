@@ -25,6 +25,11 @@ enum StoredPart {
     Text {
         text: String,
     },
+    Document {
+        name: String,
+        mime: String,
+        data: String,
+    },
     Image {
         mime: String,
         data: String,
@@ -63,6 +68,11 @@ pub fn to_bytes(m: &Message) -> Vec<u8> {
             .parts
             .iter()
             .map(|p| match p {
+                Part::Document { name, mime, data } => StoredPart::Document {
+                    name: name.clone(),
+                    mime: mime.clone(),
+                    data: data.clone(),
+                },
                 Part::Text(t) => StoredPart::Text { text: t.clone() },
                 Part::Image { mime, data } => StoredPart::Image {
                     mime: mime.clone(),
@@ -106,6 +116,7 @@ pub fn parse(bytes: &[u8]) -> Option<Message> {
             .into_iter()
             .map(|p| match p {
                 StoredPart::Text { text } => Part::Text(text),
+                StoredPart::Document { name, mime, data } => Part::Document { name, mime, data },
                 StoredPart::Image { mime, data } => Part::Image { mime, data },
                 StoredPart::ToolCall {
                     id,
@@ -135,6 +146,14 @@ pub fn parse(bytes: &[u8]) -> Option<Message> {
 pub fn user(text: &str, image: Option<&Image>) -> Message {
     let mut m = Message::user(text);
     if let Some(i) = image {
+        if let Some(name) = &i.file_name {
+            m.parts.push(Part::Document {
+                name: name.clone(),
+                mime: i.mime.clone(),
+                data: i.data_base64.clone(),
+            });
+            return m;
+        }
         m.parts.push(Part::Image {
             mime: i.mime.clone(),
             data: i.data_base64.clone(),
@@ -190,6 +209,7 @@ pub(crate) fn adapt_pictures(
                     continue;
                 }
                 let image = Image {
+                    file_name: None,
                     mime: std::mem::take(mime),
                     data_base64: std::mem::take(data),
                 };
@@ -483,6 +503,7 @@ mod tests {
             user(
                 "hi \"there\"",
                 Some(&Image {
+                    file_name: None,
                     mime: "image/png".into(),
                     data_base64: "AAAA".into(),
                 }),

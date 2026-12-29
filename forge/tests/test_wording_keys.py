@@ -20,7 +20,7 @@ def collect(repo: Path) -> list[str]:
     rs = (repo / "engine/crates/prompt/src/text.rs").read_text(encoding="utf-8")
     table = rs.split("const DEFAULTS", 1)[1].split("];", 1)[0]
     keys |= set(re.findall(r'\(\s*"([a-z0-9_.]+)",', table))
-    cli = (repo / "engine/bins/sermo-cli/src/chat/text.rs").read_text(encoding="utf-8")
+    cli = (repo / "engine/crates/sermo-terminal/src/chat/text.rs").read_text(encoding="utf-8")
     table = cli.split("pub const DEFAULTS", 1)[1].split("];", 1)[0]
     keys |= set(re.findall(r'\(\s*"([a-z0-9_.]+)",', table))
     tools = (repo / "engine/crates/api/src/tools.rs").read_text(encoding="utf-8")

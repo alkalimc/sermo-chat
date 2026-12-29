@@ -1,4 +1,4 @@
-//! The one interface callers use: `complete`, `stream`, `models`, `speech`, `embed`.
+//! The one interface callers use: `complete`, `stream`, `models`, `embed`.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -229,16 +229,6 @@ impl Llm {
             }
         }
         Err(Error::Decode("model list exceeds 100 pages".into()))
-    }
-
-    /// Spoken audio (the endpoint's default container) for `text`.
-    pub async fn speech(&self, ep: &Endpoint, text: &str, voice: &str) -> Result<Vec<u8>> {
-        if ep.protocol == Protocol::AnthropicMessages {
-            return Err(Error::Unsupported("speech"));
-        }
-        let body = to_bytes(json!({"model": ep.model, "input": text, "voice": voice}));
-        let resp = self.send(self.json_post(ep, "audio/speech", body)?).await?;
-        Ok(resp.body)
     }
 
     pub async fn embed(&self, ep: &Endpoint, inputs: &[String]) -> Result<Vec<Vec<f32>>> {

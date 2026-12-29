@@ -66,7 +66,7 @@ Use `event:<name>` grants from `permissions.events` and `query:<name>` from `per
 
 Slots are `chat.background`, `chat.overlay`, `chat.portrait`, `chat.toolbar`, `chat.message_attachment`, `sidebar.panel`, `navigation.page` (expandable panel) and `settings.section`. An attachment uses the committed message by default or an explicit `anchor` from the same channel. A card with a source chat remains tied to it. `notification.show` and `presentation.play` are separate short-lived actions. The latter uses `duration_ms` between 500 and 15000.
 
-`plugin_state.get` is a query and `plugin_state.set` is an action. Pass `scope` and, on writes, the exact previous `expected` value plus object `data` or null to clear. First value is null. A conflict requires a fresh read. The size ceiling is 8192 bytes per record.
+`plugin_state.get` is a query and `plugin_state.set` is an action. Pass `scope` and, on writes, the exact previous `expected` value plus object `data` or null to clear. First value is null. A conflict requires a fresh read. A `busy` response means the save remained busy after a short wait. Defer the update and recheck state on the next callback. The size ceiling is 8192 bytes per record.
 
 | Scope | Lifetime and additional grant |
 | --- | --- |

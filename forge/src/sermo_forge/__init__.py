@@ -14,7 +14,7 @@ mechanism, the pack owns rules. `pack.py` is the whole of that contract.
 
 from pathlib import Path
 
-__version__ = "1.2.0"
+__version__ = "1.7.1"
 
 # Wheels contain one ordinary package. In a checkout, add the pinned compiler
 # only to this package's search path. Relative imports then resolve the local

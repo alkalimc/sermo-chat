@@ -12,6 +12,7 @@ repository.workspace = true
 unsafe_code = "deny"
 
 [dependencies]
+config-file.workspace = true
 api.workspace = true
 projection.workspace = true
 world.workspace = true

@@ -12,7 +12,7 @@ repository.workspace = true
 unsafe_code = "forbid"
 
 [dependencies]
-semver.workspace = true
+releases.workspace = true
 api.workspace = true
 world.workspace = true
 index = { workspace = true, optional = true }

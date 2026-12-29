@@ -12,6 +12,7 @@ repository.workspace = true
 unsafe_code = "forbid"
 
 [dependencies]
+base64.workspace = true
 async-trait.workspace = true
 futures.workspace = true
 serde.workspace = true

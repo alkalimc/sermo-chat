@@ -3,7 +3,7 @@
 //! connection committed, so one pragma every few seconds says whether to look further.
 
 use std::sync::Mutex;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use world::changes;
@@ -30,6 +30,17 @@ pub(crate) struct Watch {
     /// A rewind or another page requires a read even when the version is unchanged.
     dirty: bool,
     delivering: bool,
+}
+
+impl Watch {
+    pub(super) fn fresh() -> Self {
+        // A replacement runtime may open the same save name in this process.
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self {
+            generation: NEXT.fetch_add(1, Ordering::Relaxed),
+            ..Self::default()
+        }
+    }
 }
 
 /// Reserve a page while callbacks run, without holding a lock across a callback.
@@ -59,13 +70,19 @@ impl Drop for Delivery<'_> {
 }
 
 impl Engine {
+    /// Opaque lifetime of the open database, even if another file takes its name.
+    pub fn selection_token(&self) -> String {
+        self.watch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .generation
+            .to_string()
+    }
+
     /// Called while holding `save`, before the new agent starts announcing ids.
     pub(super) fn reset_watch(&self) {
         let mut watch = self.watch.lock().unwrap_or_else(|e| e.into_inner());
-        *watch = Watch {
-            generation: watch.generation.wrapping_add(1),
-            ..Watch::default()
-        };
+        *watch = Watch::fresh();
         self.ports.seen.reset();
         self.close_plugins();
     }
@@ -231,8 +248,8 @@ impl Engine {
             };
             if failure.is_some() != failing {
                 match &failure {
-                    Some(e) => {
-                        eprintln!("sermo: checking for changes by another process failed: {e}")
+                    Some(_) => {
+                        eprintln!("sermo: checking for changes by another process failed")
                     }
                     None => {
                         eprintln!("sermo: checking for changes by another process works again")

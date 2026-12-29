@@ -6,7 +6,7 @@ CLI := ./forge
 PY := .venv/bin/python
 CARGO ?= cargo
 
-.PHONY: install sync build test lint check-wheel contract clean
+.PHONY: install sync build test test-product lint check-wheel contract clean
 
 install:
 	uv sync --locked --all-extras --inexact
@@ -22,6 +22,9 @@ build: ; $(CLI) build
 # Separate processes keep the two hosts' pack registries independent.
 test:
 	$(PY) -m pytest -p no:cacheprovider compiler/tests
+	$(MAKE) test-product
+
+test-product:
 	$(PY) -m pytest -p no:cacheprovider tests
 check-wheel: ; $(PY) -I tests/check_wheel.py
 lint: ; $(PY) -m ruff check --no-cache hatch_build.py src compiler/origo_compiler tests

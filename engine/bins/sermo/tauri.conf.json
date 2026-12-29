@@ -29,6 +29,13 @@
   "bundle": {
     "active": false,
     "publisher": "alkalimc",
+    "license": "Apache-2.0",
+    "resources": {
+      "../../../LICENSE": "Licenses/Sermo.txt",
+      "../../core/LICENSE": "Licenses/Core.txt",
+      "../../../frontend/LICENSE": "Licenses/Relay.txt",
+      "../../../frontend/docs/lucide-LICENSE.txt": "Licenses/Lucide.txt"
+    },
     "copyright": "© 2026 alkalimc",
     "shortDescription": "Character chat and memory",
     "longDescription": "Explore source passages and chat with characters who remember earlier conversations, one-to-one or in groups.",
@@ -40,6 +47,7 @@
       "icons/icon.ico"
     ],
     "macOS": {
+      "hardenedRuntime": true,
       "minimumSystemVersion": "13.0"
     }
   }

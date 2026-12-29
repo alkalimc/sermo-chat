@@ -13,13 +13,43 @@ use rusqlite::Connection;
 use crate::{Result, cipher};
 
 const APP: &str = "app_version";
+const READERS: &str = "requires_app";
+const REQUIRED: &str = "required_features";
+pub const READABLE_BY: &str = ">=1.7.1-rc1";
+
+/// Extra metadata is optional. A future writer must explicitly declare
+/// anything a reader must understand before it may safely open the file.
+pub(crate) fn validate_contract(conn: &Connection) -> Result<()> {
+    if let Some(range) = get(conn, READERS)?
+        && !releases::accepts(&range, APP_VERSION)
+    {
+        return Err(crate::Error::Incompatible);
+    }
+    if let Some(features) = get(conn, REQUIRED)? {
+        let features: Vec<String> =
+            serde_json::from_str(&features).map_err(|_| crate::Error::Incompatible)?;
+        if !features.is_empty() {
+            return Err(crate::Error::Incompatible);
+        }
+    }
+    Ok(())
+}
+
 const PACK: &str = "pack";
 const PACK_VERSION: &str = "pack_version";
 const PACK_RANGE: &str = "pack_range";
 const PACK_FINGERPRINT: &str = "pack_fingerprint";
 
 /// Keys understood by this build. Future keys are left untouched.
-pub const KEYS: &[&str] = &[APP, PACK, PACK_VERSION, PACK_RANGE, PACK_FINGERPRINT];
+pub const KEYS: &[&str] = &[
+    APP,
+    PACK,
+    PACK_VERSION,
+    PACK_RANGE,
+    PACK_FINGERPRINT,
+    READERS,
+    REQUIRED,
+];
 
 /// This build's version, which is the app's: one workspace version.
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -152,6 +182,13 @@ pub struct PackStamp<'a> {
 
 pub fn write_opened(conn: &Connection, app: &str, pack: Option<PackStamp<'_>>) -> Result<()> {
     crate::atomic(conn, |conn| {
+        validate_contract(conn)?;
+        for (key, value) in [(READERS, READABLE_BY), (REQUIRED, "[]")] {
+            conn.execute(
+                "INSERT OR IGNORE INTO save_meta(key,value) VALUES (?1,?2)",
+                (key, value),
+            )?;
+        }
         put(conn, APP, app)?;
         if let Some(pack) = pack {
             put(conn, PACK, pack.name)?;
@@ -254,5 +291,34 @@ mod tests {
         let old = peek(&path, None).unwrap();
         assert_eq!((old.schema, old.fit()), (3, Fit::Old));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod contracts {
+    use super::*;
+
+    #[test]
+    fn newer_additive_data_survives_and_required_changes_are_enforced() {
+        let w = crate::World::in_memory().unwrap();
+        assert_eq!(get(&w, READERS).unwrap().as_deref(), Some(READABLE_BY));
+        put(&w, "extension.future", "opaque").unwrap();
+        write_opened(&w, APP_VERSION, None).unwrap();
+        assert_eq!(
+            get(&w, "extension.future").unwrap().as_deref(),
+            Some("opaque")
+        );
+        for (key, value) in [
+            (READERS, ">=20.0.0"),
+            (REQUIRED, r#"["future"]"#),
+            (REQUIRED, "{}"),
+        ] {
+            let original = get(&w, key).unwrap().unwrap();
+            put(&w, key, value).unwrap();
+            assert!(probe(&w).is_err());
+            assert!(write_opened(&w, "wrong", None).is_err());
+            assert_eq!(get(&w, APP).unwrap().as_deref(), Some(APP_VERSION));
+            put(&w, key, &original).unwrap();
+        }
     }
 }

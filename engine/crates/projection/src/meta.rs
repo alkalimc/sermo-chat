@@ -33,6 +33,8 @@ pub struct MessageMeta {
     pub service: bool,
     /// Hash of the picture the user attached, which lives in the save (`world::picture`).
     pub picture: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file_name: Option<String>,
     /// The picture is unavailable in the save.
     pub picture_lost: bool,
 }
@@ -62,6 +64,7 @@ impl MessageMeta {
             original_at: v["original_at"].as_i64(),
             service: v["service"].as_bool().unwrap_or_default(),
             picture: string("picture"),
+            file_name: string("file_name"),
             // Only an explicit migration can resolve an old file reference.
             // It stays in the original row so a later import can retry it.
             picture_lost: v["picture_lost"].as_bool().unwrap_or_default()
@@ -81,6 +84,10 @@ pub(crate) fn picture_of(
     let Some(hash) = &meta.picture else {
         return (None, false);
     };
+    if meta.file_name.is_some() {
+        // Never load full document contents into the timeline.
+        return (None, !world::picture::exists(conn, hash).unwrap_or(false));
+    }
     match world::picture::get(conn, hash) {
         Ok(Some((mime, bytes))) => (
             Some(api::types::MediaFile {
@@ -99,19 +106,26 @@ pub(crate) fn links_of(
     m: &world::message::Message,
     meta: &MessageMeta,
 ) -> (Option<api::types::Author>, Option<api::views::Quote>) {
-    let forwarded = meta
-        .forwarded_from
-        .as_deref()
-        .map(|a| crate::convert::author(&world::Actor::parse(a)));
+    let source = |meta: &MessageMeta| {
+        meta.forwarded_from
+            .as_deref()
+            .map(|a| crate::convert::author(&world::Actor::parse(a)))
+    };
+    let forwarded = source(meta);
     let quote = m
         .reply_to
         .and_then(|id| world::message::get(conn, id).ok())
         .map(|o| {
-            let text = api::cites::strip(&o.text);
             let o_meta = MessageMeta::of(o.attachment.as_ref());
+            let text = if o.text.trim().is_empty() {
+                o_meta.file_name.clone().unwrap_or_default()
+            } else {
+                api::cites::strip(&o.text)
+            };
             api::views::Quote {
                 id: crate::convert::message_id(o.id),
                 author: crate::convert::author(&o.author),
+                forwarded_from: source(&o_meta),
                 text: text.chars().take(api::views::QUOTE_CHARS).collect(),
                 has_picture: o_meta.picture.is_some() || o_meta.picture_lost,
             }

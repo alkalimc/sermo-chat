@@ -284,7 +284,7 @@ pub fn on_presence(
     topic: &dyn TopicMatch,
 ) -> Result<Presence> {
     let ended = session::expire_idle(conn, now.ms, &params.session)?;
-    let status = quota::status(conn, tier, now.ms, &params.quota)?;
+    let status = quota::status(conn, tier, now, &params.quota)?;
     let mut calls = Vec::new();
     if quota::decide(&status, CallKind::UserInitiated).allowed() {
         calls.extend(ended.into_iter().map(|channel| Call::Wrapup { channel }));
@@ -298,7 +298,7 @@ pub fn on_presence(
     // Away, the host's line waits like everything unprompted.
     if !news.is_empty()
         && !away::is_away(conn)?
-        && quota::decide(&status, CallKind::HostLine).allowed()
+        && quota::can_call(conn, tier, CallKind::HostLine, now, &params.quota)?.allowed()
     {
         calls.push(Call::HostLine(news));
     }
@@ -515,7 +515,7 @@ mod tests {
         record_usage(
             &w,
             T0 + HOUR,
-            Shape::Direct,
+            Shape::Host,
             None,
             "m",
             Usage {
@@ -537,7 +537,12 @@ mod tests {
         )
         .unwrap();
         assert!(!pres.digest.is_empty(), "the panel still shows");
-        assert!(pres.calls.is_empty());
+        // The host's window never closes the independent operator window.
+        assert!(
+            !pres.calls.iter().any(|c| matches!(c, Call::HostLine(_))),
+            "{:?}",
+            pres.calls
+        );
         let pres = on_presence(
             &w,
             at(T0 + HOUR),

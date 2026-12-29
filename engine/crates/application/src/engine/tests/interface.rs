@@ -11,7 +11,7 @@ async fn wording_never_exports_or_rewrites_model_instructions() {
         assert!(!entries.contains_key("tool.search"));
         assert_eq!(entries["host.name"], "Host");
     }
-    let original = &e.corpus.as_ref().unwrap().manifest.wording;
+    let original = &e.corpus.as_ref().unwrap().conversation.wording;
     assert_eq!(original["harness.rules"], "agent instruction");
     assert_eq!(original["tool.search"], "tool description");
 }
@@ -78,4 +78,81 @@ persona = { profile = "offline", model = "private-model", reasoning = "private-e
     assert_eq!(persona.profile, "renamed");
     assert_eq!(persona.model, "private-model");
     assert_eq!(persona.reasoning.as_deref(), Some("private-effort"));
+}
+
+#[tokio::test]
+async fn personal_settings_share_one_device_file_without_allowing_keychain_or_plugin_edits() {
+    let r = rig();
+    let e = &r.engine;
+    let path = e.home.params();
+    std::fs::write(
+        &path,
+        "# note\nlanguage='en'\n[appearance]\nfuture_option=7 # future\n[future]\noption=9\n",
+    )
+    .unwrap();
+    e.set_device_setting("theme".into(), r#""light""#.into())
+        .await
+        .unwrap();
+    e.set_device_setting(
+        "appearance".into(),
+        r#"{"size":"large","reduce":true,"accent":"violet","lightPreset":"day","darkPreset":"tinted","dayAccent":"gold","quickReply":false,"doubleClickReply":false,"largeEmoji":true}"#.into(),
+    )
+    .await
+    .unwrap();
+    e.set_device_setting("shot".into(), r#"{"theme":"classic","sender":true}"#.into())
+        .await
+        .unwrap();
+    for (key, value) in [("warn_quit", "true"), ("show_tray", "false")] {
+        e.set_device_setting(key.into(), value.into())
+            .await
+            .unwrap();
+    }
+    e.set_diagnostics(false).await.unwrap();
+    e.add_profile(profile("machine")).await.unwrap();
+    for key in [
+        "profile",
+        "roles",
+        "plugins",
+        "network",
+        "diagnostics",
+        "screen_lock",
+    ] {
+        assert!(e.set_device_setting(key.into(), "{}".into()).await.is_err());
+    }
+    let raw = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        raw.contains("# note") && raw.contains("option=9") && raw.contains("diagnostics = false")
+    );
+    let new = Engine::open(e.home.clone(), None, e.ports.clone()).unwrap();
+    assert_eq!(new.current_endpoints().profiles, [profile("machine")]);
+    let data: serde_json::Value =
+        serde_json::from_str(&new.device_settings().await.unwrap()).unwrap();
+    assert!(raw.contains("future_option=7 # future"));
+    assert!(data["appearance"].get("future_option").is_none());
+    assert!(new.home.desktop().warn_quit);
+    assert!(!new.home.desktop().show_tray);
+    assert_eq!(data["theme"], "light");
+    assert_eq!(data["appearance"]["size"], "large");
+    assert_eq!(data["appearance"]["accent"], "violet");
+    assert_eq!(data["appearance"]["lightPreset"], "day");
+    assert_eq!(data["appearance"]["dayAccent"], "gold");
+    assert_eq!(data["appearance"]["darkPreset"], "tinted");
+    assert_eq!(data["shot"]["theme"], "classic");
+    assert_eq!(data["appearance"]["quickReply"], false);
+    assert_eq!(data["appearance"]["doubleClickReply"], false);
+    assert_eq!(data["appearance"]["largeEmoji"], true);
+    for raw in [
+        r#"{"accent":"unknown"}"#,
+        r#"{"lightPreset":"tinted"}"#,
+        r#"{"darkPreset":"day"}"#,
+        r#"{"largeEmoji":"yes"}"#,
+        r#"{"quickReply":"yes"}"#,
+    ] {
+        assert!(
+            new.set_device_setting("appearance".into(), raw.into())
+                .await
+                .is_err()
+        );
+    }
+    assert!(data.get("profile").is_none());
 }

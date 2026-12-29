@@ -15,6 +15,7 @@ pub mod changes;
 pub mod channel;
 pub mod cipher;
 pub mod clock;
+pub mod commitments;
 pub mod fact;
 pub mod leakcheck;
 pub mod log;
@@ -40,7 +41,7 @@ use std::ops::{Deref, DerefMut};
 use std::path::Path;
 
 /// Storage handle accepted by world operations, including inside an atomic write.
-pub use rusqlite::Connection;
+pub use rusqlite::{Connection, version as sqlite_version};
 
 pub use types::*;
 
@@ -93,6 +94,9 @@ pub enum Error {
         channel: ChannelId,
     },
 
+    #[error("this save requires another app version or unsupported features")]
+    Incompatible,
+
     #[error("invalid: {0}")]
     Invalid(String),
 
@@ -143,11 +147,17 @@ impl World {
     }
 
     fn from_connection(mut conn: Connection) -> Result<Self> {
+        // Closing even a read-only transaction on a writable connection
+        // can checkpoint a WAL. Leave both files alone on every rejection.
+        use rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE as NO_CHECKPOINT;
+        let old = conn.db_config(NO_CHECKPOINT)?;
+        conn.set_db_config(NO_CHECKPOINT, true)?;
+        setup(&mut conn)?;
+        conn.set_db_config(NO_CHECKPOINT, old)?;
         // One file at rest: a rollback journal exists only while a write is in flight, so
         // a save is never a file plus a log. A file written in WAL mode is converted; if
         // another process still holds it open that waits or keeps WAL, and either is safe.
         let _ = conn.pragma_update_and_check(None, "journal_mode", "DELETE", |_| Ok(()));
-        setup(&mut conn)?;
         Ok(Self { conn })
     }
 
@@ -284,6 +294,10 @@ pub fn check_file(path: impl AsRef<Path>, key: Option<&str>) -> Result<()> {
         Error::Locked if cipher::is_encrypted(path.as_ref()) => Error::Locked,
         _ => invalid("not a readable database"),
     })?;
+    conn.set_db_config(
+        rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+        true,
+    )?;
     let quick: String = conn
         .pragma_query_value(None, "quick_check", |row| row.get(0))
         .map_err(|_| invalid("not a database"))?;
@@ -324,6 +338,11 @@ pub fn check_file(path: impl AsRef<Path>, key: Option<&str>) -> Result<()> {
 /// under the same `key` as the source. `dest` must not exist.
 pub fn copy_file(src: impl AsRef<Path>, dest: impl AsRef<Path>, key: Option<&str>) -> Result<()> {
     let conn = cipher::connect_existing(src.as_ref(), key)?;
+    // Import must leave a detached source and its uncheckpointed WAL intact.
+    conn.set_db_config(
+        rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+        true,
+    )?;
     cipher::export_to(&conn, dest.as_ref(), key)
 }
 
@@ -667,6 +686,29 @@ mod tests {
             assert!(db.prepare("SELECT * FROM main.log_entry").is_err());
             assert!(db.prepare("SELECT log_segment FROM main.channel").is_err());
         }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn import_does_not_checkpoint_the_source_on_last_close() {
+        let dir = scratch("detached-wal");
+        let src = dir.join("src.sqlite");
+        let wal = dir.join("src.sqlite-wal");
+        let w = World::open(&src).unwrap();
+        w.pragma_update(None, "journal_mode", "WAL").unwrap();
+        w.set_db_config(
+            rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+            true,
+        )
+        .unwrap();
+        w.execute("INSERT INTO save_meta VALUES ('optional', 'v')", [])
+            .unwrap();
+        drop(w);
+        let snapshot = || (std::fs::read(&src).unwrap(), std::fs::read(&wal).unwrap());
+        let before = snapshot();
+        assert!(!before.1.is_empty());
+        copy_file(&src, dir.join("copy.sqlite"), None).unwrap();
+        assert_eq!(snapshot(), before);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

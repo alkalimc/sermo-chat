@@ -71,11 +71,25 @@ pub(crate) struct Turn {
     /// Host only: the user wrote this turn, so the actions that need the user's say-so
     /// may run.
     pub authorized: bool,
+    /// Deferred until the same transaction as the visible reply.
+    pub question: Option<world::message::Message>,
+    pub replaying: bool,
+    progress: bool,
+    pub(crate) acknowledged: bool,
+    pub(crate) receipts: Vec<tokio::sync::oneshot::Sender<Result<()>>>,
+    pub(crate) visible: Option<Arc<std::sync::atomic::AtomicBool>>,
+    pub replacing: Vec<world::FactId>,
+    pub commitments: Vec<world::commitments::Change>,
+    pub opening_fact: Option<world::fact::Fact>,
+    pub claim: Option<world::commitments::Claim>,
     /// Only an original message to the host can supply a world-visible note.
     pub note_source: Option<String>,
     /// The harness's wrap-up turn: the only place `wrapup` may be called.
     pub wrapup: bool,
     draft: Option<OpenDraft>,
+    /// Fresh openings commit the message and its delivery together, before
+    /// any MessageAdded event. Regenerations reuse their previous delivery.
+    pub opening: Option<world::seed::Opening>,
     /// Only a committed reply may be attached to a seed.
     pub message: Option<MessageId>,
     pub text: String,
@@ -100,8 +114,8 @@ pub(crate) struct Turn {
     /// A line this turn's person is to post in a group, once the turn is over: the group
     /// and the words.
     pub say: Option<(ChannelId, String)>,
-    /// `profile/model` of the last call, for the diagnostics log.
-    pub model: String,
+    started: std::time::Instant,
+    pub(crate) attempts: u32,
     /// A person's opening for a promise that fell due: the person may act on it within
     /// their means, a line in a group they are in included.
     pub promise: bool,
@@ -139,9 +153,20 @@ impl Turn {
             speaker,
             shape,
             authorized: false,
+            question: None,
+            replaying: false,
+            progress: false,
+            acknowledged: false,
+            receipts: vec![],
+            visible: None,
+            replacing: Vec::new(),
+            commitments: Vec::new(),
+            opening_fact: None,
+            claim: None,
             note_source: None,
             wrapup: false,
             draft: None,
+            opening: None,
             message: None,
             text: String::new(),
             actions: Vec::new(),
@@ -155,7 +180,8 @@ impl Turn {
             material: String::new(),
             compacted: false,
             say: None,
-            model: String::new(),
+            started: std::time::Instant::now(),
+            attempts: 0,
             promise: false,
             reminder: false,
             private_instructions: None,
@@ -169,7 +195,7 @@ impl Turn {
         self.guest_context.is_some() || self.guidance.is_some()
     }
 
-    fn private_request(&self) -> bool {
+    pub(crate) fn private_request(&self) -> bool {
         self.private_instructions.is_some() || self.guest_context.is_some()
     }
 
@@ -202,6 +228,7 @@ impl Drop for ActivityGuard<'_> {
                 self.tag,
                 self.channel,
                 &self.speaker,
+                None,
                 ActivityState::Failed {
                     reason: ActivityFailure::Cancelled,
                 },
@@ -215,6 +242,7 @@ fn failure(e: &Error) -> ActivityFailure {
         Error::RateLimited { .. } => ActivityFailure::RateLimited,
         Error::QuotaExhausted { .. } => ActivityFailure::QuotaExhausted,
         Error::ImageRejected { .. } => ActivityFailure::ImageUnsupported,
+        Error::DocumentRejected => ActivityFailure::DocumentUnsupported,
         Error::Refused => ActivityFailure::Refused,
         Error::TimedOut { .. } => ActivityFailure::TimedOut,
         _ => ActivityFailure::Error,
@@ -304,6 +332,15 @@ impl Agent {
     ) -> Result<([String; 3], Vec<i64>)> {
         let ctx = self.ctx(names);
         let c = channel::get(conn, ch)?;
+        let previous = world::settings::previous_names(conn)?;
+        let with_rename = |mut block: String| {
+            if !previous.is_empty() {
+                let old = serde_json::to_string(&previous).unwrap_or_default();
+                block.push('\n');
+                block.push_str(&ctx.wording.fill("harness.renamed", names, &[("old", &old)]));
+            }
+            block
+        };
         let summary = summary.map(|s| crate::budget::clip(&s.text, carry / 2));
         // Before the corpus lock below: `recent` takes it too.
         let (recent, recent_ms): (Vec<(String, String)>, Vec<i64>) = match tail {
@@ -341,7 +378,7 @@ impl Agent {
                     here: Vec::new(),
                 },
             );
-            return Ok(([a, String::new(), c_block], Vec::new()));
+            return Ok(([a, String::new(), with_rename(c_block)], Vec::new()));
         }
         // The character and its choices survive switching tool transports.
         let a = assemble::block_a(&ctx, c.kind == ChannelKind::Group, false);
@@ -480,7 +517,7 @@ impl Agent {
             .filter(|f| world::fact::is_open(f))
             .map(|f| f.id.0)
             .collect();
-        Ok(([a, b, c_block], pending))
+        Ok(([a, b, with_rename(c_block)], pending))
     }
 
     /// Rehydrate the same attribution as a freshly forwarded message. The stored
@@ -592,7 +629,7 @@ impl Agent {
         let names = self.names_now(&conn)?;
         let shape = self.shape_for(&role, kind, &names);
         let roll = &self.config.agent.roll;
-        let carry = roll.eighth_bytes(roll.window(role.model.context_window));
+        let carry = roll.eighth_bytes(roll.window(role.model.effective_context_window()));
         let ([a, b, c], pending) = self.prefix(&conn, ch, &names, opening, tail, carry)?;
         let id = log::open_segment(
             &conn,
@@ -727,7 +764,7 @@ impl Agent {
         if !role.per_request() && roll.tokens(material) as f64 > roll.threshold(c) {
             return Ok(Some(Roll::Material));
         }
-        let window = roll.window(role.model.context_window);
+        let window = roll.window(role.model.effective_context_window());
         let known = self
             .filled
             .lock()
@@ -757,29 +794,23 @@ impl Agent {
         ch: ChannelId,
         before: MessageId,
     ) -> Result<(SegmentId, Option<u32>)> {
-        let cut = Some(before);
-        let seg = match self.must_roll(ch, None)? {
-            None => {
-                let seg = self.current_segment(ch)?;
-                let entries = log::entries(&self.db(), seg)?;
-                for entry in entries.iter().rev().filter(|e| e.role == Role::User) {
-                    if !self.is_wrapup_request(seg, &entry.bytes)? {
-                        return Ok((seg, Some(entry.seq + 1)));
-                    }
+        let roll = self.must_roll(ch, None)?;
+        if roll.is_none() {
+            let seg = self.current_segment(ch)?;
+            let entries = log::entries(&self.db(), seg)?;
+            for entry in entries.iter().rev().filter(|e| e.role == Role::User) {
+                if !self.is_wrapup_request(seg, &entry.bytes)? {
+                    return Ok((seg, Some(entry.seq + 1)));
                 }
-                self.open_without_log(ch, cut)?
             }
-            Some(Roll::Revoked) => self.open_segment(ch, None, None)?,
-            Some(Roll::Settled) => self.open_segment(
-                ch,
-                None,
-                Some(Tail {
-                    before: cut,
-                    span: None,
-                }),
-            )?,
-            Some(_) => self.open_without_log(ch, cut)?,
-        };
+        }
+        // A saved summary can already include the reply being regenerated.
+        // Use the surviving transcript only. Keep the summary for rollback.
+        let tail = (!matches!(roll, Some(Roll::Revoked))).then_some(Tail {
+            before: Some(before),
+            span: None,
+        });
+        let seg = self.open_segment(ch, None, tail)?;
         Ok((seg, None))
     }
 
@@ -820,11 +851,7 @@ impl Agent {
             Err(Error::Endpoint { detail }) if context_exceeded(&detail) => {
                 // A smaller upstream limit can reject even the summary call.
                 // Carry the last saved summary and bounded transcript once.
-                self.note_wrapup(
-                    ch,
-                    "wrapup exceeded window",
-                    "using the recent conversation",
-                );
+                self.note_wrapup(diag::Event::ContextExceeded);
                 return self.open_without_log(ch, before);
             }
             Err(error) => return Err(error),
@@ -1177,11 +1204,29 @@ impl Agent {
                     .fill("harness.picture_unseen", &names, &[])
             },
         );
+        // Only this turn can authorize transmitting a file. History keeps the
+        // filename without re-uploading private bytes on every later request.
+        let mut sent_document = false;
+        let last_item = log.items.iter().rposition(|m| m.role == model::Role::User);
+        for (i, m) in log.items.iter_mut().enumerate() {
+            for p in &mut m.parts {
+                if let model::Part::Document { name, mime, .. } = p {
+                    if Some(i) == last_item && !turn.wrapup {
+                        if !role.accepts_document(mime) {
+                            return Err(Error::DocumentRejected);
+                        }
+                        sent_document = true;
+                    } else {
+                        *p = model::Part::Text(format!("[{name}]"));
+                    }
+                }
+            }
+        }
         let items = &log.items;
-        turn.model = model_key.clone();
+
         let wrapup = turn.wrapup;
         let roll = &self.config.agent.roll;
-        let window = roll.window(role.model.context_window);
+        let window = roll.window(role.model.effective_context_window());
         let room =
             (f64::from(window) * roll.window_margin * roll.bytes_per_token.max(0.1)) as usize;
         let build = |messages: &[Message], retry: bool| {
@@ -1221,10 +1266,11 @@ impl Agent {
             } else {
                 first_by
             };
+            turn.attempts = turn.attempts.saturating_add(1);
             let mut events = match tokio::time::timeout_at(open_by, ep.stream(&req)).await {
                 Ok(Ok(events)) => events,
                 Ok(Err(e)) => {
-                    let error = self.picture_refusal(e, sent_picture, &model_key);
+                    let error = self.attachment_refusal(e, sent_picture, sent_document, &model_key);
                     // No response or tool side effect has been emitted yet.
                     if !size_retry
                         && !wrapup
@@ -1241,9 +1287,20 @@ impl Agent {
                     }
                     return Err(error);
                 }
-                Err(_) => return Err(self.timed_out(turn, open_by - started)),
+                Err(_) => {
+                    self.record_usage(
+                        turn,
+                        seg,
+                        &role.model.id,
+                        &role,
+                        model::Usage::default(),
+                        None,
+                    )?;
+                    return Err(self.timed_out(turn, open_by - started));
+                }
             };
             let mut began = !req.streams_deltas();
+            let mut first_text_ms = None;
             let mut done = None;
             let mut failure = None;
             // Text that may still turn out to be a canned refusal is held back, so a
@@ -1265,11 +1322,24 @@ impl Agent {
                     Ok(Some(event)) => event,
                     Ok(None) => break,
                     Err(_) => {
+                        self.record_usage(
+                            turn,
+                            seg,
+                            &role.model.id,
+                            &role,
+                            model::Usage::default(),
+                            None,
+                        )?;
                         failure = Some(self.timed_out(turn, by - started));
                         break;
                     }
                 };
                 began = true;
+                if first_text_ms.is_none()
+                    && matches!(&event, Ok(LlmEvent::TextDelta(s)) if !s.is_empty())
+                {
+                    first_text_ms = Some(started.elapsed().as_millis() as u64);
+                }
                 match event {
                     Ok(LlmEvent::TextDelta(delta))
                         if !turn.wrapup && !turn.private_request() && !text_mode =>
@@ -1295,7 +1365,12 @@ impl Agent {
                     Ok(LlmEvent::Done(r)) => done = Some(r),
                     Ok(_) => {}
                     Err(e) => {
-                        failure = Some(self.picture_refusal(e, sent_picture, &model_key));
+                        failure = Some(self.attachment_refusal(
+                            e,
+                            sent_picture,
+                            sent_document,
+                            &model_key,
+                        ));
                         break;
                     }
                 }
@@ -1319,6 +1394,23 @@ impl Agent {
                     .unwrap_or_else(|e| e.into_inner())
                     .remove(&model_key);
             }
+            // Transport timing is per request (including each tool round).
+            // Never include the text, model IDs, tool names, arguments or routing keys.
+            let mut record = self.turn_record(turn, diag::Event::Completed);
+            record.operation = Some(diag::Operation::ModelRequest);
+            record.elapsed_ms = Some(started.elapsed().as_millis() as u64);
+            record.first_text_ms = first_text_ms;
+            let usage = reply.usage;
+            let input = usage
+                .uncached_in
+                .saturating_add(usage.cached_in)
+                .saturating_add(usage.cache_write_in);
+            if input > 0 || usage.output > 0 {
+                record.input_tokens = Some(input);
+                record.cache_read_tokens = Some(usage.cached_in);
+                record.output_tokens = Some(usage.output);
+            }
+            diag::record(&self.config.logs, record);
             // Validate the whole envelope before streaming any of its bytes.
             let mut reply = reply;
             let valid = turn.wrapup || mode.decode(&mut reply, &shape.tools, items.len(), last);
@@ -1361,7 +1453,14 @@ impl Agent {
                 }
             }
             if let Some(why) = why {
-                self.diagnose_why(turn, "refused", why, &reply.text());
+                let rule = match why {
+                    "json" => diag::Rule::Json,
+                    "boilerplate" => diag::Rule::Boilerplate,
+                    "canned" => diag::Rule::Canned,
+                    "empty" => diag::Rule::Empty,
+                    _ => diag::Rule::Other,
+                };
+                self.diagnose(turn, diag::Event::Refused, Some(rule));
             }
             if refused && !retried {
                 // A fresh request, paid like any other; the refusal is not kept. A long
@@ -1408,26 +1507,31 @@ impl Agent {
         Ok(reply)
     }
 
-    /// One line in the diagnostics log: what ended the turn and the first of the endpoint's
-    /// words.
-    pub(crate) fn diagnose(&self, turn: &Turn, what: &str, text: &str) {
-        self.diagnose_why(turn, what, "", text);
+    pub(crate) fn diagnose(&self, turn: &Turn, event: diag::Event, rule: Option<diag::Rule>) {
+        let mut row = self.turn_record(turn, event);
+        row.rule = rule;
+        diag::record(&self.config.logs, row);
     }
 
-    /// [`Agent::diagnose`] with the rule that ended the reply (`why` empty: none).
-    pub(crate) fn diagnose_why(&self, turn: &Turn, what: &str, why: &str, text: &str) {
-        let channel = turn.channel.to_string();
-        let mut fields = vec![
-            ("what", what),
-            ("channel", channel.as_str()),
-            ("speaker", turn.speaker.as_str()),
-            ("model", turn.model.as_str()),
-        ];
-        let why = why.replace(' ', "_");
-        if !why.is_empty() {
-            fields.push(("reason", why.as_str()));
-        }
-        diag::record(&self.config.logs, self.now().ms, &fields, text);
+    fn turn_record(&self, turn: &Turn, event: diag::Event) -> diag::Record {
+        let area = match turn.shape {
+            Shape::Direct => diag::Area::Direct,
+            Shape::Group => diag::Area::Group,
+            Shape::Host => diag::Area::Host,
+            Shape::Opening => diag::Area::Opening,
+            Shape::Interject => diag::Area::Interject,
+            Shape::Wrapup => diag::Area::Wrapup,
+        };
+        let mut row = diag::Record::new(self.now().ms, area, event);
+        row.calls = Some(turn.attempts);
+        row.elapsed_ms = Some(
+            turn.started
+                .elapsed()
+                .as_millis()
+                .try_into()
+                .unwrap_or(u64::MAX),
+        );
+        row
     }
 
     /// The names the speaker's lines must not start with: the interface adds them.
@@ -1484,7 +1588,7 @@ impl Agent {
             after_secs: after.as_secs(),
         };
         if !turn.wrapup {
-            self.diagnose_why(turn, "timed out", "", &e.to_string());
+            self.diagnose(turn, diag::Event::TimedOut, None);
         }
         e
     }
@@ -1492,7 +1596,20 @@ impl Agent {
     /// The error of a failed call. A client error on a request that carried a picture is
     /// taken as the endpoint refusing the picture (the answer rarely says so in a way that
     /// can be matched), and the model is remembered as not seeing.
-    fn picture_refusal(&self, e: model::Error, sent_picture: bool, model_key: &str) -> Error {
+    fn attachment_refusal(
+        &self,
+        e: model::Error,
+        sent_picture: bool,
+        sent_document: bool,
+        model_key: &str,
+    ) -> Error {
+        if sent_document {
+            return if e.rejects_document() {
+                Error::DocumentRejected
+            } else {
+                e.into()
+            };
+        }
         if sent_picture && e.rejects_image() {
             self.sightless
                 .lock()
@@ -1556,7 +1673,7 @@ impl Agent {
     }
 
     /// Cut a reply where it starts reproducing harness text, so neither the log nor the
-    /// message keeps it. What went is written to the diagnostics log.
+    /// message keeps it. Only the category of the cut reaches diagnostics.
     fn cut_leak(&self, turn: &Turn, mut reply: Response) -> Response {
         let full = reply.text();
         let marks = assemble::closing_marks(
@@ -1567,7 +1684,7 @@ impl Agent {
         let Some(at) = self.corpus.leaks.find(&full, false, false, &marks.list()) else {
             return reply;
         };
-        self.diagnose(turn, "leak cut", &full[at..]);
+        self.diagnose(turn, diag::Event::LeakCut, None);
         let mut seen = 0;
         reply.parts.retain_mut(|part| {
             let Part::Text(t) = part else { return true };
@@ -1609,6 +1726,14 @@ impl Agent {
     /// Show a piece of the reply as it arrives. A later step's text joins the earlier
     /// one on a new line, as stored.
     fn stream_delta(&self, turn: &mut Turn, streamed: &mut bool, mut delta: String) -> Result<()> {
+        // The source can be cancelled or changed by another client at any
+        // time. Publish a claimed reminder only after commit revalidates it.
+        if turn.claim.is_some() {
+            return Ok(());
+        }
+        if let Some(flag) = turn.visible.take() {
+            flag.store(true, std::sync::atomic::Ordering::Release);
+        }
         if !std::mem::replace(streamed, true) && !turn.text.is_empty() {
             delta.insert(0, '\n');
         }
@@ -1632,7 +1757,7 @@ impl Agent {
         let now = self.now();
         let conn = self.db();
         let tier = world::settings::intensity(&conn)?;
-        let status = quota::status(&conn, tier, now.ms, &self.config.world.quota)?;
+        let status = quota::status(&conn, tier, now, &self.config.world.quota)?;
         let view = crate::view::quota_status(&conn, &status, now, &self.config.world)?;
         drop(conn);
         self.emit(Event::QuotaChanged(QuotaChanged { status: view }));
@@ -1654,6 +1779,10 @@ impl Agent {
     }
 
     pub(crate) fn show_action(&self, turn: &mut Turn, action: ToolAction) -> Result<()> {
+        if turn.claim.is_some() {
+            turn.actions.push(action);
+            return Ok(());
+        }
         let id = self.message_for(turn)?;
         self.emit(Event::ToolCalled(ToolCalled {
             channel: crate::view::channel_id(turn.channel),
@@ -1665,11 +1794,19 @@ impl Agent {
         Ok(())
     }
 
-    fn announce(&self, tag: TurnTag, channel: ChannelId, speaker: &Actor, state: ActivityState) {
+    fn announce(
+        &self,
+        tag: TurnTag,
+        channel: ChannelId,
+        speaker: &Actor,
+        question: Option<MessageId>,
+        state: ActivityState,
+    ) {
         self.emit_scoped(
             Event::TurnActivity(TurnActivity {
                 channel: crate::view::channel_id(channel),
                 author: crate::view::author(speaker),
+                question: question.map(crate::view::message_id),
                 state,
             }),
             Some(tag),
@@ -1681,7 +1818,13 @@ impl Agent {
         if turn.wrapup || turn.activity.as_ref() == Some(&state) {
             return;
         }
-        self.announce(turn.tag, turn.channel, &turn.speaker, state.clone());
+        self.announce(
+            turn.tag,
+            turn.channel,
+            &turn.speaker,
+            turn.question.as_ref().map(|q| q.id),
+            state.clone(),
+        );
         turn.activity = Some(state);
     }
 
@@ -1697,25 +1840,76 @@ impl Agent {
         };
         let out = self.run_steps(turn, max_steps).await;
         if out.is_err() {
-            // What the screen showed before the failure is the message, not an empty row.
-            let _ = self.finish_message(turn);
+            // Partial text must never commit a pending tool or a reminder.
+            if turn.claim.is_some() || !turn.commitments.is_empty() {
+                turn.commitments.clear();
+                turn.actions.clear();
+                turn.text.clear();
+                let removed = turn.discard_draft(&self.db());
+                if let Ok(Some(id)) = removed {
+                    self.emit_scoped(
+                        Event::MessageRemoved(api::events::MessageRemoved {
+                            channel: crate::view::channel_id(turn.channel),
+                            message: crate::view::message_id(id),
+                        }),
+                        Some(turn.tag),
+                    );
+                }
+            } else {
+                let _ = self.finish_message(turn);
+            }
         }
         guard.ended = true;
         let end = match &out {
             Ok(()) => ActivityState::Done,
             Err(e) => {
                 // A refusal already left its own line, with the words.
-                if !matches!(e, Error::Refused) && !turn.wrapup {
-                    self.diagnose(turn, "failed", &e.to_string());
+                if !matches!(e, Error::Refused | Error::TimedOut { .. }) && !turn.wrapup {
+                    let event = match e {
+                        Error::RateLimited { .. } => diag::Event::RateLimited,
+                        Error::DocumentRejected => diag::Event::UnsupportedDocument,
+                        Error::ImageRejected { .. } => diag::Event::UnsupportedImage,
+                        Error::Endpoint { detail } if context_exceeded(detail) => {
+                            diag::Event::ContextExceeded
+                        }
+                        Error::Endpoint { .. } => diag::Event::Endpoint,
+                        _ => diag::Event::Failed,
+                    };
+                    self.diagnose(turn, event, None);
                 }
                 ActivityState::Failed { reason: failure(e) }
             }
         };
         self.set_activity(turn, end);
+        for receipt in turn.receipts.drain(..) {
+            let _ = receipt.send(out.as_ref().map(|_| ()).map_err(|e| match e {
+                Error::TimedOut { after_secs } => Error::TimedOut {
+                    after_secs: *after_secs,
+                },
+                Error::Refused => Error::Refused,
+                _ => Error::Endpoint {
+                    detail: "lookup continuation failed".into(),
+                },
+            }));
+        }
         out
     }
 
+    pub(crate) fn interrupted_usage(&self, turn: &Turn) -> Result<()> {
+        let seg = self.current_segment(turn.channel)?;
+        let (role, _) = self.role_for(self.turn_kind(turn)?)?;
+        self.record_usage(
+            turn,
+            seg,
+            &role.model.id,
+            &role,
+            model::Usage::default(),
+            None,
+        )
+    }
+
     async fn run_steps(&self, turn: &mut Turn, max_steps: u32) -> Result<()> {
+        let mut window = self.steering.listen(turn);
         let max_steps = if turn.speech_only() {
             1
         } else {
@@ -1729,7 +1923,11 @@ impl Agent {
                 ToolChoice::Auto
             };
             self.set_activity(turn, ActivityState::Thinking);
-            let reply = self.call(turn, choice).await?;
+            let reply = if let Some(w) = window.as_mut().filter(|_| step > 0) {
+                w.continuation(self, turn, choice).await?
+            } else {
+                self.call(turn, choice).await?
+            };
             let text =
                 assemble::visible_text(&reply.text(), (&self.corpus.scene.0, &self.corpus.scene.1));
             let calls: Vec<_> = reply.tool_calls().collect();
@@ -1742,12 +1940,40 @@ impl Agent {
             if calls.is_empty() || turn.speech_only() {
                 break;
             }
+            // Only read-only lookups are safe to redirect. A side effect
+            // needs its original authority and its own acknowledgement.
+            if !calls.iter().all(|(_, name, _)| {
+                matches!(
+                    *name,
+                    "search" | "get_chunk" | "recent" | "list_channels" | "birthdays" | "digest"
+                )
+            }) {
+                window = None;
+            }
+            if window.is_some() && step == 0 && !last && !turn.text.trim().is_empty() {
+                let marks = assemble::closing_marks(
+                    &self.corpus.wording,
+                    false,
+                    turn.speaker.person().is_some(),
+                );
+                if assemble::split_closing(&turn.text, marks).text == turn.text {
+                    turn.progress = true;
+                    let sent = self.finish_message(turn);
+                    turn.progress = false;
+                    sent?;
+                    turn.acknowledged = turn.message.is_some();
+                    turn.text.clear();
+                    turn.message = None;
+                } else {
+                    window = None;
+                }
+            }
             let seg = self.current_segment(turn.channel)?;
             let mut results = Vec::with_capacity(calls.len());
             let (role, _) = self.role_for(self.turn_kind(turn)?)?;
             let roll = &self.config.agent.roll;
             let quarter = roll
-                .eighth_bytes(roll.window(role.model.context_window))
+                .eighth_bytes(roll.window(role.model.effective_context_window()))
                 .saturating_mul(2);
             let share = (quarter / calls.len()).max(256);
             for (id, name, args) in &calls {
@@ -1817,26 +2043,95 @@ impl Agent {
         reply: Option<MessageId>,
         meta: &MessageMeta,
     ) -> Result<()> {
+        if let Some(c) = &turn.claim {
+            let conn = self.db();
+            if !c.valid(&conn)? {
+                turn.discard_draft(&conn)?;
+                if let Some(seg) = log::current_id(&conn, turn.channel)? {
+                    log::discard(&conn, seg)?;
+                }
+                turn.actions.clear();
+                turn.text.clear();
+                return Ok(());
+            }
+        }
         let id = self.message_for(turn)?;
         let actions = (!turn.actions.is_empty())
             .then(|| serde_json::to_value(&turn.actions))
             .transpose()?;
-        let meta = (!meta.is_empty())
+        let mut meta = (!meta.is_empty())
             .then(|| serde_json::to_value(meta))
             .transpose()?;
+        if (turn.progress || turn.acknowledged)
+            && let Some(q) = &turn.question
+        {
+            meta.get_or_insert_with(|| serde_json::json!({}))[if turn.progress {
+                "progress_for"
+            } else {
+                "lookup_answer_for"
+            }] = serde_json::json!(q.id.0);
+        }
         let conn = self.db();
         let draft = turn.draft.as_mut().expect("reserved above");
         let stored = world::atomic(&conn, |conn| {
+            let mut valid = match &turn.claim {
+                Some(c) => c.valid(conn)?,
+                None => true,
+            };
+            if valid && let Some(opening) = &turn.opening {
+                valid = !turn.opening_fact.as_ref().is_some_and(|before| {
+                    world::fact::get(conn, before.id).as_ref().ok() != Some(before)
+                }) && world::seed::delivered(conn, opening, id, self.now().ms)?;
+            }
+            if !valid {
+                draft.row.discard(conn)?;
+                if let Some(seg) = log::current_id(conn, turn.channel)? {
+                    log::discard(conn, seg)?;
+                }
+                return Ok(None);
+            }
+            if !turn.commitments.is_empty() {
+                let question = turn
+                    .question
+                    .as_ref()
+                    .ok_or_else(|| world::Error::Invalid("no source for commitment".into()))?;
+                world::commitments::commit(
+                    conn,
+                    question,
+                    &turn.speaker,
+                    &turn.commitments,
+                    &turn.replacing,
+                    &mut meta,
+                    self.now().ms,
+                )?;
+            }
             let target = Self::quote(conn, turn.channel, id, reply)?;
             draft
                 .row
                 .complete(conn, &turn.text, actions.as_ref(), meta.as_ref(), target)
+                .map(Some)
         })?;
         draft.owner = None;
         turn.draft = None;
+        let Some(stored) = stored else {
+            drop(conn);
+            turn.actions.clear();
+            turn.text.clear();
+            self.emit_scoped(
+                Event::MessageRemoved(api::events::MessageRemoved {
+                    channel: crate::view::channel_id(turn.channel),
+                    message: crate::view::message_id(id),
+                }),
+                Some(turn.tag),
+            );
+            return Ok(());
+        };
         turn.message = Some(id);
         let shown = crate::view::message(&conn, &stored, self.now().offset_min);
         drop(conn);
+        if !turn.commitments.is_empty() {
+            self.changed(vec![api::events::WorldChange::Digest]);
+        }
         turn.actions.clear();
         self.emit_scoped(
             Event::MessageAdded(MessageAdded { message: shown }),

@@ -117,6 +117,7 @@ pub struct Agent {
     /// Held while the quota status is read and sent, so a stale status never overtakes
     /// a fresher one at the UI.
     pub(crate) quota_events: Mutex<()>,
+    pub(crate) steering: crate::steering::Registry,
     /// Last measured context per channel. Ignore measurements for a previous
     /// segment and estimate from bytes until the first call on the new one.
     pub(crate) filled: Mutex<HashMap<ChannelId, (SegmentId, u64)>>,
@@ -144,13 +145,14 @@ impl Agent {
         let folio = parts.index.folio();
         let manifest = folio.manifest();
         use projection::compatibility::{check_chat, pack_conflict, running, stamp_view};
-        check_chat(manifest)?;
+        let save_range = check_chat(folio)?;
         let saved = stamp_view(world::meta::read(&parts.world)?);
-        if pack_conflict(&saved, &running(Some(manifest))).is_some() {
+        if pack_conflict(&saved, &running(Some(manifest), save_range)).is_some() {
             return Err(crate::error::Error::Invalid("save_pack".into()));
         }
-        let wording = Wording::new(&manifest.wording);
-        let descriptions: Descriptions = manifest
+        let conversation = folio.conversation()?;
+        let wording = Wording::new(&conversation.wording);
+        let descriptions: Descriptions = conversation
             .wording
             .iter()
             .filter(|(k, _)| k.starts_with("tool."))
@@ -158,11 +160,11 @@ impl Agent {
             .collect();
         let corpus = Corpus {
             host_name: wording.get("host.name").to_owned(),
-            placeholder: manifest.user_placeholder.clone(),
-            scene: manifest.scene_marker.clone(),
+            placeholder: conversation.user_placeholder.clone(),
+            scene: conversation.scene_marker.clone(),
             personas: parts.personas,
-            year_offset: manifest.year_offset as i32,
-            holidays: manifest
+            year_offset: conversation.year_offset as i32,
+            holidays: conversation
                 .holidays
                 .iter()
                 .fold(Default::default(), |mut m, h| {
@@ -172,14 +174,14 @@ impl Agent {
                     m
                 }),
             cjk: manifest.segmenter_name() == "jieba"
-                || manifest
+                || conversation
                     .wording
                     .values()
                     .any(|v| v.chars().any(assemble::is_cjk)),
             shared_tools: api::tools::shared_tools(&descriptions),
             host_tools: api::tools::host_tools(&descriptions),
             rules: Rules::new(&wording),
-            leaks: Leaks::new(&wording, &manifest.user_placeholder),
+            leaks: Leaks::new(&wording, &conversation.user_placeholder),
             wording,
         };
         // A reused World may still hold another agent's in-memory requests.
@@ -197,6 +199,7 @@ impl Agent {
             locks: ChannelLocks::default(),
             planner: tokio::sync::Mutex::new(()),
             quota_events: Mutex::new(()),
+            steering: Default::default(),
             filled: Mutex::new(HashMap::new()),
             sightless: Mutex::new(HashSet::new()),
             daily_planned: Mutex::new(None),

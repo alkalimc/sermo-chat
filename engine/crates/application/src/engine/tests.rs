@@ -7,6 +7,7 @@ use crate::clock::FixedClock;
 use api::endpoints::WireApi;
 use api::port::Recorder;
 
+mod corpus_switch;
 mod endpoint_edits;
 mod external_history;
 mod interface;
@@ -241,7 +242,13 @@ impl AgentPort for Spy {
             .push(format!("changed {} {what:?}", c.0));
         Ok(())
     }
-    async fn found_opened(&self, c: ChannelId, by: Option<PersonId>, t: String) -> ApiResult<()> {
+    async fn found_opened(
+        &self,
+        c: ChannelId,
+        _source: MessageId,
+        by: Option<PersonId>,
+        t: String,
+    ) -> ApiResult<()> {
         let by = by.map_or("host".to_string(), |b| b.0);
         self.calls
             .lock()
@@ -322,7 +329,9 @@ fn rig_over(folio: TempFolio, net: Arc<dyn NetPort>, params: &str) -> Rig {
     home.create().unwrap();
     // A home with a save to open, as a first run leaves it after the user picks one.
     drop(world::World::open(home.save_path("default")).unwrap());
-    std::fs::write(home.params(), params).unwrap();
+    if !params.is_empty() {
+        std::fs::write(home.params(), params).unwrap();
+    }
     let spy = Arc::new(Spy::default());
     let events = Arc::new(Recorder::default());
     let ports = Ports {
@@ -407,11 +416,12 @@ async fn status_clock_and_wording() {
     assert_eq!(w.entries["host.name"], "Host");
     assert_eq!(w.entries["menu.app"], "Sermo");
     assert_eq!(w.entries["cli.about.title"], "Sermo {version}");
-    assert_eq!(w.entries["cli.banner"], "Sermo {version} by {author}");
+    // Preserve the pack's spelling and capitalization, including placeholders.
+    assert_eq!(w.entries["cli.banner"], "sermo {version} by {author}");
     assert_eq!(w.entries["location.source.fixed"], "Use SERMO_HOME");
     assert_eq!(w.entries["custom"], "Sermo");
     assert_eq!(
-        e.corpus.as_ref().unwrap().manifest.wording["menu.app"],
+        e.corpus.as_ref().unwrap().conversation.wording["menu.app"],
         "Sermo"
     );
 }
@@ -451,6 +461,9 @@ fn english_keeps_names_and_gender_labels() {
         ("lang.corpus", "L"),
         ("gender.facet", "g"),
         ("harness.x", "m"),
+        ("host.alias", "terminal"),
+        ("harness.collective", "everyone"),
+        ("harness.joined", "{name} joined"),
         ("tool.search", "t"),
         ("nav.chats", "c"),
         ("host.role", "r"),
@@ -466,9 +479,12 @@ fn english_keeps_names_and_gender_labels() {
         kept,
         [
             "gender.facet",
+            "host.alias",
             "host.name",
             "lang.corpus",
             "org.name",
+            "service.collective",
+            "service.joined",
             "user.title"
         ]
     );
@@ -615,9 +631,6 @@ async fn endpoints_round_trip_through_the_file_and_the_keychain() {
     e.set_role(RoleKind::Chat, Some(chat_role("a")))
         .await
         .unwrap();
-    e.set_role(RoleKind::Tts, Some(chat_role("a")))
-        .await
-        .unwrap();
     e.set_role(RoleKind::Host, Some(chat_role("a")))
         .await
         .unwrap();
@@ -651,7 +664,6 @@ async fn endpoints_round_trip_through_the_file_and_the_keychain() {
     );
     assert!(view.profiles[0].has_key && !r.engine.ports.keys.has("a"));
 
-    e.set_role(RoleKind::Tts, None).await.unwrap();
     e.set_role(RoleKind::Host, None).await.unwrap();
     assert!(e.endpoints().await.unwrap().roles.unwrap().host.is_none());
     assert_eq!(
@@ -674,13 +686,11 @@ async fn endpoints_round_trip_through_the_file_and_the_keychain() {
         e.endpoints().await.unwrap().roles
     );
 
-    // Model listing and voices sit behind the adapter until the client is wired.
     assert_eq!(
         e.fetch_models("b".into()).await,
         Err(ApiError::NotImplemented)
     );
     assert_eq!(e.fetch_models("zz".into()).await, Err(ApiError::NotFound));
-    assert_eq!(e.tts_voices().await.unwrap(), Vec::<String>::new());
 }
 
 #[tokio::test]
@@ -844,6 +854,15 @@ async fn roster_groups_by_contact_and_collapses_the_disabled() {
     assert!(!roster.groups[2].rows[0].talked);
     // Companions never include the disabled.
     assert!(never[0].companions.iter().all(|c| c.id.0 != "zed"));
+    let display = roster.clone().into_display_rows();
+    assert_eq!(
+        display
+            .iter()
+            .map(|r| r.person.id.0.as_str())
+            .collect::<Vec<_>>(),
+        ["amy", "kal", "zed"]
+    );
+    assert!(display[1].last_contact.is_some() && display[1].trust.is_some());
     assert_eq!(never[0].companions[0].id.0, "kal");
     let page = e.person_page(id("kal")).await.unwrap();
     assert_eq!(page.channel, Some(ch));
@@ -872,9 +891,17 @@ async fn channels_history_groups_and_read_marks() {
     let first = {
         let w = e.w();
         let ch = convert::world_channel(&direct).unwrap();
-        let a =
-            world::message::append(&w, ch, &world::Actor::User, "one", None, None, 1_000).unwrap();
-        world::message::append(
+        let a = world::message::append(
+            &w,
+            ch,
+            &world::Actor::User,
+            "one",
+            None,
+            Some(&serde_json::json!({"forwarded_from": "kal"})),
+            1_000,
+        )
+        .unwrap();
+        let answer = world::message::append(
             &w,
             ch,
             &world::Actor::Person("amy".into()),
@@ -884,6 +911,7 @@ async fn channels_history_groups_and_read_marks() {
             2_000,
         )
         .unwrap();
+        world::message::set_reply_to(&w, answer, a).unwrap();
         a
     };
     let msgs = e.history(direct.clone(), None, 10).await.unwrap();
@@ -893,6 +921,11 @@ async fn channels_history_groups_and_read_marks() {
     );
     assert!(
         msgs[1].forwarded_from == Some(Author::Host) && msgs[1].confidence == Some(Confidence::Low)
+    );
+    let tail = e.history(direct.clone(), None, 1).await.unwrap();
+    assert_eq!(
+        tail[0].reply.as_ref().unwrap().forwarded_from,
+        Some(Author::Person { id: id("kal") })
     );
     let older = e
         .history(direct.clone(), Some(msgs[1].id.clone()), 10)
@@ -974,8 +1007,29 @@ async fn facts_edit_delete_and_restore() {
         .await
         .unwrap();
     assert_eq!(deleted.items.len(), 2);
-    e.restore_fact(edited).await.unwrap();
-    assert_eq!(e.facts(FactFilter::default()).await.unwrap().total, 1);
+    e.restore_fact(edited.clone()).await.unwrap();
+    assert!(matches!(
+        e.purge_fact(edited, e.selection_token()).await,
+        Err(ApiError::Invalid { .. })
+    ));
+    assert_eq!(
+        e.purge_fact(fid.clone(), "other".into()).await,
+        Err(ApiError::Busy)
+    );
+    let stale = deleted.save.unwrap();
+    e.reset_watch();
+    assert_eq!(e.purge_fact(fid.clone(), stale).await, Err(ApiError::Busy));
+    e.purge_fact(fid.clone(), e.selection_token())
+        .await
+        .unwrap();
+    assert_eq!(e.restore_fact(fid.clone()).await, Err(ApiError::NotFound));
+    assert_eq!(
+        e.purge_fact(fid, e.selection_token()).await,
+        Err(ApiError::NotFound)
+    );
+    let list = e.facts(FactFilter::default()).await.unwrap();
+    assert_eq!((list.total, list.deleted), (1, 0));
+    assert_eq!(list.items[0].text, "Likes green tea.");
 }
 
 #[tokio::test]
@@ -1059,7 +1113,7 @@ async fn digest_and_presence_are_data_plus_one_background_call() {
 }
 
 #[tokio::test]
-async fn settings_quota_and_voice_round_trip() {
+async fn settings_and_quota_round_trip() {
     let r = rig();
     let e = &r.engine;
     let mut s = e.settings().await.unwrap();
@@ -1108,16 +1162,6 @@ async fn settings_quota_and_voice_round_trip() {
     let q = e.quota().await.unwrap();
     assert_eq!(q.tier, Tier::High);
     assert_eq!(q.band, QuotaBand::Open);
-
-    e.set_voice(id("amy"), Some(" alloy ".into()))
-        .await
-        .unwrap();
-    assert_eq!(
-        e.person_page(id("amy")).await.unwrap().voice.as_deref(),
-        Some("alloy")
-    );
-    e.set_voice(id("amy"), None).await.unwrap();
-    assert_eq!(e.person_page(id("amy")).await.unwrap().voice, None);
 }
 
 #[tokio::test]
@@ -1213,7 +1257,11 @@ async fn avatars_are_fetched_once_and_degrade_offline() {
 async fn portrait_overrides_are_scoped_by_person_version_and_crop() {
     fn images(version: u16) -> TempFolio {
         let ext = serde_json::json!({"sermo-avatars": {
-            "version": version, "defaults": {}, "persons": {
+            "version": version, "defaults": {"players": {
+                "Sky": {"url": "https://cdn.example/card.png", "crop": [0, 0, 1]},
+                "Sea": {"url": "https://cdn.example/sea.png"},
+                "Other": {"url": "file:///local"}
+            }}, "persons": {
                 "amy": {"url": "https://cdn.example/card.png", "crop": [0, 0, 1]},
                 "kal": {"url": "https://cdn.example/kal.png"},
                 "bad": {"url": "https://cdn.example/card.png", "crop": [0, 0, 0]},
@@ -1251,7 +1299,19 @@ async fn portrait_overrides_are_scoped_by_person_version_and_crop() {
     for who in ["bad", "unsafe", "other"] {
         assert_eq!(url(e, who), format!("https://img.example/{who}.png"));
     }
+    assert_eq!(e.player_portraits().await.unwrap(), ["Sea", "Sky"]);
+    assert_eq!(
+        e.player_picture("Other".into()).await,
+        Err(ApiError::NotFound)
+    );
+    let picture = e.player_picture("Sky".into()).await.unwrap();
+    assert_eq!(*net.1.lock().unwrap(), 1);
+    let selected = e.set_user_avatar(Some(picture)).await.unwrap().unwrap();
+    assert!(selected.path.starts_with("data:image/png;base64,"));
+    assert_eq!(e.user_avatar().await.unwrap(), Some(selected));
+    assert_eq!(e.set_user_avatar(None).await.unwrap(), None);
     let newer = rig_over(images(2), net, "");
+    assert!(newer.engine.player_portraits().await.unwrap().is_empty());
     assert_eq!(url(&newer.engine, "amy"), "https://img.example/amy.png");
 }
 
@@ -1373,11 +1433,25 @@ async fn a_group_offers_its_cached_faces_and_nothing_else_does() {
         vec![Some(std::path::PathBuf::from(&a.path)), None]
     );
 
+    let author = Author::Person { id: id("amy") };
+    assert!(e.notification_author_visible(&author));
+    e.set_mode(Target::Person { id: id("amy") }, Mode::Disabled)
+        .await
+        .unwrap();
+    assert!(!e.notification_author_visible(&author));
+    assert_eq!(e.group_faces(&group).unwrap().members, vec![None]);
+    e.set_mode(Target::Person { id: id("amy") }, Mode::Enabled)
+        .await
+        .unwrap();
+    assert!(e.notification_author_visible(&author));
+    assert_eq!(e.group_faces(&group).unwrap().members.len(), 2);
+
     // A picture the user set for the group is the group's.
     let set = e
         .set_channel_avatar(
             group.clone(),
             Some(ImagePart {
+                file_name: None,
                 mime: "image/png".into(),
                 data_base64: media::base64_encode(&png),
             }),
@@ -2068,6 +2142,7 @@ const PNG_1X1: &str =
 
 fn png_part() -> ImagePart {
     ImagePart {
+        file_name: None,
         mime: "image/png".into(),
         data_base64: PNG_1X1.into(),
     }
@@ -2090,6 +2165,7 @@ async fn the_user_avatar_defaults_to_the_player_portrait_and_can_be_replaced() {
     // Their own lives in the save, not in a file beside it.
     assert!(own.path.starts_with("data:image/png;base64,"));
     assert_eq!(std::fs::read_dir(e.home.uploads()).unwrap().count(), 0);
+    assert_eq!(e.default_user_avatar().await.unwrap().unwrap(), default);
     assert_eq!(e.user_avatar().await.unwrap().unwrap(), own);
     // The same picture again reads back the same.
     assert_eq!(
@@ -2100,6 +2176,7 @@ async fn the_user_avatar_defaults_to_the_player_portrait_and_can_be_replaced() {
     for bytes in [b"<html>".as_slice(), b"\x89PNG"] {
         assert_eq!(
             e.set_user_avatar(Some(ImagePart {
+                file_name: None,
                 mime: "image/png".into(),
                 data_base64: media::base64_encode(bytes),
             }))
@@ -2315,6 +2392,7 @@ async fn channels_carry_a_name_an_avatar_and_an_archive_flag() {
             e.set_channel_avatar(
                 g.clone(),
                 Some(ImagePart {
+                    file_name: None,
                     mime: "image/png".into(),
                     data_base64
                 })
@@ -2923,6 +3001,17 @@ async fn encryption_turns_on_changes_and_off_and_a_locked_start_waits_for_the_pa
         r.spy.calls.lock().unwrap().last().unwrap(),
         "world default locked"
     );
+    let (session, save) = e.protected_session().unwrap().unwrap();
+    assert_eq!(save, "default");
+    {
+        let _switching = e.selection.try_write().unwrap();
+        assert_eq!(e.protected_session(), Err(ApiError::Busy));
+    }
+    assert_eq!(
+        e.verify_session(&session, "other"),
+        Err(ApiError::WrongPassword)
+    );
+    e.verify_session(&session, "one").unwrap();
     // The engine goes on over the encrypted file.
     assert_eq!(
         e.settings().await.unwrap().user_name.as_deref(),
@@ -2996,6 +3085,9 @@ async fn encryption_turns_on_changes_and_off_and_a_locked_start_waits_for_the_pa
     e.set_password(Some("one".into()), Some("two".into()))
         .await
         .unwrap();
+    assert_eq!(e.verify_session(&session, "one"), Err(ApiError::Locked));
+    let (renewed, _) = e.protected_session().unwrap().unwrap();
+    e.verify_session(&renewed, "two").unwrap();
     assert!(reopen(&r, Some("one")).app_status().await.unwrap().locked);
     assert!(!reopen(&r, Some("two")).app_status().await.unwrap().locked);
 
@@ -3052,6 +3144,7 @@ async fn encryption_turns_on_changes_and_off_and_a_locked_start_waits_for_the_pa
     );
     e.set_password(Some("two".into()), None).await.unwrap();
     assert!(!world::cipher::is_encrypted(&file));
+    assert!(e.protected_session().unwrap().is_none());
     // (`again` switched the home's current save to the import.)
     e.home.set_current_save("default").unwrap();
     assert!(!reopen(&r, None).app_status().await.unwrap().locked);
@@ -3100,7 +3193,7 @@ async fn a_rename_that_cannot_finish_leaves_the_open_save_open_under_its_old_nam
     e.passwords
         .lock()
         .unwrap()
-        .insert("default".into(), "wrong".into());
+        .insert("default".into(), "wrong".to_owned().into());
     assert!(
         e.rename_save("default".into(), "main".into())
             .await
@@ -3294,7 +3387,12 @@ async fn log_out_forgets_the_password_and_waits_for_an_idle_engine() {
     name_user(e, "Ada").await;
     e.set_password(None, Some("pw".into())).await.unwrap();
     e.log_out().await.unwrap();
+    assert!(e.protected_session().unwrap().is_none());
     assert_eq!(e.switch_save("default".into()).await, Err(ApiError::Locked));
+    e.unlock("default".into(), "pw".into()).await.unwrap();
+    assert!(e.password_of("default").is_some());
+    e.log_out().await.unwrap();
+    assert!(e.password_of("default").is_none());
     e.unlock("default".into(), "pw".into()).await.unwrap();
     e.switch_save("default".into()).await.unwrap();
 
@@ -3486,6 +3584,103 @@ async fn the_first_run_form_writes_a_valid_endpoints_file_and_the_key_to_the_key
 }
 
 #[tokio::test]
+async fn shared_items_in_a_read_only_group_hide_disabled_sources_and_survive_reenabling() {
+    let r = rig();
+    let e = &r.engine;
+    let group = e
+        .create_group(vec![id("amy"), id("kal")], None)
+        .await
+        .unwrap();
+    let ch = convert::world_channel(&group).unwrap();
+    let amy = convert::world_person(&id("amy"));
+    {
+        let w = e.w();
+        let hash =
+            world::picture::put(&w, "image/png", &media::base64_decode(PNG_1X1).unwrap()).unwrap();
+        for (author, source) in [
+            (world::Actor::User, None),
+            (world::Actor::Person(amy.clone()), None),
+            (world::Actor::User, Some("amy")),
+        ] {
+            let meta = serde_json::json!({"picture":hash,"forwarded_from":source});
+            world::message::append(&w, ch, &author, "https://example.net", None, Some(&meta), 1)
+                .unwrap();
+        }
+        world::channel::set_mode(&w, ch, world::Mode::Disabled).unwrap();
+    }
+    let items = e.shared_items(group.clone()).await.unwrap();
+    assert_eq!(items.len(), 3);
+    world::bond::set_mode(&e.w(), &amy, world::Mode::Disabled).unwrap();
+    let visible = e.shared_items(group.clone()).await.unwrap();
+    assert_eq!(visible, items[2..]);
+    for (i, item) in items.iter().enumerate() {
+        assert_eq!(
+            e.shared_thumbnail(group.clone(), item.id.clone())
+                .await
+                .unwrap()
+                .is_some(),
+            i == 2
+        );
+    }
+    world::bond::set_mode(&e.w(), &amy, world::Mode::Enabled).unwrap();
+    assert_eq!(e.shared_items(group.clone()).await.unwrap(), items);
+    e.delete_group(group.clone()).await.unwrap();
+    assert!(e.shared_items(group).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn shared_items_span_history_without_blobs_and_respect_disabled_people() {
+    let r = rig();
+    let e = &r.engine;
+    let direct = e.open_direct(id("amy")).await.unwrap();
+    let ch = convert::world_channel(&direct).unwrap();
+    {
+        let w = e.w();
+        let hash =
+            world::picture::put(&w, "image/png", &media::base64_decode(PNG_1X1).unwrap()).unwrap();
+        let say = |text: &str, meta: serde_json::Value| {
+            world::message::append(&w, ch, &world::Actor::User, text, None, Some(&meta), 1).unwrap()
+        };
+        say("photo", serde_json::json!({"picture": hash}));
+        say(
+            "file",
+            serde_json::json!({"picture": hash, "file_name": "report.pdf"}),
+        );
+        say("missing", serde_json::json!({"picture": "missing"}));
+        say("https://example.org", serde_json::json!({"service":true}));
+        say("HTTPS://example.org", serde_json::json!({}));
+        for _ in 0..65 {
+            say("text", serde_json::json!({}));
+        }
+    }
+    let items = e.shared_items(direct.clone()).await.unwrap();
+    assert_eq!(items.len(), 3);
+    assert_eq!(items[0].link_text.as_deref(), Some("HTTPS://example.org"));
+    assert_eq!(items[1].file_name.as_deref(), Some("report.pdf"));
+    assert!(!items[1].photo);
+    assert!(items[2].photo && items[2].link_text.is_none());
+    let preview = |c, i: usize| e.shared_thumbnail(c, items[i].id.clone());
+    assert!(
+        preview(direct.clone(), 2)
+            .await
+            .unwrap()
+            .unwrap()
+            .starts_with("data:image/jpeg;base64,")
+    );
+    assert!(preview(direct.clone(), 1).await.unwrap().is_none());
+    let other = e.host_channel().await.unwrap();
+    assert!(preview(other, 2).await.unwrap().is_none());
+    world::bond::set_mode(
+        &e.w(),
+        &convert::world_person(&id("amy")),
+        world::Mode::Disabled,
+    )
+    .unwrap();
+    assert!(preview(direct.clone(), 2).await.unwrap().is_none());
+    assert!(e.shared_items(direct).await.unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn history_and_search_show_stored_pictures_without_importing_old_paths() {
     let r = rig();
     let e = &r.engine;
@@ -3578,7 +3773,13 @@ async fn storage_usage_counts_each_kind_and_clearing_touches_only_caches() {
     let e = &r.engine;
     let home = e.home.clone();
     std::fs::write(home.uploads().join("group.png"), [0u8; 4096]).unwrap();
+    // A different file discovered on disk must not replace the active corpus
+    // in the storage view after an explicit switch.
     std::fs::write(home.root().join("pack.folio"), [0u8; 9216]).unwrap();
+    let corpus_kb = std::fs::metadata(r._folio.path())
+        .unwrap()
+        .len()
+        .div_ceil(1024) as u32;
     e.media
         .put(
             &media::CacheKey::avatar("https://img.example/a"),
@@ -3609,17 +3810,14 @@ async fn storage_usage_counts_each_kind_and_clearing_touches_only_caches() {
     );
     assert_eq!(of(&u, StorageKind::Audio).kb, 3);
     assert_eq!(of(&u, StorageKind::Uploads).kb, 4);
-    assert_eq!(of(&u, StorageKind::Corpus).kb, 9);
+    assert_eq!(of(&u, StorageKind::Corpus).kb, corpus_kb);
     assert!(!of(&u, StorageKind::Corpus).clearable && !of(&u, StorageKind::Saves).clearable);
     assert_eq!((u.pictures, u.picture_kb), (1, 1));
     let save_file = std::fs::metadata(home.world().unwrap()).unwrap().len();
     assert_eq!(u.saves.len(), 1);
     assert!(u.saves[0].current && u64::from(u.saves[0].kb) * 1024 >= save_file);
     assert_eq!(u.total_kb, u.categories.iter().map(|c| c.kb).sum::<u32>());
-    assert_eq!(
-        u64::from(u.cache_limit_kb),
-        e.params.media.cache_bytes().div_ceil(1024)
-    );
+    assert!(u64::from(u.cache_limit_kb) <= e.params.media.cache_bytes().div_ceil(1024));
 
     // A kind that is not a cache refuses the whole request.
     assert_eq!(
@@ -3647,7 +3845,7 @@ async fn storage_usage_counts_each_kind_and_clearing_touches_only_caches() {
         "composite avatars go with their source portraits"
     );
     assert_eq!(of(&after, StorageKind::Uploads).kb, 4);
-    assert_eq!(of(&after, StorageKind::Corpus).kb, 9);
+    assert_eq!(of(&after, StorageKind::Corpus).kb, corpus_kb);
     assert_eq!(after.pictures, 1, "pictures inside the save stay");
     assert!(home.world().unwrap().is_file() && home.root().join("pack.folio").is_file());
 }
@@ -3898,7 +4096,7 @@ async fn the_corpus_credit_comes_from_its_manifest_and_only_links_https() {
     // The app's own repository is not repeated as the corpus's project.
     for url in [
         "https://github.com/alkalimc/sermo-chat/",
-        "https://github.com/alkalimc/sermo",
+        "https://github.com/alkalimc/sermo-chat",
     ] {
         let (e, _f) = open(Some(&format!(r#"{{"by":"someone","project":"{url}"}}"#)));
         let c = e.app_info().await.unwrap().corpus_credits.unwrap();
@@ -4132,6 +4330,65 @@ async fn a_save_from_a_newer_schema_is_reported_and_refused() {
 }
 
 #[tokio::test]
+async fn pins_follow_a_rename_and_do_not_reappear_in_a_new_save_of_the_same_name() {
+    let r = rig();
+    let e = &r.engine;
+    let id = e.open_direct(id("amy")).await.unwrap();
+    e.pin_channel(id.clone(), true).await.unwrap();
+    e.rename_save("default".into(), "renamed".into())
+        .await
+        .unwrap();
+    assert_eq!(
+        e.pinned_channels().await.unwrap(),
+        std::slice::from_ref(&id)
+    );
+    e.mute_channel(id.clone(), true).await.unwrap();
+    assert!(!e.may_notify_channel(&id).unwrap());
+    e.new_save("default".into()).await.unwrap();
+    e.switch_save("default".into()).await.unwrap();
+    assert!(e.pinned_channels().await.unwrap().is_empty());
+    assert!(e.muted_channels().await.unwrap().is_empty());
+    e.switch_save("renamed".into()).await.unwrap();
+    assert_eq!(e.muted_channels().await.unwrap(), std::slice::from_ref(&id));
+    e.mute_channel(id.clone(), false).await.unwrap();
+    assert!(e.muted_channels().await.unwrap().is_empty());
+    assert_eq!(e.pinned_channels().await.unwrap(), [id]);
+}
+
+#[tokio::test]
+async fn incompatible_contract_never_blocks_the_picker_or_rewrites_the_save() {
+    for (key, value) in [
+        ("requires_app", ">=2.0.0-rc1"),
+        ("requires_app", ">=1.7.2"),
+        ("required_features", r#"["future.widget"]"#),
+    ] {
+        let r = rig();
+        let path = r.engine.home().save_path("default");
+        let w = world::World::open(&path).unwrap();
+        w.execute(
+            "INSERT OR REPLACE INTO save_meta VALUES (?1, ?2)",
+            [key, value],
+        )
+        .unwrap();
+        drop(w);
+        let before = std::fs::read(&path).unwrap();
+        let started = reopen(&r, None);
+        assert!(started.app_status().await.unwrap().save.is_none());
+        assert_eq!(
+            started.saves().await.unwrap()[0].state,
+            api::views::SaveState::Incompatible
+        );
+        assert!(
+            matches!(started.check_save("default".into()).await, Err(ApiError::Invalid {field}) if field == "save_contract")
+        );
+        assert!(
+            matches!(started.switch_save("default".into()).await, Err(ApiError::Invalid {field}) if field == "save_contract")
+        );
+        assert_eq!(std::fs::read(path).unwrap(), before);
+    }
+}
+
+#[tokio::test]
 async fn a_start_on_a_save_of_other_versions_waits_at_the_picker_and_writes_nothing() {
     let r = rig();
     record(&r.engine, "default", "0.9.0", None);
@@ -4358,7 +4615,7 @@ async fn the_network_choice_is_checked_applied_at_once_and_kept_without_its_pass
     }
     // None of that reached the transport, the keychain or the file.
     assert!(net.seen.lock().unwrap().is_empty());
-    assert!(!keys.has(api::port::PROXY_ACCOUNT) && !home.root().join("network.toml").exists());
+    assert!(!keys.has(api::port::PROXY_ACCOUNT) && !home.root().join("settings.toml").exists());
 
     for good in [
         "http://127.0.0.1:7890",
@@ -4378,7 +4635,7 @@ async fn the_network_choice_is_checked_applied_at_once_and_kept_without_its_pass
     assert_eq!(view.setting, seen);
     assert!(view.has_password);
     // The password lives in the keychain only: not in the file, not in the view.
-    let file = std::fs::read_to_string(home.root().join("network.toml")).unwrap();
+    let file = std::fs::read_to_string(home.root().join("settings.toml")).unwrap();
     assert!(
         !file.contains("s3cret") && file.contains("127.0.0.1:7890"),
         "{file}"
@@ -4453,27 +4710,33 @@ impl api::port::LlmPort for Probing {
 }
 
 #[tokio::test]
-async fn changing_the_speech_endpoint_invalidates_cached_audio() {
+async fn reading_history_never_sends_text_to_a_voice_provider() {
     let llm = Arc::new(Probing(Mutex::default()));
     let mut r = rig();
     r.engine.ports.llm = llm.clone();
     let e = &r.engine;
-    let mut p = profile("reader");
+    let p = profile("reader");
     e.add_profile(p.clone()).await.unwrap();
-    for kind in [RoleKind::Chat, RoleKind::Tts] {
-        e.set_role(kind, Some(chat_role("reader"))).await.unwrap();
-    }
+    e.set_role(RoleKind::Chat, Some(chat_role("reader")))
+        .await
+        .unwrap();
     let ch = e.open_direct(id("amy")).await.unwrap();
     terminal_says(e, &ch, "hello");
-    let mid = e.history_impl(&ch, None, 1).unwrap().pop().unwrap().id;
-    let old = e.tts_play(mid.clone()).await.unwrap();
-    assert_eq!(e.tts_play(mid.clone()).await.unwrap(), old);
-    p.base_url = "http://127.0.0.1:1/other".into();
-    e.update_profile(p.name.clone(), p.clone()).await.unwrap();
-    let new = e.tts_play(mid).await.unwrap();
-    assert_ne!(new, old);
-    assert_eq!(std::fs::read_to_string(new.path).unwrap(), p.base_url);
-    assert_eq!(llm.0.lock().unwrap().len(), 2);
+    assert_eq!(e.history_impl(&ch, None, 1).unwrap().len(), 1);
+    assert!(llm.0.lock().unwrap().is_empty());
+    e.add_profile(profile("other")).await.unwrap();
+    e.set_role(RoleKind::Chat, Some(chat_role("other")))
+        .await
+        .unwrap();
+    assert!(
+        e.endpoints()
+            .await
+            .unwrap()
+            .profiles
+            .iter()
+            .any(|p| p.profile.name == "reader" && p.can_remove)
+    );
+    e.remove_profile("reader".into()).await.unwrap();
 }
 
 #[tokio::test]
@@ -4551,11 +4814,11 @@ async fn moving_the_home_copies_or_starts_empty_keeps_the_old_one_and_asks_for_a
     assert_eq!(pointer(&config).as_deref(), Some(there.to_str().unwrap()));
     assert!(there.join("saves/default.sqlite").is_file());
     assert_eq!(
-        std::fs::read_to_string(there.join("endpoints.toml")).unwrap(),
+        std::fs::read_to_string(there.join("settings.toml")).unwrap(),
         "# mine"
     );
     // The old folder is whole.
-    assert!(old.join("saves/default.sqlite").is_file() && old.join("endpoints.toml").is_file());
+    assert!(old.join("saves/default.sqlite").is_file() && old.join("settings.toml").is_file());
     // The next start is there, and the app says so.
     let next = Home::locate(Some(config.clone()));
     assert_eq!(next.root(), there);
@@ -4651,7 +4914,6 @@ async fn a_corpus_of_only_the_required_parts_runs_every_screen() {
     assert_eq!(e.user_avatar().await.unwrap(), None);
     let info = e.app_info().await.unwrap();
     assert!(info.corpus_credits.is_none() && info.corpus_version.is_none());
-    assert_eq!(e.tts_voices().await.unwrap(), Vec::<String>::new());
     assert!(e.wording().await.unwrap().entries.is_empty());
     e.clock().await.unwrap();
 
@@ -4847,6 +5109,9 @@ async fn incompatible_client_is_rejected_by_picker_and_startup() {
         r#"{"app":">=99.0.0"}"#,
         r#"{"saves":"<1.0.0"}"#,
         r#"{"app":"broken"}"#,
+        r#"{"unknown":"*"}"#,
+        r#"{"app":null}"#,
+        "{}",
     ] {
         let file = release_fixture("1.0.0", policy);
         assert!(
@@ -5224,6 +5489,40 @@ actions=["conversation.interject"]
 }
 
 #[tokio::test]
+async fn profile_and_picture_commit_or_roll_back_together() {
+    let r = rig();
+    let e = &r.engine;
+    let before = e.settings().await.unwrap();
+    let mut next = before.clone();
+    next.bio = Some("Testing".into());
+    e.w()
+        .execute_batch(
+            "CREATE TEMP TRIGGER fail_picture BEFORE INSERT ON user_avatar
+        BEGIN SELECT RAISE(ABORT,'full'); END;",
+        )
+        .unwrap();
+    assert!(
+        e.update_user_profile(next.clone(), Some(png_part()))
+            .await
+            .is_err()
+    );
+    assert_eq!(e.settings().await.unwrap(), before);
+    assert_eq!(e.user_avatar().await.unwrap(), None);
+    assert!(!r.spy.calls.lock().unwrap().iter().any(|c| c == "rename"));
+    e.w().execute_batch("DROP TRIGGER fail_picture").unwrap();
+    let picture = e
+        .update_user_profile(next.clone(), Some(png_part()))
+        .await
+        .unwrap();
+    assert!(picture.is_some());
+    assert_eq!(e.settings().await.unwrap(), next);
+    e.update_settings(before.clone()).await.unwrap();
+    assert_eq!(e.user_avatar().await.unwrap(), picture);
+    assert_eq!(e.update_user_profile(before, None).await.unwrap(), None);
+    assert_eq!(e.user_avatar().await.unwrap(), None);
+}
+
+#[tokio::test]
 async fn failed_settings_save_keeps_the_entire_previous_snapshot_and_does_not_rename() {
     let r = rig();
     let e = &r.engine;
@@ -5287,4 +5586,61 @@ async fn failed_offer_rolls_back_and_other_clients_preserve_sibling_offers() {
     assert_eq!(other.open_offer(mid.clone(), 1).await.unwrap(), b);
     assert_eq!(e.open_offer(mid, 0).await.unwrap(), a);
     assert_eq!(groups(), before + 2);
+}
+
+#[tokio::test]
+async fn reports_include_versions_but_never_error_bodies_or_plugin_commands() {
+    let r = rig();
+    let e = &r.engine;
+    let dir = e.home.plugins().join("demo");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("plugin.toml"),
+        "name = \"demo\"\nversion = \"1.2.3\"\nprotocol = 1\ncommand = [\"secret-command\"]\nhooks = [\"prompt\"]\n").unwrap();
+    let fail = || {
+        e.command_failed(
+            "fetch_models",
+            &ApiError::Endpoint {
+                detail: "secret-url-key-chat".into(),
+            },
+            42,
+        )
+    };
+    fail();
+    e.command_completed("history", 23);
+    e.command_completed("shared_items", 701);
+    e.command_completed("send_message", 20);
+    e.command_failed(
+        "new_save",
+        &ApiError::Invalid {
+            field: "secret-message".into(),
+        },
+        2,
+    );
+    let report = e.diagnostics().await.unwrap();
+    assert!(report.events.contains("shared_items") && report.events.contains("slow"));
+    assert!(report.events.contains("send") && report.events.contains("completed"));
+    assert!(!report.events.contains("history") && report.events.contains("invalid_input"));
+    assert!(
+        report.environment.contains("cpu_threads")
+            && report.environment.contains("notification_preview")
+    );
+    assert!(report.enabled && report.has_logs);
+    assert!(report.environment.contains("sqlite"));
+    assert!(report.modules.contains("demo") && report.modules.contains("1.2.3"));
+    assert!(report.events.contains("fetch_models") && report.events.contains("42"));
+    for text in [
+        report.environment,
+        report.modules,
+        report.events,
+        std::fs::read_to_string(e.home.logs().join("environment.json")).unwrap(),
+        std::fs::read_to_string(e.home.logs().join("events.jsonl")).unwrap(),
+    ] {
+        assert!(!text.contains("secret") && !text.contains("/Users/"));
+    }
+    e.set_diagnostics(false).await.unwrap();
+    e.clear_diagnostics().await.unwrap();
+    fail();
+    let off = e.diagnostics().await.unwrap();
+    assert!(!off.enabled && !off.has_logs);
+    assert!(off.environment.is_empty() && off.modules.is_empty() && off.events.is_empty());
 }

@@ -57,6 +57,21 @@ pub fn validated_extension(bytes: &[u8]) -> Result<&'static str, ReadError> {
     checked(bytes).map(|(ext, _)| ext)
 }
 
+/// Small, first-frame preview. Keep the source aspect ratio for the caller's crop.
+pub fn thumbnail(bytes: &[u8]) -> Result<String, ReadError> {
+    let (_, image) = checked(bytes)?;
+    let small = if image.width().max(image.height()) > 224 {
+        image.thumbnail(224, 224)
+    } else {
+        image
+    };
+    let mut data = Vec::new();
+    JpegEncoder::new_with_quality(&mut data, 80)
+        .encode_image(&flatten(small))
+        .map_err(|_| ReadError::Invalid)?;
+    Ok(format!("data:image/jpeg;base64,{}", base64_encode(&data)))
+}
+
 /// Crop a square before the UI and notifications apply their masks.
 /// Decode with the usual limits and keep transparent edges.
 pub fn avatar_square(bytes: &[u8], [x, y, side]: [u32; 3]) -> Result<Vec<u8>, ReadError> {
@@ -92,6 +107,42 @@ pub fn read(path: &Path) -> Result<(&'static str, Vec<u8>), ReadError> {
         .map_err(|_| ReadError::Read)?;
     let ext = validated_extension(&bytes)?;
     Ok((image_mime(ext), bytes))
+}
+
+/// The desktop dialog accepts a larger original than the encoded IPC limit.
+/// Reuse the bounded image decoder, then return a regular message-sized JPEG.
+pub fn read_for_chat(path: &Path) -> Result<(&'static str, Vec<u8>), ReadError> {
+    match read(path) {
+        Err(ReadError::Large) => (),
+        other => return other,
+    }
+    const MAX_SOURCE: u64 = 64 << 20;
+    let file = std::fs::File::open(path).map_err(|_| ReadError::Read)?;
+    let meta = file.metadata().map_err(|_| ReadError::Read)?;
+    if !meta.is_file() || meta.len() > MAX_SOURCE {
+        return Err(ReadError::Large);
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_SOURCE + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| ReadError::Read)?;
+    if bytes.len() as u64 > MAX_SOURCE {
+        return Err(ReadError::Large);
+    }
+    let image = decode(&bytes).ok_or(ReadError::Large)?;
+    let image = if image.width().max(image.height()) > 2048 {
+        image.resize(2048, 2048, FilterType::Triangle)
+    } else {
+        image
+    };
+    bytes.clear();
+    JpegEncoder::new_with_quality(&mut bytes, 86)
+        .encode_image(&flatten(image))
+        .map_err(|_| ReadError::Invalid)?;
+    if bytes.len() > UPLOAD_MAX {
+        return Err(ReadError::Large);
+    }
+    Ok(("image/jpeg", bytes))
 }
 
 /// The extension comes from the bytes, regardless of the caller's MIME hint.
@@ -159,6 +210,7 @@ pub fn prepare(
             if jpeg.len() <= jpeg_budget {
                 return Ok((
                     Image {
+                        file_name: None,
                         mime: "image/jpeg".into(),
                         data_base64: base64_encode(&jpeg),
                     },
@@ -241,6 +293,7 @@ mod tests {
         img.write_to(&mut Cursor::new(&mut png), ImageFormat::Png)
             .unwrap();
         Image {
+            file_name: None,
             mime: "image/png".into(),
             data_base64: base64_encode(&png),
         }
@@ -307,6 +360,7 @@ mod tests {
                 .write_to(&mut Cursor::new(&mut bytes), format)
                 .unwrap();
             let img = Image {
+                file_name: None,
                 mime: "image/png".into(),
                 data_base64: format!(" {} ", base64_encode(&bytes)),
             };
@@ -326,6 +380,7 @@ mod tests {
             .encode_frames(frames)
             .unwrap();
         let image = Image {
+            file_name: None,
             mime: "image/png".into(),
             data_base64: base64_encode(&bytes),
         };
@@ -350,6 +405,7 @@ mod tests {
             assert!(image_ext(bad).is_some());
             assert_eq!(validated_extension(bad), Err(ReadError::Invalid));
             let image = Image {
+                file_name: None,
                 mime: "image/png".into(),
                 data_base64: base64_encode(bad),
             };
@@ -441,6 +497,7 @@ mod tests {
     #[test]
     fn unreadable_pictures_are_rejected() {
         let img = Image {
+            file_name: None,
             mime: "image/png".into(),
             data_base64: base64_encode(b"not a picture"),
         };

@@ -104,11 +104,15 @@ impl Engine {
             )
         };
         let (custom, user) = custom;
-        // The same order as the group's member list, which the UI's grid follows: people
-        // in the order they joined, the host after them.
-        let members = persons
+        // Use the same roster order as the terminal, without rewriting membership.
+        // This runs on the notification worker, after releasing the world lock.
+        let roster = self.roster_impl().ok()?.into_display_rows();
+        let members = roster
             .iter()
-            .map(|p| self.cached_person_avatar(p.as_str()))
+            .filter(|row| {
+                row.mode != Mode::Disabled && persons.iter().any(|id| id.0 == row.person.id.0)
+            })
+            .map(|row| self.cached_person_avatar(&row.person.id.0))
             .chain(host.then(|| self.cached_host_avatar()))
             .take(GROUP_TILES - 1)
             .collect();
@@ -145,6 +149,10 @@ impl Engine {
                 path: format!("data:{mime};base64,{}", media::base64_encode(&bytes)),
             }));
         }
+        self.default_user_avatar_impl().await
+    }
+
+    pub(crate) async fn default_user_avatar_impl(&self) -> ApiResult<Option<MediaFile>> {
         self.cached_avatar(self.corpus.as_ref().and_then(|c| c.player_portrait()))
             .await
     }
@@ -154,6 +162,7 @@ impl ActiveSave<'_> {
     pub(crate) async fn set_user_avatar_impl(
         &self,
         image: Option<ImagePart>,
+        profile: Option<api::views::Settings>,
     ) -> ApiResult<Option<MediaFile>> {
         let invalid = || ApiError::Invalid {
             field: "image".into(),
@@ -165,10 +174,12 @@ impl ActiveSave<'_> {
             }
             None => None,
         };
-        {
-            let w = self.w();
-            settings::set_user_avatar(&w, stored.as_ref().map(|(m, b)| (*m, b.as_slice())))
-                .map_err(world_err)?;
+        let portrait = stored.as_ref().map(|(m, b)| (*m, b.as_slice()));
+        if let Some(profile) = profile {
+            self.update_settings_impl(profile, settings::AvatarChange::Replace(portrait))
+                .await?;
+        } else {
+            settings::set_user_avatar(&self.w(), portrait).map_err(world_err)?;
         }
         self.user_avatar_impl().await
     }

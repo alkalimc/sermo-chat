@@ -1,4 +1,5 @@
 [package]
+autobins = false
 name = "sermo"
 description = "Desktop and terminal client for character chat, memory and local corpus browsing"
 version.workspace = true
@@ -9,7 +10,7 @@ authors.workspace = true
 repository.workspace = true
 
 [lints.rust]
-# Only the Windows console probe and detach may use Win32 directly.
+# FFI is limited to the console adapter and the Apple notification delegate.
 unsafe_code = "deny"
 
 [[bin]]
@@ -21,11 +22,13 @@ path = "src/main.rs"
 custom-protocol = ["tauri/custom-protocol"]
 
 [dependencies]
+zeroize.workspace = true
 anyhow.workspace = true
 clap.workspace = true
-sermo-cli.workspace = true
+sermo-terminal.workspace = true
 api.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 specta.workspace = true
 specta-typescript.workspace = true
 tauri-specta.workspace = true
@@ -37,10 +40,15 @@ tauri-plugin-notification.workspace = true
 tauri-plugin-dialog.workspace = true
 tokio = { workspace = true, features = ["time"] }
 
-# The notification plugin cannot attach a picture, so macOS and Windows call the library
-# under it directly; same versions as the plugin's, from the lock file.
+# Desktop notification activation and permissions are native.
 [target.'cfg(target_os = "macos")'.dependencies]
-mac-notification-sys.workspace = true
+block2.workspace = true
+tempfile.workspace = true
+objc2-user-notifications = { workspace = true, features = [
+    "std", "block2", "UNNotification", "UNNotificationContent", "UNNotificationAttachment",
+    "UNNotificationRequest", "UNNotificationResponse", "UNNotificationSound", "UNNotificationSettings",
+    "UNNotificationTrigger", "UNUserNotificationCenter",
+] }
 # Use the same AppKit and file dialog crates as Tauri for the status item and
 # the native panel when its language differs from the host's launch language.
 objc2.workspace = true
@@ -57,11 +65,13 @@ image = { workspace = true, features = ["png"] }
 
 [target.'cfg(windows)'.dependencies]
 tauri-winrt-notification.workspace = true
+windows = { workspace = true, features = ["UI_Notifications"] }
 windows-sys = { workspace = true, features = ["Win32_System_Console"] }
 image = { workspace = true, features = ["png"] }
 
 # `grid` is also built for tests on every platform, so its tests run everywhere.
 [dev-dependencies]
+folio = { workspace = true, features = ["fixture"] }
 tempfile.workspace = true
 image = { workspace = true, features = ["png"] }
 

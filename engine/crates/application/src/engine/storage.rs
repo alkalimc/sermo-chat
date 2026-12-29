@@ -48,8 +48,10 @@ impl Engine {
         let (audio_bytes, audio_files) = self.media.usage(CacheGroup::Audio);
         let (upload_bytes, upload_files) = tree(&self.home.uploads());
         let corpus = self
-            .home
-            .resolve_folio()
+            .corpus
+            .as_ref()
+            .map(|c| c.path().to_path_buf())
+            .or_else(|| self.home.resolve_folio())
             .and_then(|p| std::fs::metadata(p).ok())
             .map_or(0, |m| m.len());
         let (pictures, picture_bytes) = picture::usage(&self.w()).map_err(world_err)?;
@@ -99,7 +101,9 @@ impl Engine {
                 .collect(),
             pictures: u32::try_from(pictures).unwrap_or(u32::MAX),
             picture_kb: kb(picture_bytes),
-            cache_limit_kb: kb(self.params.media.cache_bytes()),
+            cache_limit_kb: kb(self
+                .media
+                .effective_limit(avatar_bytes.saturating_add(audio_bytes))),
         })
     }
 

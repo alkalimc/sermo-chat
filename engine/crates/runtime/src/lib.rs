@@ -34,11 +34,12 @@ pub struct Options {
     pub quiet: bool,
     /// Which front end this is; the host explains only that one's operations.
     pub frontend: Frontend,
-    /// The password of the current save, when it is encrypted and the front end has it
-    /// (e.g. reopening the desktop runtime after a corpus switch).
+    /// A foreground corpus switch stages the runtime with no save selected.
+    pub prepared: Option<application::corpus::Selection>,
+    pub prepare_corpus: Option<application::engine::PrepareCorpus>,
+    /// Password for an ordinary reopen of the same save, never a corpus switch.
     pub password: Option<application::engine::ReopenPassword>,
-    /// What to do when the engine asks to be opened again (a corpus was chosen); `None`:
-    /// nothing, the front end asks the user to restart.
+    /// Restart the client when moving home or without a live corpus handoff.
     pub restart: Option<Arc<dyn Fn() + Send + Sync>>,
     /// The system's file dialog for a corpus, where the front end has one.
     pub choose_file: Option<application::engine::ChooseFile>,
@@ -55,14 +56,18 @@ impl Runtime {
         sink: Arc<dyn Sink>,
         options: Options,
     ) -> ApiResult<Self> {
-        let (params, agent_params) = configuration(&home, folio.is_some())?;
+        home.import_settings().map_err(|e| ApiError::Io {
+            detail: e.to_string(),
+        })?;
+        validate_device(&home)?;
+        let staging = options.prepared.is_some();
+        let (params, agent_params) = configuration(&home, staging || folio.is_some())?;
         let services = match options.services {
             Some(services) => services,
             None => model_service::connect(None, &home.network())?,
         };
-        let plugins = Arc::new(plugin::Host::for_client(
-            home.plugins(),
-            Some(home.logs()),
+        let plugins = Arc::new(plugin::Host::for_home(
+            home.root().to_owned(),
             api::VERSION,
             matches!(options.frontend, Frontend::Terminal),
         ));
@@ -77,6 +82,7 @@ impl Runtime {
             net: services.net,
             sink: sink.clone(),
             seen,
+            prepare_corpus: options.prepare_corpus,
             restart: options.restart.unwrap_or_else(|| Arc::new(|| {})),
             choose_file: options.choose_file,
             choose_folder: options.choose_folder,
@@ -87,11 +93,13 @@ impl Runtime {
         home.create().map_err(|e| ApiError::Io {
             detail: e.to_string(),
         })?;
-        let selection = application::corpus::Selection::open(
-            folio.as_deref(),
-            params.retrieve.clone(),
-            &home.prompts(),
-        );
+        let selection = options.prepared.unwrap_or_else(|| {
+            application::corpus::Selection::open(
+                folio.as_deref(),
+                params.retrieve.clone(),
+                &home.prompts(),
+            )
+        });
         let bridge = selection.agent_source().map(|open_corpus| {
             let (controls, port) = AgentBridge::connect(BridgeParts {
                 open_corpus: Arc::new(open_corpus),
@@ -119,11 +127,25 @@ impl Runtime {
             params,
         )?);
         plugins.attach(Arc::<Engine>::downgrade(&engine));
-        engine.start_plugins();
+        if !staging {
+            engine.start_plugins();
+        }
         Ok(Self { engine, bridge })
     }
 }
 
+/// Validate without opening a save, a model connection or the keychain.
+pub fn check_settings(home: &Home) -> ApiResult<()> {
+    validate_device(home)?;
+    configuration(home, true).map(|_| ())
+}
+
+fn validate_device(home: &Home) -> ApiResult<()> {
+    application::engine::check_settings(home)?;
+    plugin::Host::validate_settings(home.root()).map_err(|e| ApiError::Io {
+        detail: e.to_string(),
+    })
+}
 fn configuration(home: &Home, with_agent: bool) -> ApiResult<(Params, AgentParams)> {
     let path = home.params();
     if with_agent {

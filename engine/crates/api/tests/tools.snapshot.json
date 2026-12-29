@@ -115,7 +115,7 @@
       },
       {
         "function": {
-          "description": "Search local sources by keyword. Results have a title, source, snippet and id.\nUse get_chunk with that id for exact wording or context. Memories are already complete.",
+          "description": "Answer directly for casual conversation or when you have enough context.\nSearch local sources by keyword to check missing facts. For a slow lookup\nyou may briefly acknowledge it in the same response as the call. Use the\nsnippets to answer, fetching a chunk by id only for missing detail or quotes.",
           "name": "search",
           "parameters": {
             "additionalProperties": false,
@@ -434,7 +434,7 @@
         "name": "set_mode"
       },
       {
-        "description": "Search local sources by keyword. Results have a title, source, snippet and id.\nUse get_chunk with that id for exact wording or context. Memories are already complete.",
+        "description": "Answer directly for casual conversation or when you have enough context.\nSearch local sources by keyword to check missing facts. For a slow lookup\nyou may briefly acknowledge it in the same response as the call. Use the\nsnippets to answer, fetching a chunk by id only for missing detail or quotes.",
         "input_schema": {
           "additionalProperties": false,
           "properties": {
@@ -734,7 +734,7 @@
         "type": "function"
       },
       {
-        "description": "Search local sources by keyword. Results have a title, source, snippet and id.\nUse get_chunk with that id for exact wording or context. Memories are already complete.",
+        "description": "Answer directly for casual conversation or when you have enough context.\nSearch local sources by keyword to check missing facts. For a slow lookup\nyou may briefly acknowledge it in the same response as the call. Use the\nsnippets to answer, fetching a chunk by id only for missing detail or quotes.",
         "name": "search",
         "parameters": {
           "additionalProperties": false,
@@ -941,7 +941,7 @@
     "chat": [
       {
         "function": {
-          "description": "Search local sources by keyword. Results have a title, source, snippet and id.\nUse get_chunk with that id for exact wording or context. Memories are already complete.",
+          "description": "Answer directly for casual conversation or when you have enough context.\nSearch local sources by keyword to check missing facts. For a slow lookup\nyou may briefly acknowledge it in the same response as the call. Use the\nsnippets to answer, fetching a chunk by id only for missing detail or quotes.",
           "name": "search",
           "parameters": {
             "additionalProperties": false,
@@ -1231,11 +1231,57 @@
           }
         },
         "type": "function"
+      },
+      {
+        "function": {
+          "description": "When you agree to check back at a definite time, set a one-time\nfollow-up here with text and a future local due (YYYY-MM-DDTHH:MM).\nA casual “see you later” needs no timer. Use the existing id to\nreschedule with set, cancel or mark done. List only if the id is missing.\nAvoid promising exact delivery during quiet hours.\nYou speak for yourself. A timer cannot schedule another timer.",
+          "name": "follow_up",
+          "parameters": {
+            "additionalProperties": false,
+            "properties": {
+              "action": {
+                "enum": [
+                  "list",
+                  "set",
+                  "cancel",
+                  "done"
+                ],
+                "type": "string"
+              },
+              "due": {
+                "description": "Local date and time in the calendar in the conversation.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "id": {
+                "description": "Identifier in the current reminders or returned by list. Required for cancel and done.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "text": {
+                "description": "A short reminder of what you will do.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "action"
+            ],
+            "type": "object"
+          }
+        },
+        "type": "function"
       }
     ],
     "messages": [
       {
-        "description": "Search local sources by keyword. Results have a title, source, snippet and id.\nUse get_chunk with that id for exact wording or context. Memories are already complete.",
+        "description": "Answer directly for casual conversation or when you have enough context.\nSearch local sources by keyword to check missing facts. For a slow lookup\nyou may briefly acknowledge it in the same response as the call. Use the\nsnippets to answer, fetching a chunk by id only for missing detail or quotes.",
         "input_schema": {
           "additionalProperties": false,
           "properties": {
@@ -1511,11 +1557,54 @@
           "type": "object"
         },
         "name": "ask_host"
+      },
+      {
+        "description": "When you agree to check back at a definite time, set a one-time\nfollow-up here with text and a future local due (YYYY-MM-DDTHH:MM).\nA casual “see you later” needs no timer. Use the existing id to\nreschedule with set, cancel or mark done. List only if the id is missing.\nAvoid promising exact delivery during quiet hours.\nYou speak for yourself. A timer cannot schedule another timer.",
+        "input_schema": {
+          "additionalProperties": false,
+          "properties": {
+            "action": {
+              "enum": [
+                "list",
+                "set",
+                "cancel",
+                "done"
+              ],
+              "type": "string"
+            },
+            "due": {
+              "description": "Local date and time in the calendar in the conversation.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "id": {
+              "description": "Identifier in the current reminders or returned by list. Required for cancel and done.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "text": {
+              "description": "A short reminder of what you will do.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "action"
+          ],
+          "type": "object"
+        },
+        "name": "follow_up"
       }
     ],
     "responses": [
       {
-        "description": "Search local sources by keyword. Results have a title, source, snippet and id.\nUse get_chunk with that id for exact wording or context. Memories are already complete.",
+        "description": "Answer directly for casual conversation or when you have enough context.\nSearch local sources by keyword to check missing facts. For a slow lookup\nyou may briefly acknowledge it in the same response as the call. Use the\nsnippets to answer, fetching a chunk by id only for missing detail or quotes.",
         "name": "search",
         "parameters": {
           "additionalProperties": false,
@@ -1793,6 +1882,50 @@
               ]
             }
           },
+          "type": "object"
+        },
+        "type": "function"
+      },
+      {
+        "description": "When you agree to check back at a definite time, set a one-time\nfollow-up here with text and a future local due (YYYY-MM-DDTHH:MM).\nA casual “see you later” needs no timer. Use the existing id to\nreschedule with set, cancel or mark done. List only if the id is missing.\nAvoid promising exact delivery during quiet hours.\nYou speak for yourself. A timer cannot schedule another timer.",
+        "name": "follow_up",
+        "parameters": {
+          "additionalProperties": false,
+          "properties": {
+            "action": {
+              "enum": [
+                "list",
+                "set",
+                "cancel",
+                "done"
+              ],
+              "type": "string"
+            },
+            "due": {
+              "description": "Local date and time in the calendar in the conversation.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "id": {
+              "description": "Identifier in the current reminders or returned by list. Required for cancel and done.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "text": {
+              "description": "A short reminder of what you will do.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "action"
+          ],
           "type": "object"
         },
         "type": "function"

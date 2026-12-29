@@ -29,7 +29,7 @@ use anyhow::{Context, Result, bail};
 use clap::Parser;
 
 #[derive(Parser)]
-#[command(version, about, after_long_help = rules::POLICY)]
+#[command(version = folio::release_label(env!("CARGO_PKG_VERSION")), about, after_long_help = rules::POLICY)]
 struct Args {
     /// The save to convert (a `.sqlite` file in the saves folder).
     save: PathBuf,

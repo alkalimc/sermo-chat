@@ -99,10 +99,11 @@ impl Engine {
         }
         // A copy is a picture of the saves at one moment; nothing may be writing meanwhile.
         let _pause = self.pause_save()?;
-        let fresh = match &path {
-            Some(typed) => relocate::check_target(&self.home, typed)?,
-            None => home::default_root(),
+        let destination = match &path {
+            Some(typed) => home::Home::new(relocate::check_target(&self.home, typed)?),
+            None => home::Home::locate(None),
         };
+        let fresh = destination.root();
         let same = |a: &std::path::Path, b: &std::path::Path| {
             a == b
                 || matches!(
@@ -110,17 +111,17 @@ impl Engine {
                     (Ok(a), Ok(b)) if a == b
                 )
         };
-        if same(&fresh, self.home.root()) {
+        if same(fresh, self.home.root()) {
             return Err(invalid("path"));
         }
         if data == HomeData::Copy {
-            std::fs::create_dir_all(&fresh).map_err(io)?;
-            relocate::copy_home(&self.home, &fresh, &|name| self.password_of(name))?;
+            destination.prepare_root().map_err(io)?;
+            relocate::copy_home(&self.home, fresh, &|name| self.password_of(name))?;
         }
         // The pointer last: until it is written, the next start is where this one is.
         let back = path.is_none();
         self.home
-            .choose_root(if back { None } else { Some(&fresh) })
+            .choose_root(if back { None } else { Some(fresh) })
             .map_err(io)?;
         (self.ports.restart)();
         Ok(())

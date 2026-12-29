@@ -199,11 +199,11 @@ fn responses_item(item: &Value, parts: &mut Vec<Part>) -> bool {
     refused
 }
 
-fn responses_stop(v: &Value, parts: &[Part], refused: bool) -> Stop {
+fn responses_stop(v: &Value, parts: &[Part], refused: bool, incomplete_event: bool) -> Stop {
     if refused {
         return Stop::Refusal;
     }
-    if v.get("status").and_then(Value::as_str) == Some("incomplete") {
+    if incomplete_event || v.get("status").and_then(Value::as_str) == Some("incomplete") {
         return match s(v, "/incomplete_details/reason").as_str() {
             "max_output_tokens" => Stop::MaxTokens,
             "content_filter" => Stop::Refusal,
@@ -230,7 +230,7 @@ fn responses_response(v: &Value) -> Result<Response> {
     {
         refused |= responses_item(item, &mut parts);
     }
-    let stop = responses_stop(v, &parts, refused);
+    let stop = responses_stop(v, &parts, refused, false);
     Ok(Response {
         parts,
         stop,
@@ -305,10 +305,14 @@ impl Decoder {
 
     pub fn push(&mut self, event: &Value) -> Result<Vec<Event>> {
         let events = match &mut self.0 {
+            Inner::Done => return Ok(Vec::new()),
+            // Proxies can return an untyped error in the middle of any SSE stream.
+            _ if event.get("error").is_some_and(|e| !e.is_null()) => {
+                return Err(endpoint_error(event));
+            }
             Inner::Chat(d) => d.push(event),
             Inner::Responses(d) => d.push(event),
             Inner::Messages(d) => d.push(event),
-            Inner::Done => return Ok(Vec::new()),
         }?;
         if matches!(events.last(), Some(Event::Done(_))) {
             self.0 = Inner::Done;
@@ -353,9 +357,6 @@ struct ChatStream {
 
 impl ChatStream {
     fn push(&mut self, v: &Value) -> Result<Vec<Event>> {
-        if v.get("error").is_some_and(|e| !e.is_null()) {
-            return Err(endpoint_error(v));
-        }
         let mut out = Vec::new();
         if let Some(u) = v.get("usage").filter(|u| u.is_object()) {
             self.usage = chat_usage(u);
@@ -548,7 +549,12 @@ impl ResponsesStream {
                         .push(Part::Text(std::mem::take(&mut self.pending_text)));
                 }
                 let usage = r.get("usage").map(responses_usage).unwrap_or_default();
-                let stop = responses_stop(r, &self.parts, self.refused);
+                let stop = responses_stop(
+                    r,
+                    &self.parts,
+                    self.refused,
+                    v["type"] == "response.incomplete",
+                );
                 out.push(Event::Done(Response {
                     parts: std::mem::take(&mut self.parts),
                     stop,

@@ -59,6 +59,14 @@ pub fn app_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
     if let Some(MenuItemKind::Submenu(sub)) = menu.items()?.into_iter().next() {
         sub.remove_at(0)?;
         sub.insert(&about, 0)?;
+        // The macOS default ends with a native terminate: item. That action can
+        // bypass Tauri's cancellable exit request, so own the Cmd+Q command.
+        let last = sub.items()?.len().saturating_sub(1);
+        if let Some(MenuItemKind::Predefined(quit)) = sub.items()?.get(last) {
+            let item = MenuItem::with_id(app, "app-quit", quit.text()?, true, Some("CmdOrCtrl+Q"))?;
+            sub.remove_at(last)?;
+            sub.append(&item)?;
+        }
     }
     Ok(menu)
 }
@@ -73,49 +81,72 @@ struct AppSink {
     engine: Mutex<Weak<Engine>>,
 }
 
-/// State that outlives a reopened corpus: the ids already notified, and how many arrivals
-/// nobody has looked at yet (the tray's number).
+/// The tray's unseen count and recent ids belong to one corpus at a time.
 #[derive(Default)]
 struct Arrivals {
     recent: Mutex<presence::Recent>,
     unseen: AtomicU32,
 }
 
+pub(super) fn notification_current(app: &AppHandle, target: &banner::Target) -> bool {
+    app.state::<Current>()
+        .get()
+        .is_some_and(|rt| !rt.engine.is_retired() && target.matches(&rt.engine.selection_token()))
+}
+
 impl AppSink {
     fn deliver(&self, event: port::Event) {
+        let Some(engine) = self
+            .engine
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .upgrade()
+        else {
+            return;
+        };
+        if engine.is_retired() {
+            return;
+        }
+        if matches!(&event, port::Event::TurnActivity(turn)
+            if matches!(turn.state, api::events::ActivityState::Failed { .. }))
+        {
+            let snapshot = engine.clone();
+            tauri::async_runtime::spawn_blocking(move || snapshot.capture_environment());
+        }
         // The `Notification` event the agent sends for an opening is not used: the same
         // line arrives as a message, which covers every kind of arrival once.
         if let port::Event::MessageAdded(added) = &event {
-            self.notify(&added.message);
+            self.notify(engine, &added.message);
         }
         if let port::Event::AwayChanged(changed) = &event {
             show_away(&self.app, changed.away);
         }
-        crate::events::emit(&self.app, event);
+        if !crate::gate::locked(&self.app) {
+            crate::events::emit(&self.app, event);
+        }
     }
 
-    fn notify(&self, m: &api::views::Message) {
+    fn notify(&self, engine: Arc<Engine>, m: &api::views::Message) {
         if matches!(m.author, api::types::Author::User) {
             return;
         }
+        let session = engine.selection_token();
         let window = self.app.get_webview_window("main");
         let flag = |f: Option<bool>| f.unwrap_or(false);
         let (visible, focused) = (
             flag(window.as_ref().and_then(|w| w.is_visible().ok())),
             flag(window.as_ref().and_then(|w| w.is_focused().ok())),
         );
-        if !presence::unattended(visible, focused) {
+        let private = crate::gate::locked(&self.app);
+        if !private && !presence::unattended(visible, focused) {
             return;
         }
-        let engine = self
-            .engine
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .upgrade();
-        let Some(engine) = engine else { return };
         // The switch and the quiet hours are the user's: honoured here, at the one place
         // a notification leaves the app.
-        if !engine.may_notify().unwrap_or(false) {
+        if banner::blocked(&self.app)
+            || !engine.may_notify_channel(&m.channel).unwrap_or(false)
+            || !engine.notification_author_visible(&m.author)
+        {
             return;
         }
         let corpus = engine.corpus_handle();
@@ -127,10 +158,17 @@ impl AppSink {
             host_name: &host_name,
             scene: (&scene.0, &scene.1),
         };
+        let target = banner::Target::new(
+            session,
+            (engine.open_save(), m.channel.0.clone(), m.id.0.clone()),
+        );
+        if !target.matches(&engine.selection_token()) {
+            return;
+        }
         let arrivals = self.app.state::<Arrivals>();
         let found = presence::arrival(
             &m.author,
-            &m.id.0,
+            &target.key(),
             &m.text,
             &style,
             |id| {
@@ -142,15 +180,19 @@ impl AppSink {
         );
         let Some(found) = found else { return };
         let unseen = arrivals.unseen.fetch_add(1, Ordering::Relaxed) + 1;
-        set_badge(&self.app, unseen);
+        let desktop = engine.home().desktop();
+        set_badge(&self.app, unseen, desktop.badge);
         // Cached pictures only: a notification never waits for a fetch. Choosing and
         // drawing the picture reads files, so where a picture shows (macOS, Windows) it
         // runs off this thread together with the send.
         let author = m.author.clone();
         let channel = m.channel.clone();
         let logs = engine.home().logs();
-        let (title, body, app) = (found.title, found.body, self.app.clone());
+        let app = self.app.clone();
         let send = move || {
+            if !notification_current(&app, &target) {
+                return;
+            }
             #[cfg(any(target_os = "macos", windows))]
             let group = engine
                 .group_faces(&channel)
@@ -160,20 +202,73 @@ impl AppSink {
                 let _ = &channel;
                 None::<fn() -> Option<std::path::PathBuf>>
             };
-            let image = presence::notice_image(
-                &author,
-                group,
-                |id| engine.cached_person_avatar(id),
-                || engine.cached_host_avatar(),
-            );
-            banner::show(&app, Banner { title, body, image }, move |e| {
-                // An app started from the Finder has no terminal: the log is where this shows.
-                let ms = std::time::SystemTime::now()
+            let image = if desktop.preview && !private {
+                presence::notice_image(
+                    &author,
+                    group,
+                    |id| engine.cached_person_avatar(id),
+                    || engine.cached_host_avatar(),
+                )
+            } else {
+                None
+            };
+            // Avatar lookup is asynchronous. A setting or even the entire
+            // database may have changed since this event arrived.
+            if banner::blocked(&app)
+                || !engine.may_notify_channel(&channel).unwrap_or(false)
+                || !engine.notification_author_visible(&author)
+                || !notification_current(&app, &target)
+            {
+                return;
+            }
+            let visible_preview = desktop.preview
+                && !private
+                && engine.home().desktop().preview
+                && !crate::gate::locked(&app);
+            let (title, body, image) = if visible_preview {
+                (found.title, found.body, image)
+            } else {
+                (
+                    "Sermo".into(),
+                    app.state::<Tray>().labels().new_message.to_owned(),
+                    None,
+                )
+            };
+            use runtime::diag::{self, Area, Event, Operation, Record};
+            let mut event = Record::new(
+                std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
-                    .map_or(0, |d| d.as_millis() as i64);
-                runtime::diag::record(&logs, ms, &[("what", "notification failed")], &e);
-                eprintln!("sermo: notification failed: {e}");
-            });
+                    .map_or(0, |d| d.as_millis() as i64),
+                Area::Client,
+                if !visible_preview {
+                    Event::NotificationHidden
+                } else {
+                    Event::NotificationQueued
+                },
+            );
+            event.operation = Some(Operation::Notification);
+            let notification_logs = logs.clone();
+            tauri::async_runtime::spawn_blocking(move || diag::record(&notification_logs, event));
+            banner::show(
+                &app,
+                Banner {
+                    title,
+                    body,
+                    image,
+                    target,
+                },
+                move |_| {
+                    // An app started from the Finder has no terminal: the log is where this shows.
+                    let ms = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| d.as_millis() as i64);
+                    use runtime::diag::{self, Area, Event, Record};
+                    diag::record(
+                        &logs,
+                        Record::new(ms, Area::Client, Event::NotificationFailed),
+                    );
+                },
+            );
         };
         #[cfg(any(target_os = "macos", windows))]
         tauri::async_runtime::spawn_blocking(send);
@@ -271,7 +366,12 @@ pub fn set_native_locale(app: AppHandle, locale: String) -> Result<(), String> {
             tray.quit.text()
         );
     }
-    set_badge(&app, app.state::<Arrivals>().unseen.load(Ordering::Relaxed));
+    let count = app.state::<Arrivals>().unseen.load(Ordering::Relaxed);
+    set_badge(
+        &app,
+        count,
+        count != 0 && app.state::<Current>().home.desktop().badge,
+    );
     Ok(())
 }
 
@@ -296,7 +396,8 @@ fn toggle_away(app: &AppHandle) {
 }
 
 /// The number beside the tray icon and in its tooltip.
-fn set_badge(app: &AppHandle, unseen: u32) {
+fn set_badge(app: &AppHandle, unseen: u32, enabled: bool) {
+    let unseen = if enabled { unseen } else { 0 };
     let tray = app.state::<Tray>();
     #[cfg(target_os = "macos")]
     {
@@ -316,17 +417,26 @@ fn set_badge(app: &AppHandle, unseen: u32) {
 
 /// The window came to the front: what arrived is seen.
 pub fn seen(app: &AppHandle) {
+    if crate::gate::locked(app) {
+        return;
+    }
     if app.state::<Arrivals>().unseen.swap(0, Ordering::Relaxed) > 0 {
-        set_badge(app, 0);
+        set_badge(app, 0, false);
     }
 }
 
 /// Hide the Dock icon only when the menu bar provides a way to reopen the window.
 pub fn sync_dock(app: &AppHandle) {
-    let reachable = app.state::<Tray>().ensure_visible().unwrap_or_else(|e| {
-        eprintln!("sermo: could not show the tray icon: {e}");
+    let tray = app.state::<Tray>();
+    let reachable = if app.state::<Current>().home.desktop().show_tray {
+        tray.ensure_visible().unwrap_or_else(|e| {
+            eprintln!("sermo: could not show the tray icon: {e}");
+            false
+        })
+    } else {
+        let _ = tray.icon.set_visible(false);
         false
-    });
+    };
     #[cfg(target_os = "macos")]
     {
         let visible = app
@@ -351,9 +461,57 @@ pub fn sync_dock(app: &AppHandle) {
     let _ = reachable;
 }
 
+#[cfg(target_os = "macos")]
+pub fn warn_quit(app: &AppHandle) -> bool {
+    use std::sync::atomic::AtomicBool;
+    static ASKING: AtomicBool = AtomicBool::new(false);
+    if !app.state::<Current>().home.desktop().warn_quit {
+        return false;
+    }
+    if !ASKING.swap(true, Ordering::Relaxed) {
+        let (question, quit, cancel) = match app.state::<Tray>().language() {
+            Language::English => (
+                "Quit Sermo? You’ll stop receiving messages.",
+                "Quit",
+                "Cancel",
+            ),
+            Language::Simplified => ("确定退出 Sermo？退出后将停止接收消息。", "退出", "取消"),
+            Language::Traditional => ("確定退出 Sermo？退出後將停止接收訊息。", "退出", "取消"),
+        };
+        let handle = app.clone();
+        app.dialog()
+            .message(question)
+            .title("Sermo")
+            .buttons(tauri_plugin_dialog::MessageDialogButtons::OkCancelCustom(
+                quit.into(),
+                cancel.into(),
+            ))
+            .show(move |ok| {
+                ASKING.store(false, Ordering::Relaxed);
+                if ok {
+                    handle.exit(0);
+                }
+            });
+    }
+    true
+}
+
 /// Keep the application running when the window closes.
+pub fn close_window(app: &AppHandle) {
+    if app.state::<Current>().home.desktop().background {
+        hide(app);
+    } else {
+        app.exit(0);
+    }
+}
+
 pub fn hide(app: &AppHandle) {
     if let Some(w) = app.get_webview_window("main") {
+        #[cfg(not(target_os = "macos"))]
+        if !app.state::<Current>().home.desktop().show_tray {
+            let _ = w.minimize();
+            return;
+        }
         let _ = w.hide();
     }
     sync_dock(app);
@@ -391,86 +549,133 @@ impl Current {
             .clone()
     }
 
-    // An unsuccessful start can be retried by the next app_status call. A
-    // failed reopen keeps the old runtime alive, including all of its tasks.
+    // An unsuccessful start can be retried by the next app_status call.
     fn load(
         &self,
-        reopen: bool,
-        build: impl FnOnce(Option<&Runtime>, Option<PathBuf>) -> ApiResult<Runtime>,
+        build: impl FnOnce(Option<PathBuf>) -> ApiResult<Runtime>,
     ) -> ApiResult<Arc<Runtime>> {
-        if !reopen && let Some(active) = self.get() {
+        if let Some(active) = self.get() {
             return Ok(active);
         }
         let _opening = self.opening.lock().unwrap_or_else(|e| e.into_inner());
-        let previous = self.get();
-        if !reopen && let Some(active) = previous {
+        if let Some(active) = self.get() {
             return Ok(active);
         }
-        // SERMO_FOLIO sets the startup choice. Once running, an explicit
-        // selection in either the window or the tray takes effect at once.
-        let folio = if reopen {
-            Some(self.home.chosen_corpus().ok_or(api::ApiError::NotFound)?)
-        } else {
-            self.home.resolve_folio()
-        };
-        let runtime = Arc::new(build(previous.as_deref(), folio)?);
+        // SERMO_FOLIO is a startup choice. A foreground switch carries its
+        // own validated snapshot and never resolves the environment again.
+        let runtime = Arc::new(build(self.home.resolve_folio())?);
+        self.replace(runtime.clone());
+        Ok(runtime)
+    }
+
+    fn replace(&self, runtime: Arc<Runtime>) {
+        let previous = self
+            .active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .replace(runtime);
         if let Some(bridge) = previous.as_ref().and_then(|r| r.bridge.as_ref()) {
             bridge.cancel();
         }
-        *self.active.lock().unwrap_or_else(|e| e.into_inner()) = Some(runtime.clone());
-        Ok(runtime)
     }
 }
 
-pub(super) fn current(app: &AppHandle) -> ApiResult<Arc<Runtime>> {
-    open(app, false)
+pub(super) fn active_engine(app: &AppHandle) -> Option<Arc<Engine>> {
+    app.state::<Current>().get().map(|rt| rt.engine.clone())
 }
 
-fn open(app: &AppHandle, reopen: bool) -> ApiResult<Arc<Runtime>> {
+pub(super) fn preferences(app: &AppHandle) -> ApiResult<String> {
+    Engine::device_preferences(&app.state::<Current>().home)
+}
+
+pub(super) fn for_diagnostics(
+    app: &AppHandle,
+) -> Result<Arc<Runtime>, api::views::DiagnosticReport> {
     let state = app.state::<Current>();
-    state.load(reopen, |previous, folio| {
-        build(app, state.home.clone(), previous, folio)
+    state
+        .get()
+        .ok_or_else(|| application::engine::startup_report(&state.home.logs()))
+}
+
+pub(super) fn current(app: &AppHandle) -> ApiResult<Arc<Runtime>> {
+    let state = app.state::<Current>();
+    state.load(|folio| {
+        let runtime = build(app, state.home.clone(), folio, None).inspect_err(|_| {
+            use runtime::diag::{self, Area, Event, Record};
+            let ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_millis() as i64);
+            diag::record(
+                &state.home.logs(),
+                Record::new(ms, Area::Client, Event::StartupFailed),
+            );
+        })?;
+        workers(app, &runtime.engine);
+        Ok(runtime)
     })
 }
 
 fn build(
     app: &AppHandle,
     home: Home,
-    previous: Option<&Runtime>,
     folio: Option<PathBuf>,
+    prepared: Option<application::corpus::Selection>,
 ) -> ApiResult<Runtime> {
     let sink = Arc::new(AppSink {
         app: app.clone(),
         engine: Mutex::new(Weak::new()),
     });
-    // A reopen on the same home (a new corpus) keeps the save unlocked: the password the
-    // user entered travels in memory from the old engine to the new one.
-    let password = previous.and_then(|runtime| runtime.engine.open_password());
-    // Choosing a corpus in the window reopens the home on it, after the command returns.
-    let again = {
+    let prepare_corpus: application::engine::PrepareCorpus = {
         let (app, home) = (app.clone(), home.clone());
+        Arc::new(move |selection| {
+            // A failed build must return through set_corpus before any
+            // pointer, password, worker or window is changed.
+            let runtime = Arc::new(build(&app, home.clone(), None, Some(selection))?);
+            let app = app.clone();
+            Ok(Box::new(move || {
+                app.state::<Current>().replace(runtime.clone());
+                crate::gate::refresh(&app, true);
+                *app.state::<Arrivals>()
+                    .recent
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Default::default();
+                banner::clear_pending(&app);
+                runtime.engine.start_plugins();
+                workers(&app, &runtime.engine);
+                let handle = app.clone();
+                let _ = app.run_on_main_thread(move || {
+                    reload(&handle);
+                    show(&handle);
+                });
+            }))
+        })
+    };
+    // Moving home needs a fresh process for the file scope and tray.
+    let again = {
+        let app = app.clone();
         Arc::new(move || {
-            let (app, home) = (app.clone(), home.clone());
-            tauri::async_runtime::spawn(async move {
-                // The user moved the home: a new process starts from the pointer, so the
-                // webview's file scope, the tray and the watchers all follow it.
-                if Home::from_env().root() != home.root() {
-                    app.restart();
-                }
-                match open(&app, true) {
-                    Ok(_) => reload(&app),
-                    Err(e) => show_error(&app, e),
-                }
-            });
+            let app = app.clone();
+            tauri::async_runtime::spawn(async move { app.restart() });
         })
     };
     let dialog = {
         let app = app.clone();
         Arc::new(move || {
-            app.dialog()
+            let labels = app.state::<Tray>().labels();
+            let mut picker = app
+                .dialog()
                 .file()
-                .set_title(app.state::<Tray>().labels().open)
-                .add_filter(app.state::<Tray>().labels().corpus, &["folio"])
+                .set_title(labels.open)
+                .add_filter(labels.corpus, &["folio"]);
+            // Keep the dialog with the window when it is visible. A hidden
+            // window must never host the tray's file picker as a sheet.
+            if let Some(window) = app.get_webview_window("main")
+                && window.is_visible().unwrap_or(false)
+                && !window.is_minimized().unwrap_or(false)
+            {
+                picker = picker.set_parent(&window);
+            }
+            picker
                 .blocking_pick_file()
                 .and_then(|p| p.into_path().ok())
                 .map(|p| p.display().to_string())
@@ -488,46 +693,101 @@ fn build(
         })
     };
     let options = Options {
-        password,
+        prepared,
+        prepare_corpus: Some(prepare_corpus),
         restart: Some(again),
         choose_file: Some(dialog),
         choose_folder: Some(folder),
         open_url: Some(Arc::new(open_in_browser)),
         ..Options::default()
     };
+    application::engine::register_desktop_build(desktop_versions);
     let Runtime { engine, bridge } = Runtime::open(home, folio, sink.clone(), options)?;
     *sink.engine.lock().unwrap_or_else(|e| e.into_inner()) = Arc::downgrade(&engine);
+    Ok(Runtime { engine, bridge })
+}
+
+fn desktop_versions() -> (String, String, String) {
+    static BUILD: std::sync::OnceLock<(String, String, String)> = std::sync::OnceLock::new();
+    BUILD
+        .get_or_init(|| {
+            #[cfg(target_os = "macos")]
+            let os = std::process::Command::new("/usr/bin/sw_vers")
+                .arg("-productVersion")
+                .output()
+                .ok()
+                .map(|v| String::from_utf8_lossy(&v.stdout).trim().to_string())
+                .unwrap_or_default();
+            #[cfg(target_os = "windows")]
+            let os = {
+                use std::os::windows::process::CommandExt;
+                std::process::Command::new("cmd.exe")
+                    .args(["/d", "/c", "ver"])
+                    .creation_flags(0x08000000)
+                    .output()
+                    .ok()
+                    .and_then(|v| {
+                        String::from_utf8_lossy(&v.stdout)
+                            .split(|c: char| !c.is_ascii_digit() && c != '.')
+                            .find(|s| s.matches('.').count() >= 2)
+                            .map(str::to_owned)
+                    })
+                    .unwrap_or_default()
+            };
+            #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+            let os = String::new();
+            (
+                tauri::VERSION.into(),
+                tauri::webview_version().unwrap_or_default(),
+                os,
+            )
+        })
+        .clone()
+}
+
+fn workers(app: &AppHandle, engine: &Arc<Engine>) {
     // Off the first screen's path: the retrieval index, and the network answer the form needs.
     let warm = engine.clone();
     tauri::async_runtime::spawn(async move {
         let index = warm.clone();
-        let _ = tauri::async_runtime::spawn_blocking(move || index.warm()).await;
+        let _ = tauri::async_runtime::spawn_blocking(move || {
+            index.capture_environment();
+            index.warm()
+        })
+        .await;
     });
     let probe = engine.clone();
     tauri::async_runtime::spawn(async move {
         probe.probe_network().await;
     });
     // The terminal client shares the world database; notice what it writes.
-    tauri::async_runtime::spawn(application::Engine::watch_external(Arc::downgrade(&engine)));
+    tauri::async_runtime::spawn(application::Engine::watch_external(Arc::downgrade(engine)));
     let away = engine.clone();
     let handle = app.clone();
     tauri::async_runtime::spawn(async move {
-        show_away(&handle, away.away().await.unwrap_or(false));
+        let value = away.away().await.unwrap_or(false);
+        if !away.is_retired() {
+            show_away(&handle, value);
+        }
     });
-    Ok(Runtime { engine, bridge })
 }
 
 fn show_error(app: &AppHandle, error: api::ApiError) {
+    if crate::gate::locked(app) {
+        return;
+    }
     app.dialog()
         .message(error.to_string())
         .kind(tauri_plugin_dialog::MessageDialogKind::Error)
         .show(|_| {});
 }
 
-/// Let the engine validate and remember the file before it asks for a reopen.
+/// The tray uses the same validated handoff as the window.
 /// Cancelling the picker leaves both the current and the remembered file alone.
-async fn choose_corpus(engine: &dyn Api) -> ApiResult<()> {
-    if let Some(path) = engine.choose_corpus().await? {
+async fn choose_corpus(engine: &dyn Api, allowed: impl FnOnce() -> bool) -> ApiResult<()> {
+    if let Some(path) = engine.choose_corpus().await?
+        && allowed()
+    {
         engine.set_corpus(path).await?;
     }
     Ok(())
@@ -538,7 +798,7 @@ fn pick_corpus(app: &AppHandle) {
     tauri::async_runtime::spawn(async move {
         let result = async {
             let runtime = current(&app)?;
-            choose_corpus(runtime.engine.as_ref()).await
+            choose_corpus(runtime.engine.as_ref(), || !crate::gate::locked(&app)).await
         }
         .await;
         if let Err(e) = result {
@@ -548,8 +808,16 @@ fn pick_corpus(app: &AppHandle) {
 }
 
 fn reload(app: &AppHandle) {
-    if let Some(w) = app.get_webview_window("main") {
-        let _ = w.eval("location.reload()");
+    if let Some(w) = app.get_webview_window("main")
+        && let Err(error) = w.reload()
+        && w.eval("location.reload()").is_err()
+    {
+        show_error(
+            app,
+            api::ApiError::Io {
+                detail: error.to_string(),
+            },
+        );
     }
 }
 
@@ -577,6 +845,7 @@ fn install_tray(app: &tauri::App) -> tauri::Result<()> {
         .show_menu_on_left_click(false)
         .on_menu_event(move |app, event| match event.id.as_ref() {
             "show" => show(app),
+            "open" | "away" if crate::gate::locked(app) => show(app),
             "away" => toggle_away(app),
             "open" => pick_corpus(app),
             "quit" => app.exit(0),
@@ -630,10 +899,11 @@ fn install_tray(app: &tauri::App) -> tauri::Result<()> {
 }
 
 /// Window, tray and background steps. Called once from `setup`.
-pub fn start(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
+pub fn start(app: &mut tauri::App, home: Home) -> Result<(), Box<dyn std::error::Error>> {
     let handle = app.handle().clone();
     app.manage(Arrivals::default());
-    let home = Home::from_env();
+    banner::install(&handle);
+    crate::gate::install(&handle, home.root());
     app.manage(Current::new(home.clone()));
     install_tray(app)?;
     // The webview may read the cached media and the pictures the user chose, and nothing
@@ -648,9 +918,9 @@ pub fn start(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     // With no corpus the window asks for one itself (a file dialog or a typed path).
     #[cfg(all(debug_assertions, target_os = "macos"))]
     banner::preview(&handle, &home.avatars());
-    if let Err(e) = current(&handle) {
+    if current(&handle).is_err() {
         // The webview will retry and receive the actual error via app_status.
-        eprintln!("sermo: could not start the engine: {e}");
+        eprintln!("sermo: could not start the engine");
     }
 
     // The window starts shown, so the Dock icon starts shown.
@@ -666,14 +936,16 @@ pub fn start(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
             {
                 let engine = &runtime.engine;
                 engine.probe_network().await;
-                if engine.chat_configured() {
-                    let shown = handle
-                        .get_webview_window("main")
-                        .is_some_and(|w| w.is_visible().unwrap_or(false));
+                if !engine.is_retired() && engine.chat_configured() {
+                    let shown = !crate::gate::locked(&handle)
+                        && handle.get_webview_window("main").is_some_and(|w| {
+                            w.is_visible().unwrap_or(false) && !w.is_minimized().unwrap_or(true)
+                        });
                     // In the tray the user is still reachable through a notification, so
                     // persons may come with the window closed; the quota bands, the daily
                     // limits and the quiet hours apply as they do with it open.
-                    let notifiable = engine.may_notify().unwrap_or(false);
+                    let notifiable =
+                        !banner::blocked(&handle) && engine.may_notify().unwrap_or(false);
                     bridge.tick(presence::reachable(shown, notifiable)).await;
                 }
             }
@@ -707,17 +979,16 @@ mod tests {
     use application::Ports;
 
     #[test]
-    fn startup_retries_and_a_bridgeless_runtime_survives_a_failed_reopen() {
+    fn startup_retries_and_a_bridgeless_runtime_stays_active_until_replaced() {
         let dir = tempfile::tempdir().unwrap();
         let state = Current::new(Home::new(dir.path()));
         assert!(matches!(
-            state.load(false, |_, _| Err(ApiError::Busy)),
+            state.load(|_| Err(ApiError::Busy)),
             Err(ApiError::Busy)
         ));
         assert!(state.get().is_none());
         let runtime = state
-            .load(false, |previous, _| {
-                assert!(previous.is_none());
+            .load(|_| {
                 let engine = Engine::open(state.home.clone(), None, Ports::default())?;
                 Ok(Runtime {
                     engine: Arc::new(engine),
@@ -726,20 +997,16 @@ mod tests {
             })
             .unwrap();
         let repeated = state
-            .load(false, |_, _| panic!("a live runtime was reopened"))
+            .load(|_| panic!("a live runtime was reopened"))
             .unwrap();
         assert!(Arc::ptr_eq(&runtime, &repeated));
 
-        let path = dir.path().join("picked.folio");
-        std::fs::write(&path, []).unwrap();
-        state.home.set_chosen_corpus(&path).unwrap();
-        let reopened = state.load(true, |previous, chosen| {
-            assert!(Arc::ptr_eq(&previous.unwrap().engine, &runtime.engine));
-            assert_eq!(chosen.as_deref(), Some(path.as_path()));
-            Err(ApiError::Busy)
+        let replacement = Arc::new(Runtime {
+            engine: Arc::new(Engine::open(state.home.clone(), None, Ports::default()).unwrap()),
+            bridge: None,
         });
-        assert!(matches!(reopened, Err(ApiError::Busy)));
-        assert!(Arc::ptr_eq(&runtime, &state.get().unwrap()));
+        state.replace(replacement.clone());
+        assert!(Arc::ptr_eq(&replacement, &state.get().unwrap()));
     }
 
     #[test]
@@ -777,7 +1044,7 @@ mod tests {
             )
             .unwrap();
             assert_eq!(
-                tauri::async_runtime::block_on(choose_corpus(&engine)),
+                tauri::async_runtime::block_on(choose_corpus(&engine, || true)),
                 expected
             );
             assert_eq!(home.chosen_corpus().as_ref(), Some(&old));

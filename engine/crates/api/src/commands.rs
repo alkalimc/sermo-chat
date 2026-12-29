@@ -85,6 +85,10 @@ commands! {
     /// The build's version, author and repository. Needs no window permission, so it
     /// reads the same in the app, the terminal and tests.
     fn app_info() -> AppInfo = Ok(AppInfo::current());
+    /// Local diagnostics. No request body, paths, secrets or chat content.
+    fn diagnostics() -> DiagnosticReport;
+    fn set_diagnostics(enabled: bool) -> ();
+    fn clear_diagnostics() -> ();
     /// The result of the last update check, from disk; no network.
     fn update_status() -> UpdateStatus;
     /// Ask GitHub for the latest release. Without `force` it asks only when automatic
@@ -141,6 +145,10 @@ commands! {
     /// Newest last; `before` pages backwards.
     fn history(channel: ChannelId, before: Option<MessageId>, limit: u32) -> Vec<Message>
         = Ok(Vec::new());
+    /// References to shared media and links, newest first, across the whole conversation.
+    fn shared_items(channel: ChannelId) -> Vec<SharedItem> = Ok(Vec::new());
+    /// A bounded local preview for one visible shared photo. Never returns document bytes.
+    fn shared_thumbnail(channel: ChannelId, message: MessageId) -> Option<String> = Ok(None);
     /// Messages in every live conversation whose text holds all the words of `query`,
     /// newest first. Service lines are left out.
     fn search_messages(query: String) -> Vec<Message> = Ok(Vec::new());
@@ -222,9 +230,15 @@ commands! {
     fn set_topic(channel: ChannelId, topic: Option<String>) -> ();
     /// Set (or, with `None`, clear) a channel's picture. Returns the stored file.
     fn set_channel_avatar(channel: ChannelId, image: Option<ImagePart>) -> Option<MediaFile>;
-    /// Move a channel out of or back into the main list. The host's channel cannot be
-    /// archived (`Invalid`). A message from a person in an archived channel un-archives
-    /// it (`WorldChanged`); the user's own messages do not.
+    /// Device-only options shared by all saves and corpora.
+    fn device_settings() -> String = Ok("{}".into());
+    fn set_device_setting(key: String, value: String) -> ();
+    fn pinned_channels() -> Vec<ChannelId> = Ok(Vec::new());
+    fn pin_channel(channel: ChannelId, pinned: bool) -> ();
+    /// Save-local notification exceptions, independent of the read cursor.
+    fn muted_channels() -> Vec<ChannelId> = Ok(Vec::new());
+    fn mute_channel(channel: ChannelId, muted: bool) -> ();
+    /// Move a channel out of or back into the main list. The host's channel cannot be archived.
     fn archive_channel(channel: ChannelId, archived: bool) -> ();
 
     // ---- facts ----
@@ -234,6 +248,8 @@ commands! {
     fn edit_fact(fact: FactId, text: String) -> FactId;
     fn delete_fact(fact: FactId) -> ();
     fn restore_fact(fact: FactId) -> ();
+    /// Permanently erase a single retracted memory. A live memory is rejected.
+    fn purge_fact(fact: FactId, expected_save: String) -> ();
     /// Mark a plan done or dropped. A plan finished while it was open is a kept promise
     /// (a step of trust with the person it is with). `Invalid` for a memory that is not a
     /// plan. The plan is never raised again.
@@ -252,8 +268,12 @@ commands! {
     fn corpus_templates() -> Vec<String> = Ok(Vec::new());
     fn resolve_citation(citation: Citation) -> CitationView;
     fn avatar(person: PersonId) -> Option<MediaFile> = Ok(None);
-    /// The user's picture: the one they set, else the corpus's player portrait (fetched
-    /// and cached like a person's avatar), else `None`.
+    /// Optional player portraits supplied by this corpus.
+    fn player_portraits() -> Vec<String> = Ok(Vec::new());
+    fn player_picture(name: String) -> ImagePart;
+    /// Preview the corpus default without replacing a saved picture.
+    fn default_user_avatar() -> Option<MediaFile> = Ok(None);
+    /// The user's saved picture, falling back to the corpus default.
     fn user_avatar() -> Option<MediaFile> = Ok(None);
     /// The host's picture when the corpus names one (fetched and cached like a person's
     /// avatar), else `None` and the host keeps a plain letter.
@@ -262,16 +282,11 @@ commands! {
     /// now answers. Per save.
     fn set_user_avatar(image: Option<ImagePart>) -> Option<MediaFile>;
 
-    // ---- read-aloud ----
-
-    /// Synthesize (or reuse the cached audio for) one message's speech.
-    fn tts_play(message: MessageId) -> MediaFile;
-    fn tts_voices() -> Vec<String> = Ok(Vec::new());
-    fn set_voice(person: PersonId, voice: Option<String>) -> ();
-
     // ---- quota and settings ----
 
     fn quota() -> QuotaStatus;
+    /// Local usage analytics. No message bodies, prompts or provider responses.
+    fn usage_history(days: u32, offset: u32) -> UsageHistory;
     fn set_tier(tier: Tier) -> ();
     /// Whether away mode is on: nothing unprompted comes to the user and no notification
     /// is sent. Per save.
@@ -281,6 +296,9 @@ commands! {
     fn set_away(away: bool) -> ();
     fn settings() -> Settings = Ok(Settings::default());
     fn update_settings(settings: Settings) -> ();
+    /// Commit the edited profile and picture together. A missing image restores the
+    /// corpus portrait. To leave the picture unchanged, use `update_settings`.
+    fn update_user_profile(settings: Settings, image: Option<ImagePart>) -> Option<MediaFile>;
 
     // ---- first run ----
 
@@ -406,8 +424,7 @@ commands! {
     /// (not an http, https or socks5 address with a host, or one that carries a login),
     /// `no_proxy` or `username`. Nothing changes on an error.
     fn set_network(setting: NetworkSetting, password: Option<String>) -> ();
-    /// `None` switches the role off (read-aloud) or back to the default (host: the chat
-    /// role); the chat role itself cannot be removed.
+    /// `None` resets the host to the chat model. The chat role is required.
     fn set_role(kind: RoleKind, role: Option<Role>) -> ();
 }
 

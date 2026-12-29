@@ -3,6 +3,7 @@
 use crate::{Connection, Error, Result, atomic, settings};
 use rusqlite::OptionalExtension;
 use serde_json::{Value, json};
+use std::time::Duration;
 
 const PREFIX: &str = "plugin_state.";
 pub const MAX_BYTES: usize = 8192;
@@ -26,7 +27,23 @@ fn invalid() -> Error {
 /// Never spend a turn's timeout waiting for a preference write. The caller
 /// owns this SQLite connection exclusively for this operation.
 pub fn without_wait<T>(db: &Connection, f: impl FnOnce() -> Result<T>) -> Result<T> {
-    use std::time::Duration;
+    with_timeout(db, Duration::ZERO, f)
+}
+
+/// A callback can race the short write that commits the next message.
+/// Let SQLite briefly wait for the writer before starting the transaction.
+/// No operation or callback is replayed, and the expected record is still
+/// checked under BEGIN IMMEDIATE. In-turn hooks keep using `without_wait`.
+pub fn for_callback<T>(db: &Connection, f: impl FnOnce() -> Result<T>) -> Result<T> {
+    with_timeout(db, Duration::from_millis(50), f)
+}
+
+pub fn is_busy(error: &Error) -> bool {
+    matches!(error, Error::Sqlite(e) if matches!(e.sqlite_error_code(),
+        Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)))
+}
+
+fn with_timeout<T>(db: &Connection, timeout: Duration, f: impl FnOnce() -> Result<T>) -> Result<T> {
     struct Restore<'a>(&'a Connection, Duration);
     impl Drop for Restore<'_> {
         fn drop(&mut self) {
@@ -35,7 +52,7 @@ pub fn without_wait<T>(db: &Connection, f: impl FnOnce() -> Result<T>) -> Result
     }
     let previous: u64 = db.pragma_query_value(None, "busy_timeout", |row| row.get(0))?;
     let _restore = Restore(db, Duration::from_millis(previous));
-    db.busy_timeout(Duration::ZERO)?;
+    db.busy_timeout(timeout)?;
     f()
 }
 
@@ -137,10 +154,35 @@ mod tests {
             assert_eq!(timeout(), 0);
             replace(&db, "a", &Value::Null, 1, &json!({}))
         });
-        assert!(update.is_err());
+        assert!(is_busy(&update.unwrap_err()));
+        assert_eq!(timeout(), normal);
+        let blocked = for_callback(&db, || replace(&db, "a", &Value::Null, 1, &json!({})));
+        assert!(is_busy(&blocked.unwrap_err()));
         assert_eq!(timeout(), normal);
         other.execute_batch("ROLLBACK").unwrap();
         assert!(read(&db, "a").unwrap().is_null());
+    }
+
+    #[test]
+    fn callback_allows_a_short_writer_but_preserves_the_expected_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.sqlite");
+        let db = crate::World::open(&path).unwrap();
+        let other = crate::World::open(&path).unwrap();
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(5));
+            other.execute_batch("COMMIT").unwrap();
+        });
+        let update = || {
+            for_callback(&db, || {
+                replace(&db, "a", &Value::Null, 1, &json!({"ok":true}))
+            })
+        };
+        update().unwrap();
+        release.join().unwrap();
+        assert!(!is_busy(&update().unwrap_err()));
+        assert_eq!(read(&db, "a").unwrap()["data"], json!({"ok":true}));
     }
 
     #[test]

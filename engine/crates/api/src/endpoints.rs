@@ -1,4 +1,4 @@
-//! Endpoint profiles and roles: the shape of `$SERMO_HOME/endpoints.toml`.
+//! Endpoint profiles and roles: the endpoints table of `$SERMO_HOME/settings.toml`.
 //!
 //! The user adds **profiles** (an OpenAI-style or an Anthropic-style endpoint) and points
 //! each **role** at one model of one profile. The file holds no secret: a profile's API key lives only in the
@@ -20,14 +20,14 @@
 //! price_in_cached = 0.1                #   ratios to price_in are used
 //! price_in_cache_write = 1.25          # messages only: writing a cache entry
 //! price_out = 4.0
-//! billing = "token"                    # "token" (default) | "request": a flat fee per call
+//! chat_billing = "request"             # default for operators
+//! host_billing = "token"               # default for the host
 //! native_tools = true                  # false: Sermo encodes tools in text
 //! vision = true                        # false: pictures are described, never sent
 //! max_image_bytes = 90000              # a picture over this many base64 bytes is shrunk
 //!
 //! [roles]                              # absent = no chat model: the app runs as a library
 //! chat = { profile = "example", model = "model-a" }
-//! tts = { profile = "example", model = "tts-1" }                          # optional
 //! host = { profile = "example", model = "model-b" }                       # optional
 //! persona = { profile = "example", model = "model-a", reasoning = "high" }  # optional
 //! ```
@@ -37,7 +37,7 @@
 //! `billing = "request"` marks a model billed per call whatever its size: the app never
 //! rolls a segment for token cost, records no quota points for its calls (a request is not
 //! a token price), and the offline persona generator sends its larger material budget.
-//! The key is edited in the file only.
+//! Each role can override this legacy shared value in the model editor.
 //!
 //! Chat and host share one registry. `native_tools = false` encodes calls and
 //! results as text in Sermo. Omitted or true uses the endpoint's wire protocol.
@@ -85,14 +85,14 @@ pub struct Profile {
 #[serde(rename_all = "snake_case")]
 pub enum WireApi {
     /// `POST {base_url}/chat/completions`
-    #[serde(rename = "/v1/chat/completions", alias = "chat")]
+    #[serde(rename = "/v1/chat/completions")]
     Chat,
     /// `POST {base_url}/responses`
-    #[serde(rename = "/v1/responses", alias = "responses")]
+    #[serde(rename = "/v1/responses")]
     Responses,
     /// `POST {base_url}/messages`, Anthropic-style: `x-api-key` and `anthropic-version`
     /// headers, explicit `cache_control` breakpoints, `output_config.effort` for reasoning.
-    #[serde(rename = "anthropic", alias = "messages")]
+    #[serde(rename = "anthropic")]
     Messages,
 }
 
@@ -119,9 +119,14 @@ pub struct Model {
     pub price_in_cache_write: Option<f64>,
     #[serde(default)]
     pub price_out: Option<f64>,
-    /// How the model is charged. Absent: per token.
+    /// How the model is charged. Absent: one request per call.
     #[serde(default)]
     pub billing: Option<Billing>,
+    /// Role-specific overrides take priority over a legacy model-wide setting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat_billing: Option<Billing>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_billing: Option<Billing>,
     /// `false`: Sermo sends and reads tool calls as text. Absent: native.
     #[serde(default)]
     pub native_tools: Option<bool>,
@@ -139,16 +144,42 @@ pub struct Model {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "snake_case")]
 pub enum Billing {
-    /// By input and output tokens, at the model's prices.
+    /// By raw input and output tokens for local intensity limits.
     Token,
     /// A fixed fee per call; call size costs nothing.
     Request,
 }
 
 impl Model {
+    pub const DEFAULT_ID: &'static str = "gemini-4-hydrogen";
+
+    /// Known deployment aliases used during discovery and context budgeting.
+    pub fn is_default(id: &str) -> bool {
+        id.strip_prefix("models/").unwrap_or(id) == Self::DEFAULT_ID
+    }
+
+    pub fn effective_context_window(&self) -> Option<u32> {
+        let specified = self.context_window.filter(|n| *n > 0);
+        if Self::is_default(&self.id) {
+            Some(specified.unwrap_or(90_000).min(90_000))
+        } else {
+            specified
+        }
+    }
+
+    pub fn billing_for(&self, host: bool) -> Billing {
+        if host {
+            self.host_billing.or(self.billing).unwrap_or(Billing::Token)
+        } else {
+            self.chat_billing
+                .or(self.billing)
+                .unwrap_or(Billing::Request)
+        }
+    }
+
     /// Whether a call costs the same whatever it carries.
     pub fn per_request(&self) -> bool {
-        self.billing == Some(Billing::Request)
+        self.billing != Some(Billing::Token)
     }
 
     /// Whether pictures may be sent to this model.
@@ -171,9 +202,6 @@ pub struct Roles {
     /// Every runtime call made as or for the host. Absent: the host uses `chat`.
     #[serde(default)]
     pub host: Option<Role>,
-    /// Read-aloud (`/audio/speech`). Absent: no play button.
-    #[serde(default)]
-    pub tts: Option<Role>,
     /// Maintainer-only offline persona generation. The app never reads it.
     #[serde(default)]
     pub persona: Option<Role>,
@@ -307,7 +335,28 @@ impl Endpoints {
     /// Parse and check references. Model ids a role names need not be listed on the
     /// profile: a model name may be typed by hand when `/models` is unreachable.
     pub fn from_toml(text: &str) -> Result<Self, Error> {
-        let parsed: Self = toml::from_str(text).map_err(|e| Error::Parse(e.message().into()))?;
+        // Normalize older on-disk spellings at the file boundary. IPC and
+        // client types only expose the canonical wire names.
+        let mut doc: toml::Table =
+            toml::from_str(text).map_err(|e| Error::Parse(e.message().into()))?;
+        if let Some(profiles) = doc.get_mut("profile").and_then(toml::Value::as_array_mut) {
+            for profile in profiles {
+                if let Some(wire) = profile.get_mut("wire_api") {
+                    *wire = toml::Value::String(
+                        match wire.as_str() {
+                            Some("chat") => "/v1/chat/completions",
+                            Some("responses") => "/v1/responses",
+                            Some("messages") => "anthropic",
+                            _ => continue,
+                        }
+                        .into(),
+                    );
+                }
+            }
+        }
+        let parsed: Self = doc
+            .try_into()
+            .map_err(|e: toml::de::Error| Error::Parse(e.message().into()))?;
         parsed.validate()?;
         Ok(parsed)
     }
@@ -329,7 +378,6 @@ impl Endpoints {
             let named = [
                 ("chat", Some(&roles.chat)),
                 ("host", roles.host.as_ref()),
-                ("tts", roles.tts.as_ref()),
                 ("persona", roles.persona.as_ref()),
             ];
             for (role, r) in named {
@@ -424,7 +472,6 @@ mod tests {
             roles.persona.as_ref().unwrap().reasoning.as_deref(),
             Some("high")
         );
-        assert!(roles.tts.is_none());
         assert_eq!(roles.host.as_ref().unwrap().model, "model-b");
     }
 
@@ -508,14 +555,24 @@ persona = { profile = "second", model = "model-b", reasoning = "high" }
     }
 
     #[test]
-    fn billing_defaults_to_tokens() {
+    fn billing_defaults_to_requests() {
         let e = Endpoints::from_toml(
             "[[profile]]\nname='a'\nbase_url='http://localhost'\nwire_api='chat'\n\
-             [[profile.model]]\nid='t'\n[[profile.model]]\nid='r'\nbilling='request'\n",
+             [[profile.model]]\nid='t'\n[[profile.model]]\nid='r'\nbilling='token'\n",
         )
         .unwrap();
         let m = &e.profiles[0].models;
-        assert!(!m[0].per_request() && m[1].per_request());
+        assert!(m[0].per_request() && !m[1].per_request());
+        let mut hydrogen = m[0].clone();
+        hydrogen.id = "gemini-4-hydrogen".into();
+        assert_eq!(hydrogen.effective_context_window(), Some(90000));
+        hydrogen.context_window = Some(18000);
+        assert_eq!(hydrogen.effective_context_window(), Some(18000));
+        hydrogen.id = "models/gemini-4-hydrogen".into();
+        hydrogen.context_window = Some(128000);
+        assert_eq!(hydrogen.effective_context_window(), Some(90000));
+        hydrogen.id = "other".into();
+        assert_eq!(hydrogen.effective_context_window(), Some(128000));
         assert!(Endpoints::from_toml("[[profile]]\nname='a'\nbase_url='http://localhost'\nwire_api='chat'\n[[profile.model]]\nid='t'\nbilling='free'\n").is_err());
     }
 
@@ -554,6 +611,8 @@ persona = { profile = "second", model = "model-b", reasoning = "high" }
                     price_in_cache_write: Some(1.25),
                     price_out: Some(4.0),
                     billing: Some(Billing::Request),
+                    chat_billing: None,
+                    host_billing: None,
                     native_tools: Some(false),
                     vision: Some(false),
                     max_image_bytes: Some(90_000),
@@ -571,11 +630,6 @@ persona = { profile = "second", model = "model-b", reasoning = "high" }
                     profile: "second".into(),
                     model: "m".into(),
                     reasoning: Some("low".into()),
-                }),
-                tts: Some(Role {
-                    profile: "second".into(),
-                    model: "m".into(),
-                    reasoning: None,
                 }),
                 persona: None,
             }),

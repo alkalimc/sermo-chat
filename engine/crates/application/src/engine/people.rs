@@ -112,6 +112,16 @@ impl Engine {
         Ok(out)
     }
 
+    pub fn notification_author_visible(&self, author: &api::types::Author) -> bool {
+        match author {
+            api::types::Author::Person { id } => {
+                !bond::is_disabled(&self.w(), &world_person(id)).unwrap_or(true)
+            }
+            api::types::Author::User => false,
+            api::types::Author::Host => true,
+        }
+    }
+
     pub(crate) fn roster_impl(&self) -> ApiResult<Roster> {
         let Some(c) = &self.corpus else {
             return Ok(Roster::default());
@@ -141,12 +151,7 @@ impl Engine {
             .map(|b| b.b.as_str())
             .collect();
 
-        struct Row {
-            row: RosterRow,
-            seen: i64,
-            confidence: f64,
-        }
-        let mut bands: [Vec<Row>; 4] = Default::default();
+        let mut bands: [Vec<RosterRow>; 4] = Default::default();
         let mut enabled = 0;
         for p in c.persons() {
             let bond = bonds.get(&p.id);
@@ -172,21 +177,19 @@ impl Engine {
                 .take(self.params.roster.companions)
                 .map(|q| self.person_ref(q))
                 .collect();
-            bands[band].push(Row {
-                row: RosterRow {
-                    person: PersonRef {
-                        id: PersonId(p.id.clone()),
-                        name: p.display.clone(),
-                        pronoun: p.pronoun,
-                    },
-                    mode: convert::mode(mode),
-                    has_persona: c.has_persona(&p.id),
-                    talked: seen.is_some(),
-                    recent: recent.remove(&p.id),
-                    companions,
+            bands[band].push(RosterRow {
+                person: PersonRef {
+                    id: PersonId(p.id.clone()),
+                    name: p.display.clone(),
+                    pronoun: p.pronoun,
                 },
-                seen: seen.unwrap_or(0),
-                confidence: p.persona_confidence,
+                mode: convert::mode(mode),
+                has_persona: c.has_persona(&p.id),
+                talked: seen.is_some(),
+                last_contact: seen.map(|at| convert::ts(at, now.offset_min)),
+                trust: Some(trust),
+                recent: recent.remove(&p.id),
+                companions,
             });
         }
         let order = [
@@ -200,27 +203,8 @@ impl Engine {
             if rows.is_empty() {
                 continue;
             }
-            match band {
-                // Contact order: most recent first.
-                RosterBand::Close | RosterBand::Acquainted => rows.sort_by(|a, b| {
-                    b.seen
-                        .cmp(&a.seen)
-                        .then_with(|| a.row.person.id.cmp(&b.row.person.id))
-                }),
-                // Nobody to go by yet: people who can be talked to first, then material.
-                RosterBand::NeverTalked => rows.sort_by(|a, b| {
-                    b.row
-                        .has_persona
-                        .cmp(&a.row.has_persona)
-                        .then_with(|| b.confidence.total_cmp(&a.confidence))
-                        .then_with(|| a.row.person.id.cmp(&b.row.person.id))
-                }),
-                RosterBand::Disabled => {}
-            }
-            groups.push(RosterGroup {
-                band,
-                rows: rows.into_iter().map(|r| r.row).collect(),
-            });
+            rows.sort_by(RosterRow::display_order);
+            groups.push(RosterGroup { band, rows });
         }
         Ok(Roster {
             total: u32::try_from(c.persons().len()).unwrap_or(u32::MAX),
@@ -257,7 +241,6 @@ impl Engine {
                 .take(self.params.roster.companions)
                 .map(|q| self.person_ref(q))
                 .collect(),
-            voice: world::settings::voice(&w, &wp).map_err(world_err)?,
             channel: channel::find_direct_with(&w, &wp)
                 .map_err(world_err)?
                 .map(convert::channel_id),

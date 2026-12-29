@@ -85,12 +85,17 @@ pub fn mode(conn: &Connection, person: &PersonId) -> Result<Mode> {
 }
 
 pub fn set_mode(conn: &Connection, person: &PersonId, mode: Mode) -> Result<()> {
-    ensure_user_bond(conn, person)?;
-    conn.execute(
-        "UPDATE bond SET mode = ?2 WHERE a = 'user' AND b = ?1",
-        (person, mode),
-    )?;
-    Ok(())
+    crate::atomic(conn, |db| {
+        ensure_user_bond(db, person)?;
+        db.execute(
+            "UPDATE bond SET mode = ?2 WHERE a = 'user' AND b = ?1",
+            (person, mode),
+        )?;
+        if mode == Mode::Disabled {
+            crate::commitments::depart(db, Some(person), None)?;
+        }
+        Ok(())
+    })
 }
 
 /// Every user bond that has a row (people never touched are implicitly default).

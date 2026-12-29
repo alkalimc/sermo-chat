@@ -21,22 +21,19 @@ pub use llm::{
 /// Its serialized names also read segments written by earlier versions.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Identity {
-    #[serde(serialize_with = "write_log_wire")]
+    #[serde(with = "LogWire")]
     wire: WireApi,
     pub model: String,
 }
 
-// The serialized session prefix predates the interface labels in endpoints.toml.
-// Its bytes must stay stable when a conversation is reopened.
-fn write_log_wire<S: serde::Serializer>(
-    wire: &WireApi,
-    serializer: S,
-) -> std::result::Result<S::Ok, S::Error> {
-    serializer.serialize_str(match wire {
-        WireApi::Chat => "chat",
-        WireApi::Responses => "responses",
-        WireApi::Messages => "messages",
-    })
+// On-disk tags are independent of the endpoint editor's protocol labels.
+// A cached prefix must round-trip byte for byte when a chat is reopened.
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "WireApi", rename_all = "snake_case")]
+enum LogWire {
+    Chat,
+    Responses,
+    Messages,
 }
 
 impl Identity {
@@ -153,10 +150,6 @@ impl Target {
     pub async fn stream(&self, request: &Request) -> Result<EventStream> {
         self.llm.stream(&self.endpoint, request).await
     }
-
-    pub async fn speech(&self, text: &str, voice: &str) -> Result<Vec<u8>> {
-        self.llm.speech(&self.endpoint, text, voice).await
-    }
 }
 
 /// Resolve a profile's API key. Local endpoints may use no key.
@@ -198,7 +191,7 @@ fn endpoint(profile: &Profile, model: &Model, key: Option<Secret>) -> Endpoint {
         caps: Caps {
             forced_tool: model.forced_tool == Some(true),
             cache_breakpoints: model.cache_breakpoints,
-            context_window: model.context_window,
+            context_window: model.effective_context_window(),
             cache_min_prefix: model.cache_min_prefix,
         },
     }

@@ -160,6 +160,7 @@ pub fn inspect(path: &Path, key: Option<&str>) -> (Option<VersionStamp>, SaveSta
             (Some(stamp_view(stamp)), state)
         }
         Err(world::Error::Locked) if world::cipher::is_encrypted(path) => (None, SaveState::Locked),
+        Err(world::Error::Incompatible) => (None, SaveState::Incompatible),
         Err(_) => (None, SaveState::Unreadable),
     }
 }
@@ -177,13 +178,20 @@ pub fn list(
         .into_iter()
         .map(|name| {
             let path = home.save_path(&name);
-            let modified = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
-            let wal = sidecar(&path, "-wal");
-            let at = [modified(&path), modified(&wal)]
-                .into_iter()
-                .flatten()
-                .max()
-                .and_then(ms);
+            // Opening SQLite alone can create an empty WAL. Its creation time
+            // is not activity and must not reorder the picker on every read.
+            let wal = std::fs::metadata(sidecar(&path, "-wal"))
+                .ok()
+                .filter(|m| m.len() > 0)
+                .and_then(|m| m.modified().ok());
+            let at = [
+                std::fs::metadata(&path).and_then(|m| m.modified()).ok(),
+                wal,
+            ]
+            .into_iter()
+            .flatten()
+            .max()
+            .and_then(ms);
             let size = save_bytes(&path);
             let encrypted = world::cipher::is_encrypted(&path);
             let key = password(&name).filter(|_| encrypted);
@@ -192,7 +200,7 @@ pub fn list(
                 current: name == current,
                 encrypted,
                 size_kb: u32::try_from(size.div_ceil(1024)).unwrap_or(u32::MAX),
-                played_at: at.map(|a| convert::ts(a, now.offset_min)),
+                played_at: at.map(|a| convert::ts_millis(a, now.offset_min)),
                 command: (state == SaveState::NeedsMigration).then(|| migrate_command(&path)),
                 name,
                 stamp,
@@ -322,7 +330,7 @@ pub fn copy_into(home: &Home, name: &str, dest: &Home, key: Option<&str>) -> Api
     if taken(dest, name) {
         return Err(ApiError::Exists);
     }
-    std::fs::create_dir_all(dest.saves()).map_err(io)?;
+    crate::home::create_private_dir(&dest.saves()).map_err(io)?;
     publish_new(dest, name, |part| {
         world::copy_file(&src, part, key).map_err(world_err)
     })
@@ -608,6 +616,27 @@ mod tests {
     }
 
     #[test]
+    fn list_ignores_an_empty_wal_and_breaks_timestamp_ties_by_name() {
+        let h = home("save-order");
+        create(&h, "beta").unwrap();
+        create(&h, "alpha").unwrap();
+        for (name, seconds) in [("default", 500), ("beta", 1000), ("alpha", 1000)] {
+            let path = h.save_path(name);
+            std::fs::File::open(&path)
+                .unwrap()
+                .set_modified(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(seconds))
+                .unwrap();
+        }
+        std::fs::write(sidecar(&h.save_path("default"), "-wal"), []).unwrap();
+        let sorted: Vec<_> = list(&h, "default", at(), |_| None)
+            .into_iter()
+            .map(|s| s.name)
+            .collect();
+        assert_eq!(sorted, ["alpha", "beta", "default"]);
+        done(&h);
+    }
+
+    #[test]
     fn sizes_uses_the_final_extension_and_only_exact_sqlite_sidecars() {
         let h = home("sizes");
         let a = h.save_path("a");
@@ -659,10 +688,7 @@ mod tests {
     }
 
     fn at() -> Now {
-        Now {
-            ms: 0,
-            offset_min: 0,
-        }
+        Now::utc(0)
     }
 
     fn stamp(app: Option<&str>, pack: Option<(&str, &str)>) -> VersionStamp {

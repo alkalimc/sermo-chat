@@ -38,6 +38,7 @@ pub(crate) struct Person {
 pub struct Selection {
     pub(crate) corpus: Option<Arc<Corpus>>,
     pub(crate) state: CorpusState,
+    pub(crate) switching: bool,
 }
 
 impl Selection {
@@ -46,18 +47,41 @@ impl Selection {
             return Self {
                 corpus: None,
                 state: CorpusState::Missing,
+                switching: false,
             };
         };
-        match Corpus::open(path, retrieve, prompts) {
-            Ok(c) => Self {
-                state: CorpusState::Loaded { name: c.name() },
-                corpus: Some(c.into()),
+        Self::load(path, retrieve, prompts, false).unwrap_or_else(|e| Self {
+            corpus: None,
+            state: refusal(&e),
+            switching: false,
+        })
+    }
+
+    fn load(
+        path: &Path,
+        retrieve: index::params::Retrieve,
+        prompts: &Path,
+        switching: bool,
+    ) -> Result<Self, folio::Error> {
+        let corpus = Corpus::open(path, retrieve, prompts)?;
+        Ok(Self {
+            state: CorpusState::Loaded {
+                name: corpus.name(),
             },
-            Err(e) => Self {
-                corpus: None,
-                state: refusal(&e),
-            },
-        }
+            corpus: Some(Arc::new(corpus)),
+            switching,
+        })
+    }
+
+    /// A switch must succeed all the way through loading the roster and prompts.
+    /// Startup may display a refusal instead, but must never install one as a switch.
+    pub(crate) fn for_switch(
+        typed: &str,
+        retrieve: index::params::Retrieve,
+        prompts: &Path,
+    ) -> ApiResult<Self> {
+        let path = selected_path(typed)?;
+        Self::load(&path, retrieve, prompts, true).map_err(invalid_corpus)
     }
 
     /// The agent opens its own pinned reader and shares the effective persona
@@ -128,6 +152,8 @@ impl Portrait {
 pub struct Corpus {
     file_stamp: BuildStamp,
     pub(crate) manifest: Manifest,
+    pub(crate) conversation: folio::Conversation,
+    pub(crate) save_range: Option<String>,
     pub(crate) plugin_pack: plugin_api::PackInfo,
     path: PathBuf,
     folio: Mutex<Folio>,
@@ -141,6 +167,7 @@ pub struct Corpus {
     revision_url_pattern: String,
     avatar_url_pattern: String,
     portraits: HashMap<String, Portrait>,
+    pub(crate) player_choices: std::collections::BTreeMap<String, Portrait>,
     player_avatar_pattern: String,
     host_avatar_pattern: String,
 }
@@ -179,26 +206,49 @@ fn typed_path(text: &str) -> std::path::PathBuf {
 /// `corpus_version` (another format), `corpus_requirement` (needs a reader feature this
 /// build lacks) or `corpus_incomplete` (a required table, column or key is absent).
 pub fn choose(typed: &str) -> ApiResult<PathBuf> {
-    let invalid = |field: &str| ApiError::Invalid {
-        field: field.into(),
-    };
+    let path = selected_path(typed)?;
+    Folio::open(&path)
+        .and_then(|f| projection::compatibility::check_chat(&f))
+        .map_err(invalid_corpus)?;
+    Ok(path)
+}
+
+fn selected_path(typed: &str) -> ApiResult<PathBuf> {
     let path = typed_path(typed);
     if !path.is_file() {
         return Err(ApiError::NotFound);
     }
-    let path = path.canonicalize().map_err(|e| ApiError::Io {
+    path.canonicalize().map_err(|e| ApiError::Io {
         detail: e.to_string(),
-    })?;
-    match Folio::open(&path).and_then(|f| projection::compatibility::check_chat(f.manifest())) {
-        Ok(()) => Ok(path),
-        Err(folio::Error::UnknownFormat { .. }) => Err(invalid("corpus_version")),
-        Err(folio::Error::UnmetRequirement { .. }) => Err(invalid("corpus_requirement")),
-        Err(e) if e.missing_part().is_some() => Err(invalid("corpus_incomplete")),
-        Err(_) => Err(invalid("corpus")),
+    })
+}
+
+fn invalid_corpus(e: folio::Error) -> ApiError {
+    let field = match e {
+        folio::Error::UnknownFormat { .. } => "corpus_version",
+        folio::Error::UnmetRequirement { .. } => "corpus_requirement",
+        e if e.missing_part().is_some() => "corpus_incomplete",
+        _ => "corpus",
+    };
+    ApiError::Invalid {
+        field: field.into(),
     }
 }
 
 impl Corpus {
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub(crate) fn check_unchanged(&self) -> ApiResult<()> {
+        if BuildStamp::read(&self.path).as_ref() != Some(&self.file_stamp) {
+            return Err(ApiError::Io {
+                detail: REOPEN.into(),
+            });
+        }
+        Ok(())
+    }
+
     /// Open and apply the load rules (`Folio::open` refuses an unknown format version and
     /// an unmet requirement). `prompts_dir` holds optional local prompt overrides.
     pub(crate) fn open(
@@ -209,12 +259,13 @@ impl Corpus {
         let before = BuildStamp::read(path);
         let folio = Folio::open_snapshot(path)?;
         let manifest = folio.manifest().clone();
-        projection::compatibility::check_chat(&manifest)?;
+        let conversation = folio.conversation()?.clone();
+        let save_range = projection::compatibility::check_chat(&folio)?;
 
         let mut persons = Vec::new();
         for (p, facets) in folio.persons_with_facets()? {
             persons.push(Person {
-                pronoun: api::types::Pronoun::of(&manifest.wording, &facets),
+                pronoun: api::types::Pronoun::of(&conversation.wording, &facets),
                 birthday: p.birthday.as_deref().and_then(world::MonthDay::parse),
                 id: p.person_id,
                 forms: p.forms.into_iter().map(|f| f.page).collect(),
@@ -256,24 +307,41 @@ impl Corpus {
             .unwrap_or_default();
 
         let extensions = folio.extensions().unwrap_or_default();
+        let mut player_choices = std::collections::BTreeMap::new();
         let mut portraits = HashMap::new();
         if let Some(ext) = extensions
             .get("sermo-avatars")
             .filter(|e| e.version.get() == 1)
         {
-            for (id, record) in &ext.persons {
-                if let Ok(portrait) = serde_json::from_value::<Portrait>(record.clone().into())
-                    && by_id.contains_key(id)
-                    && portrait.url.starts_with("https://")
+            let parse = |value| {
+                let portrait: Portrait = serde_json::from_value(value).ok()?;
+                (portrait.url.starts_with("https://")
+                    && portrait.url.len() <= 2048
                     && !portrait
                         .url
                         .chars()
                         .any(|c| c.is_control() || c.is_whitespace())
                     && portrait
                         .crop
-                        .is_none_or(|[_, _, side]| (1..=2048).contains(&side))
+                        .is_none_or(|[_, _, side]| (1..=2048).contains(&side)))
+                .then_some(portrait)
+            };
+            for (id, record) in &ext.persons {
+                if by_id.contains_key(id)
+                    && let Some(portrait) = parse(record.clone().into())
                 {
                     portraits.insert(id.clone(), portrait);
+                }
+            }
+            if let Some(options) = ext.defaults.get("players").and_then(|v| v.as_object()) {
+                for (name, record) in options.iter().take(12) {
+                    if !name.trim().is_empty()
+                        && !name.chars().any(char::is_control)
+                        && name.chars().count() <= 32
+                        && let Some(portrait) = parse(record.clone())
+                    {
+                        player_choices.insert(name.clone(), portrait);
+                    }
                 }
             }
         }
@@ -294,6 +362,8 @@ impl Corpus {
                 extensions,
             },
             manifest,
+            conversation,
+            save_range,
             path: path.to_path_buf(),
             folio: Mutex::new(folio),
             retrieve,
@@ -306,6 +376,7 @@ impl Corpus {
             revision_url_pattern,
             avatar_url_pattern,
             portraits,
+            player_choices,
             player_avatar_pattern,
             host_avatar_pattern,
         })
@@ -365,14 +436,14 @@ impl Corpus {
     }
 
     pub fn host_name(&self) -> &str {
-        self.manifest
+        self.conversation
             .wording
             .get("host.name")
             .map_or("host", String::as_str)
     }
 
     pub fn scene_marker(&self) -> &(String, String) {
-        &self.manifest.scene_marker
+        &self.conversation.scene_marker
     }
 
     /// Display name, falling back to the id for someone the roster does not know.
@@ -398,7 +469,23 @@ impl Corpus {
     }
 
     pub(crate) fn system_prompt(&self, id: &str) -> ApiResult<Option<String>> {
-        self.with_folio(|folio| self.personas.system(folio, id))
+        let name = self.person(id).map(|p| p.display.as_str()).unwrap_or(id);
+        self.with_folio(|folio| self.personas.person(folio, id))
+            .map(|persona| {
+                persona.map(|p| {
+                    [
+                        name,
+                        p.identity.as_str(),
+                        p.system.as_str(),
+                        p.tone.as_str(),
+                    ]
+                    .into_iter()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+                })
+            })
     }
 
     /// Link to one stored revision of a page; empty when the corpus has no pattern.
@@ -484,7 +571,11 @@ impl Corpus {
         {
             return Err(REOPEN.into());
         }
-        projection::compatibility::check_chat(m).map_err(|e| e.to_string())?;
+        if projection::compatibility::check_chat(&folio).map_err(|e| e.to_string())?
+            != self.save_range
+        {
+            return Err(REOPEN.into());
+        }
         Index::new(folio, params).map_err(|e| e.to_string())
     }
 
@@ -556,10 +647,7 @@ fn read_overrides(dir: &Path) -> HashMap<String, BTreeMap<String, String>> {
             Some(slots) => {
                 out.insert(subject.to_owned(), slots);
             }
-            None => eprintln!(
-                "sermo: ignoring unreadable prompt override {}",
-                path.display()
-            ),
+            None => eprintln!("sermo: ignoring unreadable prompt override"),
         }
     }
     out

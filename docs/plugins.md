@@ -41,7 +41,7 @@ Any language that can read lines from `stdin` and flush lines to `stdout` works:
 1. Read one UTF-8 line from `stdin` and parse it as JSON. Exit cleanly when `stdin` closes.
 2. If the object has **no `id`**, it is a notification — handle it and write nothing back.
 3. Otherwise dispatch on `method` (`initialize`, `event`, `prompt`, `tool`, `tool_result`), write `{"id": <id>, "result": ...}\n` (or `{"id": <id>, "error": {"message": "..."}}\n`), and **flush `stdout` immediately**.
-4. Send all diagnostics to `stderr` (`$SERMO_HOME/logs/plugin-<name>.log`), never `stdout`.
+4. Reserve `stdout` for protocol frames. The client discards plugin `stderr` to avoid storing private data.
 
 ## Protocol overview
 
@@ -61,11 +61,12 @@ The host rejects requests over **48 KiB** before sending them. Replies over **64
 
 ## Directory layout and manifest (`plugin.toml`)
 
+Approvals are local to the device in the `[plugins.grants]` section of `settings.toml`.
+
 Each plugin lives in `$SERMO_HOME/plugins/<name>/` (dot-prefixed folders are ignored; directory changes are rescanned every second):
 
 ```text
 plugins/
-  enabled.toml          # local approvals, never shipped with a plugin
   dice/
     plugin.toml         # manifest (max 64 KiB)
     dice.py             # executable or script
@@ -126,7 +127,7 @@ Describe your plugin's purpose in `description`. The host derives its requests f
 
 An approval needs at least one event, hook or tool. An upgrade adding a hook, a tool, a different tool audience or an optional data scope needs new consent for that access. Existing approvals remain usable. Settings shows `requested` and `granted` separately and lets users revise grants. A revoked request already delivered to a child cannot be recalled. The host checks approval before queuing data and accepting replies.
 
-`plugins/enabled.toml` stores grants by plugin ID on this computer. A legacy list of names grants no permissions. For example, tool-only access looks like
+`settings.toml` stores grants by plugin ID on this computer. A legacy list of names grants no permissions. For example, tool-only access looks like
 
 ```toml
 [grants]
@@ -214,7 +215,7 @@ Notifications omit `id` and must not be answered:
 The child process starts with a cleared environment containing only:
 
 - System essentials: `PATH`, `PATHEXT`, `SystemRoot`, `SYSTEMROOT`, `TEMP`, `TMP`, `TMPDIR`, `LANG`, `LC_ALL`
-- Plugin metadata: `SERMO_PLUGIN_DIR` (absolute path to the plugin folder) and `SERMO_PLUGIN_NAME`. The `SERMO_PLUGIN_` aliases are also set.
+- Plugin metadata: `SERMO_PLUGIN_DIR` (absolute path to the plugin folder) and `SERMO_PLUGIN_NAME`.
 
 User variables (`HOME`, `USERPROFILE`, `PYTHONPATH`, `VIRTUAL_ENV`, `APPDATA`, etc.) are **not** inherited.
 
@@ -244,7 +245,6 @@ Every method after initialization carries the same `params.context` structure. A
 | Use | Subscribe to | Consumer behavior |
 | --- | --- | --- |
 | Live captions | `message_delta`, `message`, `turn` | Draft by turn, replace with stored text, clear unfinished drafts on failure. |
-| Read-aloud | `message` | Skip service notes and users. Pick a local voice from the speaker record. |
 | Activity display | `turn` | Show who is thinking or writing without collecting chat text. |
 | Transcript mirror | `message`, `history` | Upsert by session, channel and message ID. Invalidate removals and rewinds. |
 | Model-selected cues | Declare a tool, optionally add `turn` and `message` | Choose from plugin-owned actions using the supplied speaker. |
@@ -354,4 +354,4 @@ The Cargo workspace requires `engine/core`. The [portable checks](development.md
     | python3 examples/plugins/dice/dice.py
   ```
 
-- **Logs and reference tests**: check `$SERMO_HOME/logs/plugin-<name>.log` (reset on each process start). For edge cases, read `examples/plugins/dice/` alongside the integration suites in `engine/crates/plugin/tests/hooks.rs` and `engine/crates/agent/tests/plugins.rs`.
+- **Logs and reference tests**: check the local issue report under Privacy and security for plugin versions, activation and fault status. For edge cases, read `examples/plugins/dice/` alongside the integration suites in `engine/crates/plugin/tests/hooks.rs` and `engine/crates/agent/tests/plugins.rs`.

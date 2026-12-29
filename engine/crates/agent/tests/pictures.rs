@@ -28,6 +28,7 @@ fn noisy(side: u32) -> Image {
     img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
         .unwrap();
     Image {
+        file_name: None,
         mime: "image/png".into(),
         data_base64: media::base64_encode(&png),
     }
@@ -262,10 +263,12 @@ fn rejected_images_leave_away_mode_and_history_untouched() {
     e.agent.with_world(|w| world::away::begin(w, T0).unwrap());
     for image in [
         Image {
+            file_name: None,
             data_base64: "???".into(),
             ..tiny()
         },
         Image {
+            file_name: None,
             data_base64: "AAAB".into(),
             ..tiny()
         },
@@ -336,4 +339,149 @@ async fn changing_roles_between_post_and_reply_rechecks_the_selected_model() {
     assert_eq!(sent["model"], "model-b");
     assert!(!sent.to_string().contains("image_url"));
     assert!(sent.to_string().contains("it could not be seen"));
+}
+
+fn pdf() -> Image {
+    Image {
+        file_name: Some("notes.pdf".into()),
+        mime: "application/pdf".into(),
+        data_base64: media::base64_encode(b"%PDF-1.7\ntest\n%%EOF"),
+    }
+}
+
+#[tokio::test]
+async fn a_group_checks_the_first_speakers_model_before_storing_the_document() {
+    for host_vision in [false, true] {
+        let mut endpoints = endpoints_with_host(WireApi::Chat);
+        endpoints.profiles[0].models[0].vision = Some(!host_vision);
+        endpoints.profiles[0].models[1].vision = Some(host_vision);
+        let e = env_with(endpoints, |_| {});
+        let group = e.agent.create_group(&[p("ann"), p("bo")], None).unwrap();
+        e.agent
+            .with_world(|db| assert!(world::channel::add_host(db, group).unwrap()));
+        let (supported, unsupported) = if host_vision {
+            ("@Hostess", "@ann")
+        } else {
+            ("@ann", "@Hostess")
+        };
+        assert!(matches!(
+            e.agent.post(group, unsupported, Some(pdf())),
+            Err(Error::DocumentRejected)
+        ));
+        e.fake.push([say("I see the notes.")]);
+        e.agent.send(group, supported, Some(pdf())).await.unwrap();
+        let sent = e.fake.json();
+        assert_eq!(
+            sent[0]["model"],
+            if host_vision { "model-h" } else { "model-a" }
+        );
+        assert!(sent[0].to_string().contains("notes.pdf"));
+    }
+}
+
+#[tokio::test]
+async fn documents_use_the_correct_wire_and_do_not_leak_into_the_next_turn() {
+    for wire in WIRES {
+        let e = env(wire);
+        let ch = e.agent.open_direct(&p("ann")).unwrap();
+        e.fake.push([say("I read it."), say("ok")]);
+        e.agent.send(ch, "read this", Some(pdf())).await.unwrap();
+        e.agent.send(ch, "next", None).await.unwrap();
+        let bodies = e.fake.bodies();
+        let body = String::from_utf8_lossy(&bodies[0]);
+        let sent = match wire {
+            WireApi::Chat => r#""type":"file""#,
+            WireApi::Responses => r#""type":"input_file""#,
+            WireApi::Messages => r#""type":"document""#,
+        };
+        assert!(
+            body.contains(sent) && body.contains("notes.pdf") && body.contains(&pdf().data_base64),
+            "{wire:?}"
+        );
+        assert!(!String::from_utf8_lossy(&bodies[1]).contains(&pdf().data_base64));
+    }
+}
+
+#[tokio::test]
+async fn a_document_refusal_does_not_block_following_text_or_images() {
+    let e = env(WireApi::Chat);
+    let ch = e.agent.open_direct(&p("ann")).unwrap();
+    e.fake.push([
+        Reply::Rejected(400, "file inputs not supported".into()),
+        say("ok"),
+    ]);
+    let posted = e.agent.post(ch, "read it", Some(pdf())).unwrap();
+    assert!(matches!(
+        e.agent.respond(posted).await,
+        Err(Error::DocumentRejected)
+    ));
+    e.agent.send(ch, "next", Some(tiny())).await.unwrap();
+    let body = String::from_utf8_lossy(&e.fake.bodies()[1]).into_owned();
+    assert!(body.contains("image_url") && !body.contains(&pdf().data_base64));
+}
+
+#[tokio::test]
+async fn a_tool_call_retains_the_document_until_the_next_user_turn() {
+    let e = env(WireApi::Chat);
+    let ch = e.agent.open_direct(&p("ann")).unwrap();
+    e.fake.push([
+        call("search", serde_json::json!({"query":"lantern"})),
+        say("ok"),
+        say("next"),
+    ]);
+    e.agent.send(ch, "read", Some(pdf())).await.unwrap();
+    e.agent.send(ch, "next", None).await.unwrap();
+    let sent: Vec<_> = e
+        .fake
+        .bodies()
+        .iter()
+        .map(|body| String::from_utf8_lossy(body).contains(&pdf().data_base64))
+        .collect();
+    assert_eq!(sent, [true, true, false]);
+}
+#[tokio::test]
+async fn a_bad_file_does_not_disable_other_files_or_vision() {
+    for (code, message) in [
+        (413, "file too large"),
+        (400, "Invalid value: malformed PDF file"),
+        (415, "corrupt file"),
+    ] {
+        let e = env(WireApi::Chat);
+        let ch = e.agent.open_direct(&p("ann")).unwrap();
+        e.fake
+            .push([say("ok"), Reply::Rejected(code, message.into())]);
+        e.agent.send(ch, "picture", Some(tiny())).await.unwrap();
+        let posted = e.agent.post(ch, "file", Some(pdf())).unwrap();
+        let err = e.agent.respond(posted).await.unwrap_err();
+        assert!(!matches!(
+            err,
+            Error::ImageRejected { .. } | Error::DocumentRejected
+        ));
+    }
+}
+#[tokio::test]
+async fn a_text_document_is_canonicalised_and_only_sent_on_supported_protocols() {
+    for wire in WIRES {
+        let file = Image {
+            file_name: Some("notes.txt".into()),
+            mime: "text/plain".into(),
+            data_base64: "aGk".into(),
+        };
+        let e = env(wire);
+        let ch = e.agent.open_direct(&p("ann")).unwrap();
+        e.fake.push([say("ok")]);
+        let result = e.agent.send(ch, "read", Some(file)).await;
+        if wire == WireApi::Chat {
+            assert!(matches!(result, Err(Error::DocumentRejected)));
+            assert!(e.fake.bodies().is_empty());
+            continue;
+        }
+        result.unwrap();
+        let body = String::from_utf8(e.fake.bodies().remove(0)).unwrap();
+        assert!(body.contains(if wire == WireApi::Messages {
+            r#""data":"hi""#
+        } else {
+            "data:text/plain;base64,aGk="
+        }));
+    }
 }

@@ -1,11 +1,11 @@
 //! Select the client before starting a runtime, webview or tray.
 
 use clap::{CommandFactory, Parser, error::ErrorKind};
-use sermo_cli::Terminal;
+use sermo_terminal::Terminal;
 
 #[derive(Parser)]
 #[command(
-    version,
+    version = sermo_terminal::release_label(env!("CARGO_PKG_VERSION")),
     about = "Sermo opens chat in a terminal and a window when launched from the desktop."
 )]
 struct Launch {

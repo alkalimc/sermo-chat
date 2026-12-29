@@ -5,6 +5,7 @@ use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, RwLock};
 use std::time::SystemTime;
 
 use api::endpoints::Profile;
@@ -16,6 +17,8 @@ use crate::{UPLOAD_MAX, stem};
 pub struct MediaCache {
     root: PathBuf,
     limit: u64,
+    scope: Option<String>,
+    retired: Arc<RwLock<bool>>,
 }
 
 /// The two independently clearable parts of the cache. Group notification
@@ -192,15 +195,68 @@ pub fn upload_path(dir: &Path, name: &str) -> Option<PathBuf> {
 
 type Entry = (PathBuf, u64, SystemTime);
 
+// Compute the budget against the same disk before and after eviction.
+// Adding managed bytes back keeps the target stable as files are trimmed.
+fn budget(configured: u64, available: Option<u64>, managed: u64) -> u64 {
+    const RESERVE: u64 = 512 * 1024 * 1024;
+    available.map_or(configured, |bytes| {
+        configured.min(bytes.saturating_add(managed).saturating_sub(RESERVE) / 20)
+    })
+}
+
 impl MediaCache {
     pub fn new(root: impl Into<PathBuf>, limit_bytes: u64) -> Self {
-        Self {
+        let cache = Self {
             root: root.into(),
             limit: limit_bytes,
+            scope: None,
+            retired: Arc::default(),
+        };
+        if directory(&cache.root) {
+            cache.evict(None);
+        }
+        cache
+    }
+
+    pub fn effective_limit(&self, managed: u64) -> u64 {
+        let free = self
+            .root
+            .ancestors()
+            .find(|dir| directory(dir))
+            .and_then(|dir| fs2::available_space(dir).ok());
+        budget(self.limit, free, managed)
+    }
+
+    /// Scope keys even if a file is in use and cannot be removed on switch,
+    /// or another process is still caching media for the old corpus.
+    pub fn for_corpus(mut self, path: &Path, fingerprint: &str) -> Self {
+        let path = path.canonicalize().unwrap_or_else(|_| path.to_owned());
+        self.scope = Some(stem(&["corpus-v1", &path.to_string_lossy(), fingerprint]));
+        self
+    }
+
+    fn scoped_stem(&self, key: &CacheKey) -> String {
+        match &self.scope {
+            Some(scope) => stem(&[scope, &key.stem]),
+            None => key.stem.clone(),
         }
     }
 
+    /// Finish publications already inside put(), then prevent late downloads
+    /// from repopulating this cache after its engine has been replaced.
+    pub fn retire(&self) {
+        let mut retired = self.retired.write().unwrap_or_else(|e| e.into_inner());
+        *retired = true;
+        self.clear_managed(CacheGroup::Avatars);
+        self.clear_managed(CacheGroup::Audio);
+    }
+
     pub fn get(&self, key: &CacheKey) -> Option<PathBuf> {
+        let retired = self.retired.read().unwrap_or_else(|e| e.into_inner());
+        if *retired {
+            return None;
+        }
+        let stem = self.scoped_stem(key);
         let dir = self.root.join(key.bucket.directory());
         if !directory(&self.root) || !directory(&dir) {
             return None;
@@ -209,7 +265,7 @@ impl MediaCache {
             .bucket
             .extensions()
             .iter()
-            .map(|ext| dir.join(format!("{}.{ext}", key.stem)))
+            .map(|ext| dir.join(format!("{stem}.{ext}")))
             .find(|p| p.symlink_metadata().is_ok_and(|m| m.is_file()))?;
         if let Ok(file) = File::options().append(true).open(&path) {
             let _ = file.set_modified(SystemTime::now());
@@ -218,15 +274,30 @@ impl MediaCache {
     }
 
     pub fn put(&self, key: &CacheKey, ext: &str, bytes: &[u8]) -> io::Result<PathBuf> {
+        let retired = self.retired.read().unwrap_or_else(|e| e.into_inner());
+        if *retired {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
         if !key.bucket.extensions().contains(&ext) {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         ensure_directory(&self.root)?;
         let dir = self.root.join(key.bucket.directory());
         ensure_directory(&dir)?;
-        let path = dir.join(format!("{}.{ext}", key.stem));
+        let path = dir.join(format!("{}.{ext}", self.scoped_stem(key)));
+        // Usually one disk query suffices. Under pressure, account for the
+        // reclaimable files before refusing an individually oversized item.
+        if bytes.len() as u64 > self.effective_limit(0) {
+            let used = self
+                .usage(CacheGroup::Avatars)
+                .0
+                .saturating_add(self.usage(CacheGroup::Audio).0);
+            if bytes.len() as u64 > self.effective_limit(used) {
+                return Err(io::ErrorKind::StorageFull.into());
+            }
+        }
         publish(&path, bytes)?;
-        self.evict(&path);
+        self.evict(Some(&path));
         Ok(path)
     }
 
@@ -239,6 +310,14 @@ impl MediaCache {
     }
 
     pub fn clear(&self, group: CacheGroup) -> u64 {
+        let retired = self.retired.read().unwrap_or_else(|e| e.into_inner());
+        if *retired {
+            return 0;
+        }
+        self.clear_managed(group)
+    }
+
+    fn clear_managed(&self, group: CacheGroup) -> u64 {
         self.files(group)
             .into_iter()
             .filter(|(path, _, _)| fs::remove_file(path).is_ok())
@@ -277,19 +356,20 @@ impl MediaCache {
         files
     }
 
-    fn evict(&self, keep: &Path) {
+    fn evict(&self, keep: Option<&Path>) {
         let mut files = self.files(CacheGroup::Avatars);
         files.extend(self.files(CacheGroup::Audio));
         let mut total: u64 = files.iter().map(|(_, len, _)| len).sum();
-        if total <= self.limit {
+        let limit = self.effective_limit(total);
+        if total <= limit {
             return;
         }
         files.sort_by_key(|(_, _, at)| *at);
         for (path, len, _) in files {
-            if total <= self.limit {
+            if total <= limit {
                 break;
             }
-            if path != keep && fs::remove_file(&path).is_ok() {
+            if Some(path.as_path()) != keep && fs::remove_file(&path).is_ok() {
                 total -= len;
             }
         }
@@ -312,6 +392,50 @@ mod tests {
             bucket: Bucket::Speech,
             stem: stem(&[text]),
         }
+    }
+
+    #[test]
+    fn cache_keys_separate_corpora_even_if_another_writer_remains_active() {
+        let cache = cache("scoped", 1024);
+        let scoped = |path: &str, build: &str| {
+            MediaCache::new(&cache.root, 1024).for_corpus(Path::new(path), build)
+        };
+        let old = scoped("one.folio", "v1");
+        let other = scoped("two.folio", "v1");
+        let rebuilt = scoped("one.folio", "v2");
+        let key = CacheKey::avatar("identical-url");
+        let file = old.put(&key, "png", b"one").unwrap();
+        assert_eq!(scoped("one.folio", "v1").get(&key), Some(file));
+        assert!(other.get(&key).is_none() && rebuilt.get(&key).is_none());
+        let late = old.clone();
+        old.retire();
+        assert!(late.put(&key, "png", b"late").is_err());
+        let file = other.put(&key, "png", b"other").unwrap();
+        scoped("one.folio", "v1")
+            .put(&key, "png", b"old process")
+            .unwrap();
+        assert_eq!(late.clear(CacheGroup::Avatars), 0);
+        assert_eq!(other.get(&key), Some(file.clone()));
+        assert_eq!(fs::read(file).unwrap(), b"other");
+        fs::remove_dir_all(cache.root).unwrap();
+    }
+
+    #[test]
+    fn budget_protects_disk_space_and_rechecks_on_open() {
+        let gib = 1024u64 * 1024 * 1024;
+        assert_eq!(budget(3 * gib, Some(gib / 2), 0), 0);
+        assert_eq!(budget(3 * gib, Some(20 * gib), gib / 2), gib);
+        assert_eq!(budget(3 * gib, Some(20 * gib + gib / 2), 0), gib);
+        assert_eq!(budget(3 * gib, Some(100 * gib), 0), 3 * gib);
+        assert_eq!(budget(3 * gib, None, 0), 3 * gib);
+        let c = cache("budget", 10);
+        let key = speech("one");
+        c.put(&key, "mp3", &[1; 10]).unwrap();
+        assert!(c.put(&speech("two"), "mp3", &[1; 16]).is_err());
+        assert!(c.get(&key).is_some());
+        let smaller = MediaCache::new(&c.root, 4);
+        assert!(smaller.get(&key).is_none());
+        fs::remove_dir_all(c.root).unwrap();
     }
 
     #[test]

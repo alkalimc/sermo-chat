@@ -81,6 +81,10 @@ pub struct Candidate {
 /// The retrieval-dependent part of "where it opens": does a group's topic match the seed
 /// (its retrieval overlapping the seed's hits)? The caller implements it over its index.
 pub trait TopicMatch {
+    /// A corpus can contain entries that have no conversational persona.
+    fn can_speak(&self, _person: &PersonId) -> bool {
+        true
+    }
     fn matches(&self, seed: &Candidate, group: &Channel) -> bool;
 }
 
@@ -164,6 +168,9 @@ fn used(conn: &Connection, person: Option<&PersonId>, kind: &SeedKind) -> Result
 fn plan_candidates(conn: &Connection, now: i64) -> Result<Vec<Candidate>> {
     let mut out = Vec::new();
     for f in fact::due_plans(conn, now)? {
+        if crate::commitments::leased(conn, f.id, now)? {
+            continue;
+        }
         let reach = fact::audience_persons(conn, &f.audience)?.unwrap_or_default();
         let reach = bond::filter_disabled(conn, reach)?;
         let pick = |p: Option<&PersonId>| p.filter(|p| reach.contains(p)).cloned();
@@ -171,9 +178,10 @@ fn plan_candidates(conn: &Connection, now: i64) -> Result<Vec<Candidate>> {
             Some(Subject::Person(p)) => Some(p),
             _ => None,
         };
-        let person = pick(f.author.person())
-            .or_else(|| pick(about))
-            .or_else(|| reach.first().cloned());
+        let person = match f.author.person().or(about) {
+            Some(owner) => pick(Some(owner)),
+            None => reach.first().cloned(),
+        };
         let Some(person) = person else { continue };
         let origin = match f.audience {
             Audience::Participants(c) => Some(c),
@@ -266,7 +274,7 @@ fn visit_candidates(
     now: Now,
     pace: &Pace,
 ) -> Result<Vec<Candidate>> {
-    let d = now.local_date();
+    let d = now.usage_date();
     let day = d.year * 10_000 + i32::from(d.month) * 100 + i32::from(d.day);
     let away = now.ms - i64::from(pace.visit_days) * clock::DAY_MS;
     let quiet = now.ms - i64::from(pace.group_quiet_hours) * clock::HOUR_MS;
@@ -338,7 +346,11 @@ pub fn last_opening(conn: &Connection) -> Result<Option<i64>> {
 /// from the date (and `salt`, so two kinds of slot do not fall together), so what is
 /// spread over the day does not come together.
 pub struct Slots {
-    /// Minutes into the waking day.
+    /// Minutes awake before the quiet interval, and its length. A waking
+    /// window may span the reset (e.g. quiet hours from noon to 14:00).
+    before: u32,
+    gap: u32,
+    now: Now,
     since: u32,
     part: u32,
     total: u32,
@@ -351,9 +363,16 @@ impl Slots {
     pub fn new(quiet: Option<&QuietHours>, now: Now, total: u32, salt: u64) -> Self {
         let (start, len) = clock::waking_window(quiet);
         let total = total.max(1);
-        let d = now.local_date();
+        let d = now.usage_date();
+        let elapsed = (now.local_minute() + 1440 - clock::RESET_MINUTE) % 1440;
+        let wake = (start + 1440 - clock::RESET_MINUTE) % 1440;
+        let before = (wake + len).saturating_sub(1440);
+        let gap = wake - before;
         Self {
-            since: (now.local_minute() + 1440 - start) % 1440,
+            before,
+            gap,
+            now,
+            since: elapsed.min(before) + elapsed.saturating_sub(wake),
             part: (len / total).max(1),
             total,
             len,
@@ -371,10 +390,15 @@ impl Slots {
         self.part * i + u32::try_from((mix >> 33) % u64::from(self.part)).unwrap_or(0)
     }
 
+    fn instant(&self, minute: u32) -> i64 {
+        let skip = if minute >= self.before { self.gap } else { 0 };
+        self.now.usage_minute(i64::from(minute + skip))
+    }
+
     /// How many slots have come by now.
     pub fn due(&self) -> u32 {
         (0..self.total)
-            .filter(|i| self.at(*i) <= self.since)
+            .filter(|i| self.instant(self.at(*i)) <= self.now.ms)
             .count() as u32
     }
 
@@ -382,30 +406,23 @@ impl Slots {
     /// come. The last part runs to the end of the waking day.
     pub fn current(&self, now: Now) -> (i64, i64, bool) {
         let i = (self.since / self.part).min(self.total - 1);
-        let minute = now.ms - now.ms.rem_euclid(clock::MINUTE_MS);
-        let from = minute - i64::from(self.since - self.part * i) * clock::MINUTE_MS;
         let end = if i + 1 == self.total {
             self.len
         } else {
             self.part * (i + 1)
         };
-        let to = from + i64::from(end - self.part * i) * clock::MINUTE_MS;
-        (from, to, self.at(i) <= self.since)
-    }
-
-    /// The instant the waking day (the one `now` is in) began.
-    fn start(&self, now: Now) -> i64 {
-        now.ms - now.ms.rem_euclid(clock::MINUTE_MS) - i64::from(self.since) * clock::MINUTE_MS
+        (
+            self.instant(self.part * i),
+            self.instant(end),
+            self.instant(self.at(i)) <= now.ms,
+        )
     }
 
     /// How many slots came after `since` and by now: what a stretch away spent.
     pub fn passed_since(&self, now: Now, since: i64) -> u32 {
-        let start = self.start(now);
         (0..self.total)
-            .filter(|i| {
-                self.at(*i) <= self.since
-                    && start + i64::from(self.at(*i)) * clock::MINUTE_MS > since
-            })
+            .map(|i| self.instant(self.at(i)))
+            .filter(|at| *at > since && *at <= now.ms)
             .count() as u32
     }
 
@@ -413,8 +430,8 @@ impl Slots {
     /// was spent away.
     pub fn part_spent_since(&self, now: Now, since: i64) -> Option<i64> {
         let i = (self.since / self.part).min(self.total - 1);
-        let came = self.start(now) + i64::from(self.at(i)) * clock::MINUTE_MS;
-        (self.at(i) <= self.since && came > since).then(|| self.current(now).1)
+        let came = self.instant(self.at(i));
+        (came <= now.ms && came > since).then(|| self.current(now).1)
     }
 }
 
@@ -497,6 +514,16 @@ pub fn opening_words(conn: &Connection, opening: &Opening) -> Result<Option<Stri
 /// it involves is there, or its topic matches), else his direct channel, which needs him
 /// enabled unless the seed is a due plan. `None`: nowhere.
 fn place(conn: &Connection, c: &Candidate, topic: &dyn TopicMatch) -> Result<Option<ChannelId>> {
+    if matches!(c.kind, SeedKind::Plan(_))
+        && let Some(source) = c.origin
+    {
+        let room = channel::get(conn, source)?;
+        return Ok((room.is_open()
+            && (room.person().is_some() || room.mode == Mode::Enabled)
+            && room.has(&crate::Actor::Person(c.person.clone()))
+            && !bond::is_disabled(conn, &c.person)?)
+        .then_some(source));
+    }
     for g in channel::enabled_groups_of(conn, &c.person)? {
         // A topical overlap is not permission to quote a message in another
         // room. Even the speaker's own private words must stay in that DM.
@@ -559,13 +586,17 @@ pub fn plan(
     if settings::quiet_hours(conn, limits.seed)?.is_some_and(|q| clock::in_quiet_hours(&q, now)) {
         return Ok(Planned::Held(Held::QuietHours));
     }
-    if in_conversation(conn, now.ms, limits.session)? {
+    // Due commitments are appointments, not unsolicited visits. A recent
+    // chat or a successful earlier visit must not suppress them. The active
+    // channel lock, quiet hours, away and model quota still apply.
+    let appointment = matches!(occasion, Occasion::Event);
+    if !appointment && in_conversation(conn, now.ms, limits.session)? {
         return Ok(Planned::Held(Held::InConversation));
     }
-    let day = now.local_day_start();
+    let day = now.usage_boundary(0);
     // Slots that passed while he was away count as used.
     let today = delivered_count(conn, None, day, now.ms)? + away::spent_slots(conn, now)?;
-    if today >= limits.pace.daily_total {
+    if !appointment && today >= limits.pace.daily_total {
         return Ok(Planned::Held(Held::DailyTotal));
     }
     // The part of the waking day now is in: one opening to it, from its slot on, and one
@@ -588,6 +619,9 @@ pub fn plan(
     }
     let mut waits = false;
     for c in all {
+        if !topic.can_speak(&c.person) {
+            continue;
+        }
         // A member speaking up in a quiet group draws on the group's budget (one a day
         // per member and group; the group's own silence gates the rest), so the people
         // the user talks with most do not spend their one opening a day in direct chats
@@ -602,7 +636,8 @@ pub fn plan(
             }
             group
         } else {
-            if own_count(conn, &c.person, day, now.ms)? >= limits.seed.per_agent_day {
+            if !appointment && own_count(conn, &c.person, day, now.ms)? >= limits.seed.per_agent_day
+            {
                 continue;
             }
             let Some(channel) = place(conn, &c, topic)? else {
@@ -672,8 +707,35 @@ impl Spots {
 /// The agent made the opening call and stored `message`: the seed is used, so the same
 /// thing is brought up once. A due plan is marked raised and, for a frozen
 /// person, thaws him for one session in which he may answer the user's reply.
-pub fn delivered(conn: &Connection, opening: &Opening, message: MessageId, now: i64) -> Result<()> {
+/// Returns false if the source disappeared while the model was running.
+pub fn delivered(
+    conn: &Connection,
+    opening: &Opening,
+    message: MessageId,
+    now: i64,
+) -> Result<bool> {
     crate::atomic(conn, |conn| {
+        let room = channel::get(conn, opening.channel)?;
+        if !room.is_open()
+            || !room.has(&crate::Actor::Person(opening.person.clone()))
+            || bond::is_disabled(conn, &opening.person)?
+            || crate::away::is_away(conn)?
+        {
+            return Ok(false);
+        }
+        let valid = match opening.kind {
+            SeedKind::Plan(id) | SeedKind::Memory(id) => conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM fact WHERE id = ?1 AND retracted = 0
+                    AND (kind <> 'plan' OR (delivered=0 AND outcome IS NULL)))",
+                [id],
+                |row| row.get::<_, bool>(0),
+            )?,
+            SeedKind::Words(_) => opening_words(conn, opening)?.is_some(),
+            _ => true,
+        };
+        if !valid {
+            return Ok(false);
+        }
         let (k, r) = opening.kind.encode();
         conn.execute(
             "INSERT INTO seed(person, kind, ref, created_at, delivered_at, channel, message, material)
@@ -708,7 +770,7 @@ pub fn delivered(conn: &Connection, opening: &Opening, message: MessageId, now: 
             cause,
             now,
         )?;
-        Ok(())
+        Ok(true)
     })
 }
 
@@ -868,6 +930,33 @@ mod tests {
         .id()
     }
 
+    #[test]
+    fn slots_follow_reset_with_or_without_quiet_hours() {
+        let day = at(T0).usage_boundary(0);
+        for quiet in [
+            None,
+            Some(QuietHours {
+                from: "12:00".into(),
+                to: "14:00".into(),
+            }),
+            Some(SeedParams::default().quiet_hours),
+        ] {
+            let start = Slots::new(quiet.as_ref(), at(day), 5, 0);
+            let end = Slots::new(quiet.as_ref(), at(day + DAY - 1), 5, 0);
+            assert_eq!(end.passed_since(at(day + DAY - 1), day - 1), 5);
+            for i in 0..5 {
+                let ms = start.instant(start.at(i));
+                assert_eq!(ms, end.instant(end.at(i)));
+                assert!((day..day + DAY).contains(&ms));
+                assert!(
+                    !quiet
+                        .as_ref()
+                        .is_some_and(|q| clock::in_quiet_hours(q, at(ms)))
+                );
+            }
+        }
+    }
+
     /// The first minute from `ms` on at which the slot of the part of the waking day it is
     /// in has come.
     fn ready(ms: i64) -> Now {
@@ -930,6 +1019,27 @@ mod tests {
         relink(&w, &ids, new).unwrap();
         assert_eq!(for_message(&w, new).unwrap(), ids);
         assert_eq!(unread_visits(&w).unwrap()[0].message, new);
+    }
+
+    #[test]
+    fn a_deleted_source_cannot_deliver_a_late_reminder() {
+        let w = world();
+        let person = p("a");
+        let c = channel::direct(&w, &person).unwrap();
+        let f = memory_about_user(&w, "a", "a blue bookmark", T0);
+        let o = Opening {
+            channel: c,
+            person: person.clone(),
+            kind: SeedKind::Memory(f),
+            material: vec![],
+            fact: Some(f),
+        };
+        let msg = message::append(&w, c, &Actor::Person(person), "hi", None, None, T0).unwrap();
+        fact::retract(&w, f).unwrap();
+        assert!(!delivered(&w, &o, msg, T0).unwrap());
+        fact::purge(&w, f).unwrap();
+        assert!(!delivered(&w, &o, msg, T0).unwrap());
+        assert!(for_message(&w, msg).unwrap().is_empty());
     }
 
     #[test]
@@ -1276,12 +1386,12 @@ mod tests {
         )
         .unwrap()
         .id();
-        // The group is frozen: he opens in his direct channel.
-        let Planned::Open(o) = plan(&w, &Occasion::Event, at(T0), &env.limits(), &NoTopic).unwrap()
-        else {
-            panic!()
-        };
-        assert_ne!(o.channel, g);
+        // A frozen group holds the commitment in place. Its content must
+        // not surface in a different room or the owner's private messages.
+        assert!(matches!(
+            plan(&w, &Occasion::Event, at(T0), &env.limits(), &NoTopic).unwrap(),
+            Planned::Held(_)
+        ));
         channel::set_mode(&w, g, Mode::Enabled).unwrap();
         let Planned::Open(o) = plan(&w, &Occasion::Event, at(T0), &env.limits(), &NoTopic).unwrap()
         else {
@@ -1596,12 +1706,12 @@ mod tests {
             panic!("the next quiet period gives the next word")
         };
         assert_eq!(o2.channel, g);
-        if again.local_day_start() == at(spoke).local_day_start() {
+        if again.usage_boundary(0) == at(spoke).usage_boundary(0) {
             assert_ne!(o2.person, first, "one word a day per member and group");
         }
         // That word did not spend the speaker's budget for direct chats, and a visit to
         // the group and one to the direct chat on the same day are two seeds.
-        let day = at(T0).local_day_start();
+        let day = at(T0).usage_boundary(0);
         assert_eq!(own_count(&w, &o.person, day, T0 + DAY).unwrap(), 1);
         let n: i64 = w
             .query_row("SELECT count(*) FROM seed WHERE kind = 'visit'", [], |r| {

@@ -9,15 +9,21 @@ use api::views::{self as v, CallShape, QuotaBand, QuotaWindow};
 
 /// RFC 3339 at the user's offset, whole seconds: `2026-01-02T03:04:05+08:00`.
 pub fn ts(ms: i64, offset_min: i32) -> Timestamp {
+    timestamp(ms, offset_min, chrono::SecondsFormat::Secs)
+}
+
+/// Preserve subsecond ordering for file activity displayed in save pickers.
+pub fn ts_millis(ms: i64, offset_min: i32) -> Timestamp {
+    timestamp(ms, offset_min, chrono::SecondsFormat::Millis)
+}
+
+fn timestamp(ms: i64, offset_min: i32, precision: chrono::SecondsFormat) -> Timestamp {
     let offset = offset_min
         .checked_mul(60)
         .and_then(chrono::FixedOffset::east_opt)
         .unwrap_or_else(|| chrono::FixedOffset::east_opt(0).expect("zero offset"));
     let at = chrono::DateTime::from_timestamp_millis(ms).unwrap_or_default();
-    Timestamp(
-        at.with_timezone(&offset)
-            .to_rfc3339_opts(chrono::SecondsFormat::Secs, false),
-    )
+    Timestamp(at.with_timezone(&offset).to_rfc3339_opts(precision, false))
 }
 
 macro_rules! ids {
@@ -75,8 +81,6 @@ pub fn tier(x: world::Tier) -> t::Tier {
         world::Tier::Low => t::Tier::Low,
         world::Tier::Middle => t::Tier::Middle,
         world::Tier::High => t::Tier::High,
-        world::Tier::ExtraHigh => t::Tier::ExtraHigh,
-        world::Tier::Max => t::Tier::Max,
         world::Tier::Ultra => t::Tier::Ultra,
     }
 }
@@ -86,8 +90,6 @@ pub fn world_tier(x: t::Tier) -> world::Tier {
         t::Tier::Low => world::Tier::Low,
         t::Tier::Middle => world::Tier::Middle,
         t::Tier::High => world::Tier::High,
-        t::Tier::ExtraHigh => world::Tier::ExtraHigh,
-        t::Tier::Max => world::Tier::Max,
         t::Tier::Ultra => world::Tier::Ultra,
     }
 }
@@ -193,6 +195,62 @@ pub fn call_shape(s: world::Shape) -> CallShape {
     }
 }
 
+fn daily(shape: world::Shape, row: quota::ShapeTotals) -> v::DailyUsage {
+    v::DailyUsage {
+        shape: call_shape(shape),
+        calls: u32::try_from(row.calls).unwrap_or(u32::MAX),
+        unreported: u32::try_from(row.unreported).unwrap_or(u32::MAX),
+        uncached: row.uncached as f64,
+        cached: row.cached as f64,
+        output: row.output as f64,
+    }
+}
+
+/// Bound the requested span, use indexed half-open intervals, and include
+/// empty dates so that the graph cannot silently skip a quiet day.
+pub fn usage_history(
+    conn: &world::Connection,
+    now: world::clock::Now,
+    days: u32,
+    offset: u32,
+) -> ApiResult<v::UsageHistory> {
+    if !matches!(days, 7 | 30) || offset > 36500 {
+        return Err(ApiError::Invalid {
+            field: "range".into(),
+        });
+    }
+    let first = -((days + offset - 1) as i32);
+    let start = now.usage_boundary(first);
+    let mut result = v::UsageHistory {
+        days: Vec::new(),
+        earlier: quota::earlier_usage(conn, start).map_err(world_err)?,
+    };
+    for i in 0..days {
+        let index = first + i as i32;
+        let day = now.usage_boundary(index);
+        let end = now.usage_boundary(index + 1).min(now.ms + 1);
+        let rows = quota::usage_rows(conn, day, end)
+            .map_err(world_err)?
+            .into_iter()
+            .map(|r| v::UsageRow {
+                billing: if r.per_request {
+                    api::endpoints::Billing::Request
+                } else {
+                    api::endpoints::Billing::Token
+                },
+                model: r.model,
+                channel: r.channel.map(channel_id),
+                usage: daily(r.shape, r.totals),
+            })
+            .collect();
+        result.days.push(v::UsageDay {
+            date: ts(day, now.offset_min).0[..10].to_owned(),
+            rows,
+        });
+    }
+    Ok(result)
+}
+
 /// The quota panel: band, the window, and the calls spent per shape in it.
 pub fn quota_status(
     conn: &world::Connection,
@@ -202,26 +260,50 @@ pub fn quota_status(
 ) -> world::Result<v::QuotaStatus> {
     let pace = params.pacing.get(status.tier);
     let mut spent: Vec<v::ShapeSpend> = Vec::new();
-    for (shape, calls) in quota::spent_by_shape(conn, now.ms, &params.quota)? {
+    for (shape, calls) in quota::spent_by_shape(conn, now, &params.quota)? {
         let shape = call_shape(shape);
         match spent.iter_mut().find(|s| s.shape == shape) {
             Some(s) => s.calls += calls,
             None => spent.push(v::ShapeSpend { shape, calls }),
         }
     }
+    let mut today: Vec<v::DailyUsage> = Vec::new();
+    for (shape, row) in
+        quota::totals_by_shape(conn, now.usage_boundary(0).saturating_sub(1), now.ms)?
+    {
+        let row = daily(shape, row);
+        if let Some(sum) = today.iter_mut().find(|r| r.shape == row.shape) {
+            sum.calls = sum.calls.saturating_add(row.calls);
+            sum.unreported = sum.unreported.saturating_add(row.unreported);
+            sum.uncached += row.uncached;
+            sum.cached += row.cached;
+            sum.output += row.output;
+        } else {
+            today.push(row);
+        }
+    }
+    let host = quota::status_for(conn, status.tier, now, &params.quota, true)?;
+    let window = |w: &quota::Window| QuotaWindow {
+        calls: w.calls,
+        limit: w.limit,
+        used: w.used,
+        release_at: w.release_at.map(|ms| ts(ms, now.offset_min)),
+    };
     Ok(v::QuotaStatus {
+        today,
         tier: tier(status.tier),
         band: match status.band {
             Band::Open => QuotaBand::Open,
             Band::Quiet => QuotaBand::Quiet,
             Band::Exhausted => QuotaBand::Exhausted,
         },
-        window: status.window.as_ref().map(|w| QuotaWindow {
-            used: w.used,
-            release_at: w.release_at.map(|ms| ts(ms, now.offset_min)),
-        }),
+        window: status.window.as_ref().map(window),
+        host_window: host.window.as_ref().map(window),
+        tokens_per_request: params.quota.call_points.max(1.),
         spent,
         visits_per_day: pace.daily_total,
+        visits_today: world::seed::delivered_count(conn, None, now.usage_boundary(0), now.ms)?,
+        away_slots: world::away::spent_slots(conn, now)?,
     })
 }
 
@@ -231,6 +313,9 @@ pub fn world_err(e: world::Error) -> ApiError {
     match e {
         world::Error::NotFound { .. } => ApiError::NotFound,
         world::Error::Locked => ApiError::Locked,
+        world::Error::Incompatible => ApiError::Invalid {
+            field: "save_contract".into(),
+        },
         world::Error::Old { .. } => ApiError::NeedsMigration {
             command: "sermo-migrate <save> --in-place".into(),
         },
@@ -264,6 +349,12 @@ pub fn message(
         .collect();
     v::Message {
         anchor_fingerprint: world::scene::fingerprint(m),
+        progress_for: m
+            .attachment
+            .as_ref()
+            .and_then(|v| v.get("progress_for"))
+            .and_then(|v| v.as_i64())
+            .map(|id| message_id(world::MessageId(id))),
         id: message_id(m.id),
         channel: channel_id(m.channel),
         author: author(&m.author),
@@ -271,10 +362,11 @@ pub fn message(
         actions,
         attachment,
         picture_lost,
+        file_name: meta.file_name.clone(),
         cites: meta.cites.iter().map(citation).collect(),
         confidence: meta.confidence.map(confidence),
         forwarded_from,
-        reply,
+        reply: reply.map(Box::new),
         original_at: meta.original_at.map(|ms| ts(ms, offset_min)),
         service: meta.service,
         at: ts(m.at, offset_min),
@@ -302,5 +394,45 @@ mod tests {
             world_message(&t::MessageId::from("x")),
             Err(ApiError::NotFound)
         );
+    }
+}
+
+#[cfg(test)]
+mod analytics_tests {
+    use super::*;
+    #[test]
+    fn history_has_local_four_am_boundaries_no_overlap_and_no_future_usage() {
+        use world::{
+            Shape, World,
+            clock::{DAY_MS, Now},
+        };
+        let now = Now::new(30 * DAY_MS, 480);
+        let w = World::in_memory().unwrap();
+        let start = now.usage_boundary(0);
+        for at in [start - 7 * DAY_MS, start - 1, start, now.ms, now.ms + 1] {
+            quota::record_call(
+                &w,
+                at,
+                Shape::Direct,
+                None,
+                "demo",
+                quota::Usage {
+                    output: 15,
+                    ..Default::default()
+                },
+                quota::Charge::Request,
+            )
+            .unwrap();
+        }
+        let h = usage_history(&w, now, 7, 0).unwrap();
+        assert_eq!(h.days.len(), 7);
+        assert!(h.earlier && h.days[0].rows.is_empty());
+        assert_eq!(h.days[5].rows[0].usage.calls, 1);
+        assert_eq!(h.days[6].rows[0].usage.calls, 2);
+        assert_eq!(h.days[6].rows[0].usage.output, 30.);
+        let prev = usage_history(&w, now, 7, 7).unwrap();
+        assert_eq!(prev.days[6].rows[0].usage.calls, 1);
+        assert!(!prev.earlier);
+        assert!(usage_history(&w, now, 365, 0).is_err());
     }
 }

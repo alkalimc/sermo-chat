@@ -33,6 +33,7 @@ is the one a serial run gives.
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from collections.abc import Callable
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
@@ -261,11 +262,14 @@ def prepare(ctx: Context, subject: str, lex: gates.Lexicons,
         stored = store.read(ctx.db, subject, fields)
         if stored is not None and stored[0] == ctx.version:
             lines = store.read_lines(ctx.db, subject)
+            original = dict(stored[1])
+            if ctx.gen.identity_fields:
+                stored[1]["capability_line"] = identity_line(ctx, subject)
             verdict = judge(ctx.gen.corrected(subject, stored[1]))
             if verdict.passed:
                 out = Outcome(subject, RESUMED, output=stored[1], verdict=verdict,
                               raw_path=_existing(ctx.cache.path(subject)), lines=lines)
-                if (ctx.gen.corrected(subject, stored[1]) == stored[1]
+                if (ctx.gen.corrected(subject, stored[1]) == original
                         and ctx.gen.corrected_lines(subject, lines) == lines):
                     return out
                 # A correction the rows do not carry yet: written like a restore.
@@ -315,9 +319,24 @@ def _existing(path: Path) -> Path | None:
     return path if path.exists() else None
 
 
+def identity_line(ctx: Context, subject: str) -> str:
+    row = ctx.db.execute("SELECT display, facets FROM persons WHERE person_id=?",
+                         (subject,)).fetchone()
+    if row is None:
+        return ctx.gen.host.names[0] if subject == HOST and ctx.gen.host else subject
+    facets = json.loads(row[1])
+    fields = list(dict.fromkeys(
+        str(facets[key]).strip() for key in ctx.gen.identity_fields
+        if facets.get(key) and str(facets[key]).strip() not in {"未知", "不明", "暂无", row[0]}
+    ))
+    return (" · ".join(fields) or row[0])[:ctx.params.capability_chars]
+
+
 def _settle(ctx: Context, out: Outcome, judge: Callable[[dict], gates.Verdict],
             fields: tuple[str, ...]) -> Outcome:
     assert out.output is not None
+    if ctx.gen.identity_fields:
+        out.output = {**out.output, "capability_line": identity_line(ctx, out.subject)}
     out.output = ctx.gen.corrected(out.subject, out.output)
     out.lines = ctx.gen.corrected_lines(out.subject, out.lines)
     out.verdict = judge(out.output)

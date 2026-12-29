@@ -13,6 +13,7 @@
 
 use std::path::Path;
 use std::sync::atomic::Ordering;
+use zeroize::Zeroizing;
 
 use tokio::sync::{RwLockReadGuard, RwLockWriteGuard};
 use world::World;
@@ -52,7 +53,10 @@ impl std::ops::Deref for ActiveSave<'_> {
 
 /// The versions running now for a given corpus.
 pub(crate) fn running_stamp(corpus: Option<&crate::corpus::Corpus>) -> VersionStamp {
-    running(corpus.map(|c| &c.manifest))
+    running(
+        corpus.map(|c| &c.manifest),
+        corpus.and_then(|c| c.save_range.clone()),
+    )
 }
 
 fn incompatible() -> ApiError {
@@ -110,11 +114,61 @@ impl Engine {
     /// that same command to finish. Pause the agent before touching either world.
     pub(super) fn pause_save(&self) -> ApiResult<(AgentPause, RwLockWriteGuard<'_, ()>)> {
         let lease = self.selection.try_write().map_err(|_| ApiError::Busy)?;
+        if self.is_retired() {
+            return Err(ApiError::Busy);
+        }
         Ok((self.ports.agent.pause()?, lease))
     }
 
-    pub(crate) fn open_save(&self) -> String {
+    /// Outstanding commands and workers can retain the old runtime briefly.
+    pub fn is_retired(&self) -> bool {
+        self.retired.load(Ordering::Acquire)
+    }
+
+    /// Identity of this engine’s selection, independent of other running windows.
+    pub fn open_save(&self) -> String {
         self.save.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Identity only. Never export a password or an independent verifier to the UI.
+    pub fn protected_session(&self) -> ApiResult<Option<(String, String)>> {
+        let _lease = match self.active_save() {
+            Ok(session) => session,
+            Err(ApiError::NotFound | ApiError::Locked) => return Ok(None),
+            Err(other) => return Err(other),
+        };
+        let save = self.open_save();
+        let protected = self
+            .passwords
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&save);
+        Ok(protected.then(|| (self.selection_token(), save)))
+    }
+
+    /// Keep the same selection and file during the read-only SQLCipher check.
+    /// A stale request or a file replaced under the same name cannot unlock a session.
+    pub fn verify_session(&self, generation: &str, password: &str) -> ApiResult<()> {
+        let _lease = self.active_save()?;
+        let path = self.home.save_path(&self.open_save());
+        let held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        let current = || {
+            !self.is_retired()
+                && !self.elsewhere.load(Ordering::Relaxed)
+                && self.selection_token() == generation
+                && held.as_ref().is_some_and(|lock| !lock.moved())
+        };
+        if !current() {
+            return Err(ApiError::Locked);
+        }
+        world::cipher::verify_key(&path, password).map_err(|e| match e {
+            world::Error::Locked => ApiError::WrongPassword,
+            other => world_err(other),
+        })?;
+        if !current() {
+            return Err(ApiError::Locked);
+        }
+        Ok(())
     }
 
     /// The password entered for save `name` in this process, if any.
@@ -123,7 +177,7 @@ impl Engine {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(name)
-            .cloned()
+            .map(|p| p.as_str().to_owned())
     }
 
     /// The password entered for the open save in this process, so a front end that
@@ -139,7 +193,10 @@ impl Engine {
     fn remember(&self, name: &str, password: Option<&str>) {
         let mut all = self.passwords.lock().unwrap_or_else(|e| e.into_inner());
         match password {
-            Some(p) => all.insert(name.to_owned(), p.to_owned()),
+            Some(p) if !self.is_retired() => {
+                all.insert(name.to_owned(), Zeroizing::new(p.to_owned()))
+            }
+            Some(_) => return,
             None => all.remove(name),
         };
     }
@@ -282,12 +339,41 @@ impl Engine {
     /// encrypted save's password is forgotten with it.
     pub(crate) fn log_out_impl(&self) -> ApiResult<()> {
         let mut open = self.save.lock().unwrap_or_else(|e| e.into_inner());
-        if open.is_empty() {
-            return Ok(());
-        }
         let _pause = self.pause_save()?;
+        if !open.is_empty() {
+            let empty = stand_in()?;
+            self.home.clear_current_save().map_err(io)?;
+            self.finish_logout(&mut open, empty);
+        }
+        // Locking preserves the open save. Explicit logout forgets every
+        // cached password, including saves previously opened in this process.
+        self.passwords
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        Ok(())
+    }
+
+    /// Called under the exclusive selection lease, including when already at
+    /// the picker: a missing marker could otherwise reopen the default save.
+    pub(super) fn leave_for_corpus(&self, selected: &crate::corpus::Corpus) -> ApiResult<()> {
+        let mut open = self.save.lock().unwrap_or_else(|e| e.into_inner());
         let empty = stand_in()?;
-        self.home.clear_current_save().map_err(io)?;
+        selected.check_unchanged()?;
+        self.home.switch_corpus(selected.path()).map_err(io)?;
+        self.retired.store(true, Ordering::Release);
+        self.finish_logout(&mut open, empty);
+        self.passwords
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        *self.missing_save.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        drop(open);
+        self.media.retire();
+        Ok(())
+    }
+
+    fn finish_logout(&self, open: &mut String, empty: World) {
         self.elsewhere.store(false, Ordering::Relaxed);
         *self.w() = empty;
         self.reset_watch();
@@ -295,14 +381,17 @@ impl Engine {
         self.ports.agent.switch_world(Path::new(""), None);
         // Both connections are now closed, so another process can safely rewrite.
         self.held.lock().unwrap_or_else(|e| e.into_inner()).take();
-        self.remember(&open, None);
+        self.remember(open, None);
         open.clear();
-        Ok(())
     }
 
     pub(crate) fn unlock_impl(&self, name: &str, password: String) -> ApiResult<()> {
+        let password = Zeroizing::new(password);
         let path = saves::path_of(&self.home, name)?;
         let mut open = self.save.lock().unwrap_or_else(|e| e.into_inner());
+        if self.is_retired() {
+            return Err(ApiError::Busy);
+        }
         if !world::cipher::is_encrypted(&path) {
             return Ok(());
         }
@@ -344,6 +433,8 @@ impl Engine {
         old: Option<String>,
         new: Option<String>,
     ) -> ApiResult<()> {
+        let old = Zeroizing::new(old);
+        let new = Zeroizing::new(new);
         let invalid = |field: &str| ApiError::Invalid {
             field: field.into(),
         };
@@ -363,7 +454,7 @@ impl Engine {
         let _pause = self.pause_save()?;
         // The file is replaced, so no other process may have it open.
         let exclusive = self.exclusive(&open)?;
-        let done = self.rewrite_password(&exclusive, &open, old, new);
+        let done = self.rewrite_password(&exclusive, &open, old.as_deref(), new.as_deref());
         self.settle(exclusive)?;
         done
     }
@@ -372,8 +463,8 @@ impl Engine {
         &self,
         exclusive: &LockedSave<'_>,
         open: &str,
-        old: Option<String>,
-        new: Option<String>,
+        old: Option<&str>,
+        new: Option<&str>,
     ) -> ApiResult<()> {
         let invalid = |field: &str| ApiError::Invalid {
             field: field.into(),
@@ -388,7 +479,7 @@ impl Engine {
         self.reset_watch();
         // The agent's connection goes too: Windows will not replace a file that is open.
         self.ports.agent.switch_world(Path::new(""), None);
-        let done = match (old.as_deref(), new.as_deref()) {
+        let done = match (old, new) {
             (None, Some(n)) => world::cipher::encrypt(&path, n),
             (Some(o), Some(n)) => world::cipher::rekey(&path, o, n),
             (Some(o), None) => world::cipher::decrypt(&path, o),
@@ -396,11 +487,11 @@ impl Engine {
         };
         // After a failure the file is as it was, so it reopens under the password this
         // process knows (which `old` may not be: a wrong `old` is how it failed).
-        let key = if done.is_ok() {
-            new.clone()
+        let key = Zeroizing::new(if done.is_ok() {
+            new.map(str::to_owned)
         } else {
             self.password_of(open)
-        };
+        });
         let reopened = World::open_existing(&path, key.as_deref()).map_err(world_err);
         match reopened {
             Ok(w) => {
@@ -412,7 +503,7 @@ impl Engine {
                 // it stays locked until the save opens again.
                 self.locked.store(true, Ordering::Relaxed);
                 if done.is_ok() {
-                    self.remember(open, new.as_deref());
+                    self.remember(open, new);
                     return Err(e);
                 }
             }
@@ -422,7 +513,7 @@ impl Engine {
             world::Error::Locked => ApiError::WrongPassword,
             other => world_err(other),
         })?;
-        self.remember(open, new.as_deref());
+        self.remember(open, new);
         Ok(())
     }
 
@@ -545,6 +636,9 @@ impl Engine {
         name: Option<&str>,
         password: Option<String>,
     ) -> ApiResult<String> {
+        // Logout must not finish while an import can still populate the password cache.
+        let _lease = self.selection.try_read().map_err(|_| ApiError::Busy)?;
+        let password = Zeroizing::new(password);
         let name =
             saves::import(&self.home, Path::new(path), name, password.as_deref()).map_err(|e| {
                 match e {

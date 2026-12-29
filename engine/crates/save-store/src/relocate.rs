@@ -39,7 +39,7 @@ pub fn check_target(from: &Home, typed: &str) -> ApiResult<PathBuf> {
     if !path.is_absolute() || path.starts_with(from.root()) {
         return Err(invalid());
     }
-    std::fs::create_dir_all(&path).map_err(|_| invalid())?;
+    crate::home::create_private_dir(&path).map_err(|_| invalid())?;
     // A folder that cannot be written is no home.
     let probe = path.join(format!(".sermo-write-{}", std::process::id()));
     std::fs::write(&probe, b"").map_err(|_| invalid())?;
@@ -67,7 +67,7 @@ fn clashes(from: &Home, to: &Path) -> bool {
 }
 
 fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(to)?;
+    crate::home::create_private_dir(to)?;
     for entry in std::fs::read_dir(from)? {
         let entry = entry?;
         let kind = entry.file_type()?;
