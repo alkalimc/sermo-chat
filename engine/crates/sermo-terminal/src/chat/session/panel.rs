@@ -94,6 +94,12 @@ impl Bubble {
     }
 }
 
+pub struct PickerPack {
+    pub label: String,
+    pub name: String,
+    pub version: String,
+}
+
 #[derive(Default)]
 pub struct Panel {
     pub epoch: u64,
@@ -102,6 +108,7 @@ pub struct Panel {
     pub library: bool,
     pub away: bool,
     pub picking: bool,
+    pub picker_pack: Option<Arc<PickerPack>>,
     pub question: Option<String>,
     pub current: Option<ChannelId>,
     pub title: String,
@@ -288,13 +295,6 @@ impl Session {
         self.show.follow(current.clone());
         let mut panel = Panel {
             epoch: self.save_epoch,
-            save: self
-                .engine
-                .app_status()
-                .await
-                .ok()
-                .and_then(|s| s.save)
-                .unwrap_or_default(),
             user: self.names.user(),
             library: self.library,
             away: self.show.is_away(),
@@ -310,6 +310,7 @@ impl Session {
             ..Panel::default()
         };
         if self.picking {
+            panel.picker_pack.clone_from(&self.picker_pack);
             for (i, name) in self.pickable.iter().enumerate() {
                 let number = (i + 1).to_string();
                 panel.chats.push(Row::new(
@@ -320,6 +321,13 @@ impl Session {
             }
             return panel;
         }
+        panel.save = self
+            .engine
+            .app_status()
+            .await
+            .ok()
+            .and_then(|s| s.save)
+            .unwrap_or_default();
         if let Some(channel) = &panel.current {
             match self.engine.history(channel.clone(), None, 60).await {
                 Ok(messages) => {

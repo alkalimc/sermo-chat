@@ -11,7 +11,7 @@ use rustyline::completion::Pair;
 
 use super::super::{complete::Completions, is_command_line, session::panel::*, show::Names};
 use super::editor::{Editor, clean};
-use super::theme::{Choice, Theme};
+use super::theme::Theme;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
@@ -468,14 +468,6 @@ impl State {
         } else {
             self.offset.saturating_add(lines).min(self.limit)
         };
-    }
-
-    pub fn theme_label(&self) -> String {
-        match self.theme.choice() {
-            Choice::System => self.label("night.system", "System", "跟随系统"),
-            Choice::Light => self.label("night.light", "Light", "浅色"),
-            Choice::Dark => self.label("night.dark", "Dark", "深色"),
-        }
     }
 
     pub fn shortcuts(&self) -> String {

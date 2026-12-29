@@ -11,7 +11,7 @@ use ratatui::{
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
-use super::super::session::panel::{Action, Bubble, Row};
+use super::super::session::panel::{Action, Bubble, PickerPack, Row};
 use super::editor::clean;
 use super::state::{Mode, State, Tap};
 use super::theme::Theme;
@@ -489,6 +489,32 @@ fn sidebar(f: &mut Frame, r: Rect, a: &mut State, p: &Palette) {
     );
 }
 
+/// Pin the live selection outside the scrollable, historical save entries.
+fn pack_banner(f: &mut Frame, area: Rect, pack: &PickerPack, p: &Palette) -> u16 {
+    let width = usize::from(area.width);
+    let version = if pack.version.is_empty() {
+        String::new()
+    } else {
+        format!("  ·  {}", pack.version)
+    };
+    let split = pack.label.width() + pack.name.width() + version.width() + 2 > width;
+    let mut spans = Vec::with_capacity(3);
+    if split {
+        center(f, area, 0, &pack.label, p.muted);
+    } else {
+        spans.push(Span::styled(format!("{}  ", pack.label), p.muted));
+    }
+    let suffix = version.width().min(width / 2);
+    spans.push(Span::styled(clipped(&pack.name, width - suffix), p.accent));
+    spans.push(Span::styled(clipped(&version, suffix), p.muted));
+    let y = area.y + u16::from(split);
+    f.render_widget(
+        Line::from(spans).centered(),
+        Rect::new(area.x, y, area.width, 1),
+    );
+    1 + u16::from(split)
+}
+
 fn menu(f: &mut Frame, a: &mut State, p: &Palette) {
     let Some(m) = &a.menu else { return };
     let area = f.area();
@@ -542,7 +568,10 @@ fn menu(f: &mut Frame, a: &mut State, p: &Palette) {
     } else {
         put(f, field, 0, query[y], p.field);
     }
-    let list = Rect::new(r.x, r.y + 3, width, height - 4);
+    let extra = a.panel.picker_pack.as_ref().map_or(0, |pack| {
+        pack_banner(f, Rect::new(r.x, r.y + 2, width, 2), pack, p) - 1
+    });
+    let list = Rect::new(r.x, r.y + 3 + extra, width, height - 4 - extra);
     if items.is_empty() {
         let hint = if m.mode.search() && !m.submitted {
             a.label("tui.search", "Enter to search", "按 Enter 搜索")
@@ -691,14 +720,27 @@ pub fn draw(f: &mut Frame, a: &mut State) {
         put(f, Rect::new(10, 0, 2, 1), 0, "^L", p.accent);
         a.targets.push((Rect::new(9, 0, 4, 1), ctrl('l')));
     }
-    if left > 22 {
+    if left > 22 && !a.panel.picking {
         put(f, Rect::new(14, 0, left - 16, 1), 0, &a.corpus, p.muted);
     }
     put(f, Rect::new(left, 0, w - left, 1), 0, &status, p.muted);
+    let top = if let Some(pack) = &a.panel.picker_pack {
+        let margin = (w - left).max(10);
+        let content = pack.label.width() + pack.name.width() + pack.version.width() + 7;
+        let r = if content + 2 * usize::from(margin) <= usize::from(w) {
+            inset(head, margin)
+        } else {
+            fill(f, head, p.panel);
+            Rect::new(0, 0, w, 2)
+        };
+        pack_banner(f, r, pack, &p)
+    } else {
+        1
+    };
     if side > 0 {
-        sidebar(f, Rect::new(0, 1, side, h - 2), a, &p);
+        sidebar(f, Rect::new(0, top, side, h - 1 - top), a, &p);
     }
-    let main = Rect::new(side + 1, 1, w - side - 2, h - 2);
+    let main = Rect::new(side + 1, top, w - side - 2, h - 1 - top);
     let edit_width = main.width - 5;
     let (input, x, y) = a.editor().layout(edit_width.into());
     let input_h = input.len().min(5).min((h / 3) as usize) as u16;
@@ -744,14 +786,21 @@ pub fn draw(f: &mut Frame, a: &mut State) {
     } else {
         a.panel.title.clone()
     };
+    let (head, target) = theme_hint(f, inset(main, 1), a, &p);
     let heading = if a.busy {
         format!("◌  {title}")
+    } else if a.panel.picking {
+        let hint = format!("{title}  ·  PgUp/PgDn");
+        if hint.width() <= usize::from(head.width) {
+            hint
+        } else {
+            title
+        }
     } else if a.offset > 0 || !a.result.is_empty() && a.result.lines().count() > 2 {
         format!("{title}   ·   PgUp / PgDn   ·   Esc")
     } else {
         title
     };
-    let (head, target) = theme_hint(f, inset(main, 1), a, &p);
     a.targets.extend(target);
     put(
         f,
@@ -760,7 +809,7 @@ pub fn draw(f: &mut Frame, a: &mut State) {
         &heading,
         if a.busy { p.accent } else { bold(p.base) },
     );
-    let mut body = Rect::new(main.x + 1, 2, main.width - 2, field.y - 3);
+    let mut body = Rect::new(main.x + 1, top + 1, main.width - 2, field.y - 2 - top);
     if let Some(question) = &a.panel.question {
         let lines = wrapped(question, body.width.into());
         let n = lines.len().min(body.height as usize);
@@ -837,7 +886,12 @@ pub fn draw(f: &mut Frame, a: &mut State) {
                 "Enter 打开    ^B 存档    ^D 退出",
             )
         };
-        put(f, inset(footer, 2), 0, &keys, p.muted);
+        let keys = if a.panel.question.is_none() && keys.width() > usize::from(w - 4) {
+            "Enter   Ctrl+B   Ctrl+D"
+        } else {
+            &keys
+        };
+        put(f, inset(footer, 2), 0, keys, p.muted);
     } else if a.forward().is_some() {
         let send = if a.panel.favorites {
             a.label("common.save", "Save", "保存")

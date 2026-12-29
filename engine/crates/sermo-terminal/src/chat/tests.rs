@@ -1572,12 +1572,20 @@ async fn bio_shows_sets_clears_and_is_bounded() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn without_a_save_the_picker_leads_and_a_choice_opens_and_records_one() {
-    let mut r = rig_full(WORDING, false, false, None).await;
+    let folio = Builder::new()
+        .manifest("pack", r#""港湾""#)
+        .manifest("pack_version", r#""1.2.3+rev.4""#)
+        .manifest("wording", WORDING)
+        .finish();
+    let mut r = rig_over(folio, false, None, true).await;
     assert!(r.session.picking());
+    assert!(r.session.set_user("Rowan").await);
     r.session.show_picker().await;
     let shown = r.out.take();
     assert!(
-        shown.contains("(none yet)") && shown.contains("\"new <name>\""),
+        shown.contains("Current corpus pack  港湾  1.2.3.4")
+            && shown.contains("(none yet)")
+            && shown.contains("\"new <name>\""),
         "{shown}"
     );
 
@@ -1591,6 +1599,7 @@ async fn without_a_save_the_picker_leads_and_a_choice_opens_and_records_one() {
     let opened = r.run("new first").await;
     assert!(opened.contains("now playing first"), "{opened}");
     assert!(!r.session.picking());
+    assert_eq!(r.names.user(), "Rowan");
     let home = Home::new(&r._home.0);
     assert_eq!(home.current_save().as_deref(), Some("first"));
 }
@@ -1604,7 +1613,9 @@ async fn logout_clears_the_record_and_returns_to_a_numbered_list_both_clients_re
 
     let out = r.run("/save logout").await;
     assert!(
-        out.contains("logged out") && out.contains("Saves in"),
+        out.contains("logged out")
+            && out.contains("Saves in")
+            && out.contains("Current corpus pack  fixture\n"),
         "{out}"
     );
     assert!(

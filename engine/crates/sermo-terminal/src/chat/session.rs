@@ -15,9 +15,9 @@ use api::error::{ApiError, ApiResult};
 use api::port::CallUsage;
 use api::types::{Author, ChannelId, FactId, MessageId, Mode, PersonId, Target, Tier, Timestamp};
 use api::views::{
-    Audience, ChannelKind, ChannelSummary, FactFilter, FactKind, FactOutcome, FactOwner, FactScope,
-    FactView, ForwardTo, InterfaceLanguage, Passage, PlanMark, QuietHours, RosterRow, SaveInfo,
-    Settings, StorageKind, StorageUsage, VersionChange, VersionStamp,
+    Audience, ChannelKind, ChannelSummary, CorpusState, FactFilter, FactKind, FactOutcome,
+    FactOwner, FactScope, FactView, ForwardTo, InterfaceLanguage, Passage, PlanMark, QuietHours,
+    RosterRow, SaveInfo, Settings, StorageKind, StorageUsage, VersionChange, VersionStamp,
 };
 use application::Engine;
 use runtime::AgentBridge;
@@ -106,6 +106,9 @@ pub struct Session {
     picking: bool,
     /// The saves of the list on screen, numbered from 1.
     pickable: Vec<String>,
+    picker_pack: Option<Arc<panel::PickerPack>>,
+    /// An explicit --user belongs to the first save successfully opened.
+    startup_user: Option<String>,
     /// Library mode: the corpus without a language model. On when no chat endpoint or key
     /// is set up, or when the user asked for it; nothing in it calls a model.
     library: bool,
@@ -233,6 +236,8 @@ impl Session {
             secret: Box::new(super::secret::read),
             picking: false,
             pickable: Vec::new(),
+            picker_pack: None,
+            startup_user: None,
             library: false,
             timers_paused: Default::default(),
             no_model: false,
@@ -336,6 +341,10 @@ impl Session {
         if self.library && self.engine.chat_configured() {
             self.needs_model();
             return false;
+        }
+        if self.picking {
+            self.startup_user = Some(name.to_owned());
+            return true;
         }
         let result: ApiResult<()> = async {
             let settings = Settings {
@@ -3087,7 +3096,9 @@ impl Session {
         }
         self.reset_save_view();
         self.picking = true;
-        self.term.note(&self.msg("cli.save.logged_out"));
+        if !self.show.in_panel() {
+            self.term.note(&self.msg("cli.save.logged_out"));
+        }
         self.show_picker().await;
     }
 
@@ -3099,10 +3110,48 @@ impl Session {
             self.term
                 .line(&self.names.say("cli.picker.gone", &[("gone", gone)]));
         }
+        let in_panel = self.show.in_panel();
         let saves = self.engine.saves().await.unwrap_or_default();
+        // Save stamps describe past sessions. Resolve the active pack from the
+        // loaded engine, including when every save is locked or the list is empty.
+        self.picker_pack = match status.as_ref().map(|s| &s.corpus) {
+            Some(CorpusState::Loaded { name }) if !name.trim().is_empty() => {
+                let zh = self.names.word("locale", "en").starts_with("zh");
+                let label = self.names.word(
+                    "picker.corpus",
+                    if zh {
+                        "当前语料包"
+                    } else {
+                        "Current corpus pack"
+                    },
+                );
+                let clean = |s: &str| s.trim().chars().filter(|c| !c.is_control()).collect();
+                let version = self
+                    .engine
+                    .app_info()
+                    .await
+                    .ok()
+                    .and_then(|i| i.corpus_version)
+                    .map(|v| clean(&retrieval_cli::release_label(&v)))
+                    .unwrap_or_default();
+                Some(Arc::new(panel::PickerPack {
+                    label,
+                    name: clean(name),
+                    version,
+                }))
+            }
+            _ => None,
+        };
         let dir = status.map_or_else(String::new, |s| s.saves_dir);
-        self.term
-            .line(&self.names.say("cli.picker.header", &[("dir", &dir)]));
+        let location = self.names.say("cli.picker.header", &[("dir", &dir)]);
+        if !in_panel {
+            if let Some(pack) = &self.picker_pack {
+                let name = self.term.style.bold(&pack.name);
+                self.term
+                    .line(format!("{}  {name}  {}", pack.label, pack.version).trim_end());
+            }
+            self.term.line(&location);
+        }
         if saves.is_empty() {
             self.term.line(&self.msg("cli.picker.none"));
         }
@@ -3111,17 +3160,27 @@ impl Session {
                 || "-".to_owned(),
                 |t| t.0.chars().take(16).collect::<String>().replace('T', " "),
             );
-            self.term.line(&format!(
-                "  {:>2}  {:<24} {:>8} KB  {played}{}  {}",
-                i + 1,
-                s.name,
-                s.size_kb,
-                self.encrypted_mark(s),
-                self.card_text(s)
-            ));
+            let number = i + 1;
+            let mark = self.encrypted_mark(s);
+            let history = self.card_text(s);
+            let size = s.size_kb;
+            self.term.line(&if in_panel {
+                format!(
+                    "{number:>2}  {}{mark}  ·  {played}  ·  {size} KB\n    {history}",
+                    s.name
+                )
+            } else {
+                format!(
+                    "  {number:>2}  {:<24} {size:>8} KB  {played}{mark}  {history}",
+                    s.name
+                )
+            });
         }
         self.pickable = saves.into_iter().map(|s| s.name).collect();
         self.term.line(&self.msg("cli.picker.help"));
+        if in_panel {
+            self.term.note(&location);
+        }
     }
 
     /// One line typed while no save is open.
@@ -3167,19 +3226,31 @@ impl Session {
             // Waiting for a yes to load a save of other versions.
             return Flow::Continue;
         }
-        let opened = self
+        self.finish_pick().await;
+        Flow::Continue
+    }
+
+    /// Opening directly and accepting a version change complete the same selection.
+    async fn finish_pick(&mut self) {
+        if !self.picking {
+            return;
+        }
+        if !self
             .engine
             .app_status()
             .await
-            .is_ok_and(|s| s.save.is_some());
-        if opened {
-            self.picking = false;
-            self.refresh_completions().await;
-            self.arrivals(true).await;
-        } else {
+            .is_ok_and(|s| s.save.is_some())
+        {
             self.show_picker().await;
+            return;
         }
-        Flow::Continue
+        self.picking = false;
+        self.picker_pack = None;
+        if let Some(name) = self.startup_user.take() {
+            self.set_user(&name).await;
+        }
+        self.refresh_completions().await;
+        self.arrivals(true).await;
     }
 
     fn picker_error(&self, e: &api::ApiError) -> Flow {
@@ -3276,18 +3347,7 @@ impl Session {
         match pending {
             Pending::LoadSave(name) => {
                 self.load_save(&name).await;
-                let opened = self
-                    .engine
-                    .app_status()
-                    .await
-                    .is_ok_and(|s| s.save.is_some());
-                if self.picking && opened {
-                    self.picking = false;
-                    self.refresh_completions().await;
-                    self.arrivals(true).await;
-                } else if self.picking {
-                    self.show_picker().await;
-                }
+                self.finish_pick().await;
             }
             Pending::DeleteSave(name) => match self.engine.delete_save(name.clone()).await {
                 Ok(()) => self
