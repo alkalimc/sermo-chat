@@ -2,7 +2,7 @@
 
 import math
 import unicodedata
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 
 from .generator import Generator
@@ -86,10 +86,14 @@ class Material:
     def empty(self) -> bool:
         return not self.items and not self.story
 
+    def speech(self) -> Iterator[str]:
+        """Only attributed speech in the request, never headings or adjacent lines."""
+        yield from (i.text for i in self.items if i.kind == "voice")
+        yield from (s.text for s in self.story)
+
     @property
     def speech_count(self) -> int:
-        """Distinct utterances actually visible to the generator, excluding context."""
-        return len({i.text for i in self.items if i.kind == "voice"} | {s.text for s in self.story})
+        return len(set(self.speech()))
 
     @property
     def tokens(self) -> int:

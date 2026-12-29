@@ -72,6 +72,14 @@ class Correction:
 
 
 @dataclass(frozen=True)
+class InlineQuotes:
+    """Budget for attributed fragments embedded in a draft, across all fields."""
+
+    fragments: int
+    characters: int
+
+
+@dataclass(frozen=True)
 class Generator:
     #: Human label prefixed to the derived version.
     label: str
@@ -120,6 +128,18 @@ class Generator:
     listener_patterns: tuple[str, ...] = ()
     #: Names for the player that disqualify a quote as a reusable voice sample.
     listener_terms: tuple[str, ...] = ()
+    #: Facet values that stand for missing information in this corpus.
+    identity_omissions: tuple[str, ...] = ()
+    #: Optional for backwards compatibility with packs that write their own examples.
+    inline_quotes: InlineQuotes | None = None
+    #: Optional, separate source review. Assistant review is bound by the client.
+    review: str = ""
+    host_review: str = ""
+    #: Opt in to complete sentence excerpts when no whole reference line is reusable.
+    example_ends: str = ""
+
+    def reviewer(self, host: bool) -> str:
+        return self.host_review if host else self.review
 
     def corrected(self, subject: str, output: dict[str, Any]) -> dict[str, Any]:
         """`output` with the subject's correction laid over it."""
@@ -172,6 +192,9 @@ class Generator:
                 limits.update(example_lines=params.example_lines, example_tokens=params.example_tokens,
                               example_min=params.example_min_tokens)
         # Only model-facing inputs invalidate a reply. Recompute local fields on reuse.
+        reviews = (self.reviewer(assistant),) if managed else (self.review, self.host_review)
+        if any(reviews):
+            prompts += reviews
         spec = (CODE_VERSION, prompts, self.schema(assistant or not managed), dict(self.labels),
                 self.title_kinds, self.line_drops, placeholder, model, reasoning or "",
                 limits, params.material_tokens, params.story_tokens)

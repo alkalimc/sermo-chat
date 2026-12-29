@@ -7,7 +7,8 @@ Resume rule, per subject, in order:
 2. The raw cache holds a reply for the current version: recheck it before
    writing, with no call. `forge build` recreates the folio, so this restores a whole run
    for free.
-3. Otherwise one call. A person with no material is not called at all: a generator
+3. Otherwise generate a draft and, when configured, review it against the same evidence.
+   A person with no material is not called at all: a generator
    given nothing will invent someone.
 
 Before all of that, a roster person with fewer than `persona.min_own_units` voice and
@@ -32,6 +33,7 @@ is the one a serial run gives.
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from collections.abc import Callable
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
@@ -262,19 +264,21 @@ def prepare(ctx: Context, subject: str, lex: gates.Lexicons,
     # Rebuild deterministic fields from today's folio even when the model reply is reused.
     local = bool(ctx.gen.identity_fields) and not host
     try:
-        mat = ctx.source.read(subject) if local else None
+        mat = ctx.source.read(subject) if local or ctx.gen.inline_quotes is not None else None
     except ValueError as exc:
         return Outcome(subject, ERROR, reasons=[str(exc)])
     limits = ctx.params
-    if mat:
+    if local and mat:
         available = mat.speech_count
         if not available and limits.min_own_units:
             return Outcome(subject, SKIPPED, reasons=["no attributed speech fits the material budget"])
         limits = limits.for_speech(available)
 
     def judge(output: dict[str, Any]) -> gates.Verdict:
-        return gates.check(output, host=host, gen=ctx.gen, lex=lex, p=limits, count=ctx.count)
+        return gates.check(output, host=host, gen=ctx.gen, lex=lex, p=limits, count=ctx.count,
+                           material=mat)
 
+    local_material = mat if local else None
     if not ctx.force:
         version = ctx.adopt or ctx.version_for(subject)
         stored = store.read(ctx.db, subject, fields)
@@ -282,18 +286,18 @@ def prepare(ctx: Context, subject: str, lex: gates.Lexicons,
             # Adopt the actual cached draft only after reapplying current local fields.
             out = Outcome(subject, RESUMED if stored else RESTORED, output=draft,
                           raw_path=ctx.cache.path(subject), lines=ctx.cache.lines(subject, version))
-            return _settle(ctx, out, judge, fields, local_material=mat)
+            return _settle(ctx, out, judge, fields, local_material=local_material)
         if stored is not None and stored[0] == version:
             lines = store.read_lines(ctx.db, subject)
             out = Outcome(subject, RESUMED, output=stored[1], lines=lines)
-            prior = _settle(ctx, out, judge, fields, local_material=mat)
+            prior = _settle(ctx, out, judge, fields, local_material=local_material)
             if prior.status != FAILED or ctx.adopt:
                 return prior
         cached = ctx.cache.load(subject, version)
         if cached is not None:
             lines = [] if local or (host and ctx.gen.assistant_brief) else ctx.cache.lines(subject, version)
             out = Outcome(subject, RESTORED, output=cached, raw_path=ctx.cache.path(subject), lines=lines)
-            return _settle(ctx, out, judge, fields, local_material=mat)
+            return _settle(ctx, out, judge, fields, local_material=local_material)
 
     if ctx.adopt:
         return Outcome(subject, ERROR, reasons=["no compatible roster reply to adopt"])
@@ -312,17 +316,36 @@ def prepare(ctx: Context, subject: str, lex: gates.Lexicons,
 
 
 def call(ctx: Context, p: Pending) -> Reply | CallError:
-    """The model call alone. Touches neither the folio nor the cache, so it may run on
-    any thread once the client exists (`Context.client` is not thread-safe to create)."""
+    """One worker owns both passes. Neither touches the database or writes a draft."""
+    client = ctx.client()
     try:
-        return ctx.client().call(p.system, p.user, p.schema)
+        draft = client.call(p.system, p.user, p.schema)
     except CallError as exc:
         return exc
+    review = ctx.gen.reviewer(p.host)
+    if not review:
+        return draft
+    # Only the model-facing fields can enter review. Never forward raw API data,
+    # reasoning, runtime fields or an unbounded response into the second request.
+    candidate = {k: draft.output.get(k) for k in p.schema["properties"]}
+    text = json.dumps(candidate, ensure_ascii=False, separators=(",", ":"))
+    spent = draft.usage + draft.wasted
+    if len(text) > 8 * ctx.params.prompt_tokens + 512:
+        return CallError("draft too long to review", usage=spent, attempts=draft.attempts)
+    system, user = p.system + "\n\n" + review, p.user + "\n\n" + text
+    p.out.prompt = system, user
+    try:
+        final = client.call(system, user, p.schema)
+    except CallError as exc:
+        return CallError(str(exc), exc.raw, spent + exc.usage, draft.attempts + exc.attempts)
+    return Reply(final.output, final.raw, spent + final.usage,
+                 draft.attempts + final.attempts, final.wasted)
 
 
 def conclude(ctx: Context, p: Pending, result: Reply | CallError) -> Outcome:
     out = p.out
     if isinstance(result, CallError):
+        out.attempts = result.attempts
         out.status, out.reasons, out.usage = ERROR, [f"call: {result}"], result.usage
         return out
     out.output, out.attempts = result.output, result.attempts

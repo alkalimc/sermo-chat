@@ -19,10 +19,9 @@ def identity_line(db: sqlite3.Connection, gen: Generator, subject: str, limit: i
     if row is None:
         return gen.host.names[0][:limit] if subject == HOST and gen.host and gen.host.names else subject
     facets = json.loads(row[1])
-    fields = list(dict.fromkeys(
-        str(facets[key]).strip() for key in gen.identity_fields
-        if facets.get(key) and str(facets[key]).strip() not in {"未知", "不明", "暂无", row[0]}
-    ))
+    excluded = {row[0], "", *gen.identity_omissions}
+    values = (str(facets[key]).strip() for key in gen.identity_fields if facets.get(key))
+    fields = list(dict.fromkeys(value for value in values if value not in excluded))
     return (" · ".join(fields) or row[0])[:limit]
 
 

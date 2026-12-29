@@ -1,7 +1,7 @@
 """One structured-output call for `forge persona`, over any wire the endpoints file names.
 
 The protocols live in `sermo_forge.llm`; this module adds what the generator needs on
-top: a fixed output format (one offline call per person, not a cached session), output
+top: a fixed output format for each independent pass, output
 that must parse, and the bookkeeping of retried attempts.
 
 Transport failures, server errors, unfinished replies and unparseable output are retried
@@ -52,10 +52,12 @@ class CallError(Exception):
     """A call that failed for good. `raw` is the last response body, if any; `usage` is
     what the failed attempts were billed."""
 
-    def __init__(self, message: str, raw: Any = None, usage: Usage | None = None) -> None:
+    def __init__(self, message: str, raw: Any = None, usage: Usage | None = None,
+                 attempts: int = 0) -> None:
         super().__init__(message)
         self.raw = raw
         self.usage = usage or Usage()
+        self.attempts = attempts
 
 
 class _Transient(Exception):
@@ -97,11 +99,12 @@ class Gate:
         with self._lock:
             self._until = max(self._until, self.clock() + seconds)
 
-    def wait(self, usage: Usage | None = None) -> None:
+    def wait(self, usage: Usage | None = None, attempts: int = 0) -> None:
         while True:
             with self._lock:
                 if self._stopped:
-                    raise CallError(f"requests suspended for this run after {self._stopped}", usage=usage)
+                    raise CallError(f"requests suspended for this run after {self._stopped}",
+                                    usage=usage, attempts=attempts)
                 left = self._until - self.clock()
             if left <= 0:
                 return
@@ -172,7 +175,7 @@ class Client:
         while attempts < self.retries:
             if pause:
                 self.sleep((self.wait or llm.backoff)(attempts))
-            self.gate.wait(wasted)
+            self.gate.wait(wasted, attempts)
             try:
                 # One attempt at a time: attempts and rate-limit waits are counted here.
                 resp = llm.complete(self._target.endpoint, req, transport=self.transport, retries=1)
@@ -189,7 +192,7 @@ class Client:
                         raise CallError(
                             f"rate limited (HTTP 429) for {now - first_limit:.0f} s, past "
                             f"persona.rate_limit_wait_s {self.rate_limit_wait_s:.0f}: "
-                            f"{exc.reason}", exc.raw, wasted) from exc
+                            f"{exc.reason}", exc.raw, wasted, attempts) from exc
                     self.gate.hold(delay)
                     if self.on_limit is not None:
                         self.on_limit(f"rate limited (HTTP 429): every call waits {delay:.0f} s")
@@ -197,7 +200,7 @@ class Client:
                     continue
                 attempts += 1
                 if not exc.retryable:
-                    raise CallError(str(exc), exc.raw, wasted) from exc
+                    raise CallError(str(exc), exc.raw, wasted, attempts) from exc
                 last, pause = _Transient(exc.reason, exc.raw), True
                 continue
             self.gate.record(200, self.retries)
@@ -205,7 +208,7 @@ class Client:
             pause = True
             usage = _usage(resp.usage)
             if resp.stop == llm.REFUSAL:  # final, billed all the same
-                raise CallError(f"refused: {resp.text}", resp.raw, wasted + usage)
+                raise CallError(f"refused: {resp.text}", resp.raw, wasted + usage, attempts)
             try:
                 if resp.stop != llm.END_TURN:
                     raise _Transient(f"response not completed: {resp.stop}", resp.raw)
@@ -219,4 +222,4 @@ class Client:
             return Reply(output=output, raw=resp.raw, usage=usage, attempts=attempts,
                          wasted=wasted)
         raise CallError(f"gave up after {attempts} attempt(s): {last}",
-                        getattr(last, "raw", None), wasted) from last
+                        getattr(last, "raw", None), wasted, attempts) from last

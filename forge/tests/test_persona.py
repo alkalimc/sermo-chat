@@ -49,6 +49,7 @@ from sermo_forge.persona.material import (
 from sermo_forge.persona.params import Persona
 from sermo_forge.persona.store import RawCache
 from sermo_forge.persona.run import (
+    ERROR,
     FAILED,
     RESTORED,
     RESUMED,
@@ -312,6 +313,11 @@ def test_story_lines_carry_what_they_answer(paths):
     story = for_person(db, "Alice", GEN, Persona(), estimate_tokens, ": ").story
     assert "The boats are late again." in {s.text for s in story}
     assert "Then we wait." not in {s.text for s in story}
+    db.execute("UPDATE manifest SET value=? WHERE key='scoped_speakers'",
+               (json.dumps({"local": {"Bob": "Alice", "Alice": "Alice"}}),))
+    story = for_person(db, "Alice", GEN, Persona(), estimate_tokens, ": ").story
+    assert next(s.form_page for s in story if s.text == "The boats are late again.") == "Bob"
+    assert next(s.form_page for s in story if s.text == "Then we wait.") == "Alice"
 
 
 def test_line_drops_remove_matching_lines_only(paths):
@@ -557,6 +563,29 @@ def test_designed_assistant_uses_the_same_run_and_keeps_last_good_layers(toy, pa
     assert failed.version == report.version and failed.host_version != report.host_version
     assert failed.outcomes[0].status == FAILED and rows(paths) == before
     assert RawCache(paths.pack_dir / "persona/raw").load("host", report.host_version)
+
+
+def test_source_review_uses_the_same_evidence_and_only_publishes_the_final(toy, paths, endpoints_file):
+    gen = replace(GEN, review="Check the draft against the source.")
+    ep = FakeEndpoint(recorded("responses_prescriptive.json"), recorded("responses_ok.json"))
+    report = run(toy, paths, endpoints_file, ep, gen=gen, only=["Alice"]).report
+    first, final = (body["input"] for body in ep.bodies)
+    assert final[0]["content"].endswith(gen.review)
+    evidence, draft = final[1]["content"].rsplit("\n\n", 1)
+    assert evidence == first[1]["content"] and json.loads(draft) == output_of("responses_prescriptive.json")
+    before = rows(paths)
+    assert before["Alice", "system"] == (output_of("responses_ok.json")["system_prompt"], report.version)
+    assert report.outcomes[0].attempts == 2 and report.usage.input > 1200
+    same = run(toy, paths, endpoints_file, FakeEndpoint(), gen=gen, only=["Alice"]).report
+    assert same.outcomes[0].status == RESUMED
+    bad = FakeEndpoint(recorded("responses_ok.json"), recorded("responses_prescriptive.json"))
+    changed = run(toy, paths, endpoints_file, bad, gen=replace(gen, review="Verify."), only=["Alice"]).report
+    assert changed.version != report.version and changed.outcomes[0].status == FAILED
+    rejected = FakeEndpoint(recorded("responses_ok.json"), (400, {"error": {"message": "invalid"}}))
+    error = run(toy, paths, endpoints_file, rejected, gen=gen, force=True, only=["Alice"]).report
+    assert error.outcomes[0].status == ERROR and error.outcomes[0].attempts == 2
+    assert error.usage.input == 1200
+    assert rows(paths) == before
 
 
 def test_run_writes_passing_people_and_reports_the_rest(toy, paths, endpoints_file):
@@ -1096,6 +1125,10 @@ def test_material_picks_examples_from_the_folio_and_counts_their_units_as_sent(p
                       estimate_tokens, ": ")
     assert {e.unit for e in lean.examples} <= lean.sent  # even when the budget cut them
     assert not stale_mod.source_of(lean)["sent"]
+    db.execute("DELETE FROM unit_persons WHERE person_id='Alice' AND chunk_id!='voice:0004'")
+    sparse = replace(GEN, example_ends=".!?", listener_terms=(PLACEHOLDER,))
+    mat = for_person(db, "Alice", sparse, Persona(example_min_tokens=1), estimate_tokens, ": ")
+    assert [(e.unit, e.text) for e in mat.examples] == [("voice:0004", "The lamp is lit.")]
 
 
 def test_lines_are_stored_with_the_rows_and_restored_from_the_cache(toy, paths, endpoints_file):

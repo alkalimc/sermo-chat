@@ -22,6 +22,7 @@ import re
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 
+from .evidence import Material
 from .generator import Generator
 from .params import Persona
 
@@ -69,7 +70,7 @@ class Lexicons:
         self.meta = [(t, _term_pattern(t)) for t in gen.meta_terms]
         self.meta += [(p, re.compile(p)) for p in gen.meta_patterns]
         self.prescriptive = [(p, re.compile(p, re.IGNORECASE)) for p in gen.prescriptive_patterns]
-        self.quoted = [re.compile(f"{re.escape(o)}[^{re.escape(c)}\n]*{re.escape(c)}")
+        self.quoted = [re.compile(f"{re.escape(o)}([^{re.escape(c)}\n]*){re.escape(c)}")
                        for o, c in gen.quotes]
         self.placeholder = placeholder
         self.listener = [(p, re.compile(p, re.IGNORECASE)) for p in gen.listener_patterns]
@@ -112,8 +113,33 @@ def _texts(output: dict, slot: str) -> list[str]:
     return [value] if isinstance(value, str) else []
 
 
+def _check_quotes(output: dict, gen: Generator, lex: Lexicons, material: Material | None,
+                  verdict: Verdict) -> None:
+    """A short, literal turn of phrase may illustrate an observation, never a script."""
+    budget = gen.inline_quotes
+    if budget is None:
+        return
+    fragments = []
+    for slot in ("system_prompt", "tone_rules", "in_world", "meta"):
+        for text in _texts(output, slot):
+            spans = [q for rx in lex.quoted for q in rx.findall(text)]
+            fragments.extend((slot, q, len(spans) > 1) for q in spans)
+    if (len(fragments) > budget.fragments
+            or sum(len(q) for _, q, _ in fragments) > budget.characters):
+        verdict.findings.append(Finding(STRUCTURE, "*", "inline quote budget exceeded"))
+        return
+    # Two variants together must recur independently. A pair of once-only replies
+    # in the same sentence is easily mistaken for a script.
+    for slot, q, grouped in fragments:
+        examples = (line for line in material.speech() if q in line) if material else iter(())
+        first = next(examples, None)
+        if (not q.strip() or any(t in q for t in gen.listener_terms)
+                or not first or (grouped and not any(line != first for line in examples))):
+            verdict.findings.append(Finding(STRUCTURE, slot, "not a reusable attributed quotation"))
+
+
 def check(output: dict, *, host: bool, gen: Generator, lex: Lexicons, p: Persona,
-          count: Callable[[str], int]) -> Verdict:
+          count: Callable[[str], int], material: Material | None = None) -> Verdict:
     v = Verdict()
     add = v.findings.append
 
@@ -155,6 +181,7 @@ def check(output: dict, *, host: bool, gen: Generator, lex: Lexicons, p: Persona
             add(Finding(STRUCTURE, "tone_rules", "combined rules exceed persona.prompt_tokens"))
 
     # Managed descriptions are reused across private and group sessions.
+    _check_quotes(output, gen, lex, material, v)
     for name in gen.fields(host):
         for text in _texts(output, name):
             if name != "capability_line" and (gen.assistant_brief or lex.listener):

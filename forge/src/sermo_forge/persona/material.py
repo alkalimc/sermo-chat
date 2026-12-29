@@ -20,6 +20,7 @@ import json
 import re
 import sqlite3
 from collections.abc import Iterable
+from dataclasses import replace
 
 from .evidence import Counter, Example, Item, Line, Material
 from .evidence import KINDS as KINDS, estimate_tokens as estimate_tokens
@@ -121,6 +122,14 @@ class Source:
         self.shapes = _shapes(db)
         row = db.execute("SELECT value FROM manifest WHERE key='scoped_speakers'").fetchone()
         self.scoped = json.loads(row[0]) if row else {}
+        # Preserve distinct member voices when several local labels share a
+        # roster entry. They are display labels, never global aliases.
+        labels: dict[str, set[str]] = {}
+        for mapping in self.scoped.values():
+            for label, person in mapping.items():
+                if person is not None:
+                    labels.setdefault(person, set()).add(label)
+        self.groups = {person: sorted(group) for person, group in labels.items() if len(group) > 1}
 
     def read(self, subject: str) -> Material:
         if subject != HOST:
@@ -180,8 +189,27 @@ class _Speech:
                     picked.append(Example(match.form_page, match.kind, text, size, match.unit))
                     remaining -= size
             return picked
-        return select_examples(self.candidates, self.scenes, self.rank, params,
-                               self.source.rules.drops, exclude=gen.listener_terms)
+        drops = self.source.rules.drops
+        picked = select_examples(self.candidates, self.scenes, self.rank, params,
+                                 drops, exclude=gen.listener_terms)
+        if picked or not gen.example_ends or not params.example_lines:
+            return picked
+        # A single attributed line may open with an address. Keep whole sentences
+        # verbatim, never stitch pieces across the omitted address or speaker.
+        ends = re.escape(gen.example_ends)
+        sentence = re.compile(rf"[^{ends}]+[{ends}]+")
+        excerpts, scenes = [], []
+        for ex, scene in zip(self.candidates, self.scenes, strict=True):
+            if (not any(term in ex.text for term in gen.listener_terms)
+                    or any(rx.fullmatch(ex.text) for rx in drops)):
+                continue
+            for match in sentence.finditer(ex.text):
+                text = match.group().strip()
+                if any(left in text or right in text for left, right in gen.quotes):
+                    continue
+                excerpts.append(replace(ex, text=text, tokens=self.source.count(text)))
+                scenes.append(scene)
+        return select_examples(excerpts, scenes, self.rank, params, drops, exclude=gen.listener_terms)
 
 
 def for_person(db: sqlite3.Connection, person_id: str, gen: Generator, p: Persona,
@@ -197,10 +225,11 @@ def _person(src: Source, person_id: str) -> Material:
         raise KeyError(person_id)
     display, primary, forms_json = row
     forms = [f["page"] for f in json.loads(forms_json)] or [primary]
-    rank = {page: i for i, page in enumerate(forms)}
     names = {person_id, display, *forms} | {
         a for (a,) in db.execute(
             "SELECT alias FROM aliases WHERE target=? AND kind<>'disambig'", (person_id,))}
+    forms.extend(label for label in src.groups.get(person_id, ()) if label not in forms)
+    rank = {page: i for i, page in enumerate(forms)}
     speech = _Speech(src, primary, rank)
     items: list[Item] = []
     units = db.execute(
@@ -228,6 +257,14 @@ def _person(src: Source, person_id: str) -> Material:
             speech.add_example(uid, form, "voice", title or "", body)
     if src.attribution_only:
         return Material(person_id, display, forms, items, speech.story, attributed=speech.attributed)
+    if src.gen.identity_fields and len(speech.story) < src.params.tone_rules[0]:
+        # A handful of first-person lines can be swamped by unattributed dialogue
+        # from a dossier. Keep narration, but do not borrow another person's voice.
+        available = Material(person_id, display, forms, items, speech.story).speech_count
+        if 0 < available < src.params.tone_rules[0]:
+            items = [i for i in items if i.kind in ("card", "voice") or (
+                i.kind == "dossier" and not any(a in i.text or b in i.text for a, b in src.gen.quotes)
+            )]
     # Within a kind, alternate between forms (canonical first) so a budget cut leaves every
     # form some voice, not the first page's whole list: the brief must hear how they differ.
     nth: dict[tuple[str, str], int] = {}
