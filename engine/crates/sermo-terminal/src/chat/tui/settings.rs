@@ -1,9 +1,18 @@
 //! The settings stack owns navigation and transient edits. Only typed
 //! effects or existing session commands may leave it. Never edit the draft.
-use super::{editor::Editor, state::State, theme::Choice};
+use super::{
+    editor::Editor,
+    state::State,
+    theme::{Choice, PRESETS},
+};
 use crate::chat::session::panel::{Action, Field};
 use api::interface::{CUSTOM_MINUTES, INTERVALS, Page, SETTINGS, parse_duration};
-use api::{types::Tier, views::InterfaceLanguage};
+use api::{
+    endpoints::Role,
+    error::{ApiError, ApiResult},
+    types::Tier,
+    views::{InterfaceLanguage, RoleKind, RolesView},
+};
 use ratatui::crossterm::event::{KeyCode as K, KeyEvent, KeyModifiers as Mod};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -13,6 +22,8 @@ enum Route {
     Passcode,
     Duration,
     Theme,
+    Presets,
+    Models(RoleKind),
 }
 
 #[derive(Clone, Copy)]
@@ -21,6 +32,8 @@ enum Intent {
     Run(&'static str),
     Edit(Field),
     Theme(Choice),
+    Preset(usize),
+    Assign(RoleKind, Option<usize>),
     Compact,
     Interval(u32),
     Custom,
@@ -142,12 +155,23 @@ impl Sheet {
             ),
             Corpus => label("corpus.switch", "Switch folio", "切换语料库"),
         };
+        let preset_label = |name: &str| match name {
+            "classic" => label("chat.classic", "Classic", "经典"),
+            "day" => label("chat.day", "Day", "日间"),
+            "tinted" => label("chat.tinted", "Tinted", "着色"),
+            "night" => label("chat.night", "Night", "夜间"),
+            _ => a.names.word(&format!("chat.{name}"), name),
+        };
+        let same = || label("endpoints.role.host.same", "Same as chat", "与对话相同");
         let title = |route| match route {
             Route::Root => label("menu.settings", "Settings", "设置"),
             Route::Passcode => label("lock.manage", "Set passcode", "设置锁定码"),
             Route::Duration => label("lock.title", "Auto-lock", "自动锁定"),
+            Route::Presets => label("appearance.theme", "Theme", "主题"),
             Route::Theme => label("settings.page.night", "Night mode", "夜间模式"),
             Route::Page(p) => name(p),
+            Route::Models(RoleKind::Chat) => label("endpoints.role.chat", "Chat", "对话"),
+            Route::Models(RoleKind::Host) => a.names.host(),
         };
         let link = |route| Item::new(title(route), Go(route));
         let cmd = Item::command;
@@ -174,8 +198,8 @@ impl Sheet {
                 .flatten()
                 .filter_map(|&page| {
                     let mut item = match page {
-                        // Editing the endpoint or replacing the running corpus requires the desktop.
-                        Endpoints | Corpus => return None,
+                        Corpus => return None,
+                        Endpoints if prefs.models.is_empty() => return None,
                         Account => link(Route::Page(page)).value(a.panel.user.clone()),
                         Privacy => {
                             let mut row = link(Route::Page(page));
@@ -317,9 +341,21 @@ impl Sheet {
                 ];
                 if a.theme.color {
                     rows.insert(0, link(Route::Theme).value(a.theme_label()));
+                    rows.insert(
+                        1,
+                        link(Route::Presets).value(preset_label(a.theme.tones().name)),
+                    );
                 }
                 rows
             }
+            Route::Presets => PRESETS
+                .iter()
+                .enumerate()
+                .map(|(i, p)| {
+                    Item::new(preset_label(p.name), Preset(i))
+                        .choice(a.theme.tones().name == p.name)
+                })
+                .collect(),
             Route::Theme => [
                 (Choice::System, label("night.system", "System", "跟随系统")),
                 (Choice::Light, label("night.light", "Light", "浅色")),
@@ -367,7 +403,39 @@ impl Sheet {
                 cmd(label("lang.english", "English", "英语"), "/lang en")
                     .choice(prefs.language == Some(InterfaceLanguage::English)),
             ],
-            Route::Page(Endpoints | Corpus | Saves | Plugins | About) => {
+            Route::Page(Endpoints) => {
+                let mut rows = Vec::new();
+                for kind in [RoleKind::Chat, RoleKind::Host] {
+                    if kind == RoleKind::Host && prefs.roles.is_none() {
+                        continue;
+                    }
+                    let value = match a.role(kind) {
+                        Some(role) => format!("{} · {}", role.profile, role.model),
+                        None if kind == RoleKind::Host => same(),
+                        None => label("endpoints.role.none", "Not set", "未设置"),
+                    };
+                    rows.push(link(Route::Models(kind)).value(value));
+                }
+                rows
+            }
+            Route::Models(kind) => {
+                let active = a.role(kind);
+                let mut rows = Vec::new();
+                if kind == RoleKind::Host {
+                    rows.push(Item::new(same(), Assign(kind, None)).choice(active.is_none()));
+                }
+                for (i, (profile, model)) in prefs.models.iter().enumerate() {
+                    let current =
+                        active.is_some_and(|r| r.profile == *profile && r.model == *model);
+                    rows.push(
+                        Item::new(model.clone(), Assign(kind, Some(i)))
+                            .value(profile.clone())
+                            .choice(current),
+                    );
+                }
+                rows
+            }
+            Route::Page(Corpus | Saves | Plugins | About) => {
                 unreachable!("not a nested page")
             }
         };
@@ -431,6 +499,49 @@ impl State {
         self.suggestions = None;
         self.menu = None;
         self.settings = Some(Sheet::build(self, Route::Root));
+    }
+
+    fn role(&self, kind: RoleKind) -> Option<&Role> {
+        let roles = self.preferences.roles.as_ref()?;
+        match kind {
+            RoleKind::Chat => Some(&roles.chat),
+            RoleKind::Host => roles.host.as_ref(),
+        }
+    }
+
+    pub fn saved_role(&mut self, result: ApiResult<(RoleKind, Option<Role>)>) {
+        let Some(mut sheet) = self.settings.take() else {
+            return;
+        };
+        match result {
+            Ok((kind, role)) => {
+                let roles = &mut self.preferences.roles;
+                match (kind, role) {
+                    (RoleKind::Chat, Some(chat)) => {
+                        let host = roles.take().and_then(|r| r.host);
+                        *roles = Some(RolesView { chat, host });
+                    }
+                    (RoleKind::Host, host) => {
+                        if let Some(r) = roles {
+                            r.host = host;
+                        }
+                    }
+                    _ => unreachable!("a chat model is required"),
+                }
+                self.settings = sheet.back(self);
+            }
+            Err(error) => {
+                sheet.error = match error {
+                    ApiError::Busy => self.label(
+                        "tui.endpoints.busy",
+                        "Endpoint settings are busy or have changed. Try again.",
+                        "端点设置正在使用或已更改，请重试。",
+                    ),
+                    other => self.names.api_error(&other),
+                };
+                self.settings = Some(sheet);
+            }
+        }
     }
 
     pub fn saved_interval(&mut self, minutes: u32, saved: bool) {
@@ -506,6 +617,22 @@ impl State {
                     let row = visible[sheet.index];
                     match row.intent {
                         Intent::Run(cmd) => return Some(Action::Input(cmd.into())),
+                        Intent::Assign(kind, index) => {
+                            if row.selected == Some(true) {
+                                self.settings = sheet.back(self);
+                                return None;
+                            }
+                            let role = index.map(|i| {
+                                let (profile, model) = self.preferences.models[i].clone();
+                                Role {
+                                    profile,
+                                    model,
+                                    reasoning: self.role(kind).and_then(|r| r.reasoning.clone()),
+                                }
+                            });
+                            self.settings = Some(sheet);
+                            return Some(Action::Assign(kind, role));
+                        }
                         Intent::Edit(field) => {
                             let mut edit = Editor::default();
                             edit.set(row.detail.clone());
@@ -524,8 +651,17 @@ impl State {
                             sheet.time = Some(edit);
                             sheet.replace_time = true;
                         }
-                        Intent::Compact => {
-                            if self.theme.toggle_compact() {
+                        Intent::Compact | Intent::Preset(_) => {
+                            let saved = if let Intent::Preset(i) = row.intent {
+                                if self.theme.choose_preset(PRESETS[i]) {
+                                    self.settings = sheet.back(self);
+                                    return None;
+                                }
+                                false
+                            } else {
+                                self.theme.toggle_compact()
+                            };
+                            if saved {
                                 sheet.rows = Sheet::build(self, sheet.route).rows;
                                 sheet.error.clear();
                             } else {

@@ -82,6 +82,11 @@ fn owns(key: &str, name: &str) -> bool {
                 | "dayAccent"
                 | "tintedAccent"
                 | "nightAccent"
+                | "systemAccent"
+                | "classicColor"
+                | "dayColor"
+                | "tintedColor"
+                | "nightColor"
                 | "accent"
                 | "doubleClickReply"
                 | "quickReply"
@@ -133,6 +138,13 @@ fn valid(key: &str, value: &Value) -> bool {
                         ),
                         "lightPreset" => matches!(field.as_str(), Some("classic" | "day")),
                         "darkPreset" => matches!(field.as_str(), Some("tinted" | "night")),
+                        "classicColor" | "dayColor" | "tintedColor" | "nightColor" => {
+                            field.as_str().is_some_and(|color| {
+                                color.len() == 7
+                                    && color.starts_with('#')
+                                    && color[1..].bytes().all(|c| c.is_ascii_hexdigit())
+                            })
+                        }
                         "accent" | "classicAccent" | "dayAccent" | "tintedAccent"
                         | "nightAccent" => matches!(
                             field.as_str(),

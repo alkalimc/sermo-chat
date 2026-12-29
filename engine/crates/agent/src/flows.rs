@@ -177,6 +177,12 @@ impl Agent {
             .map_or_else(|| stored.author.clone(), Actor::parse);
         let text = api::cites::strip(&stored.text);
         let kept = projection::meta::MessageMeta {
+            // Preserve the root even across Favorites. An old copy with only
+            // attribution or an original timestamp has no known source.
+            forward_origin: meta.forward_origin.clone().or_else(|| {
+                (meta.forwarded_from.is_none() && meta.original_at.is_none())
+                    .then(|| message::ForwardOrigin::new(&stored))
+            }),
             picture: meta.picture.clone(),
             file_name: meta.file_name.clone(),
             picture_lost: meta.picture_lost,

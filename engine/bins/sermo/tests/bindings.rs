@@ -11,9 +11,13 @@ fn export_bindings() {
         .join("../../../frontend/ui/src/api/gen.ts");
     use api::interface::*;
     let css = path.parent().unwrap().join("../styles/tokens.css");
+    let themes: Vec<palette::Preset> = serde_json::from_str(
+        &fs::read_to_string(path.parent().unwrap().join("../config/themes.json")).unwrap(),
+    )
+    .unwrap();
     let colors = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../crates/sermo-terminal/src/chat/tui/theme/colors.rs");
-    let generated = palette::render(&fs::read_to_string(css).unwrap());
+    let generated = palette::render(&fs::read_to_string(css).unwrap(), &themes);
     if std::env::var("SERMO_UPDATE_BINDINGS").as_deref() == Ok("1") {
         fs::write(&colors, &generated).unwrap();
     }
@@ -24,11 +28,12 @@ fn export_bindings() {
     );
     let interface = path.parent().unwrap().join("../lib/interface.ts");
     let contract = format!(
-        "// Generated from api::interface by cargo test -p sermo --test bindings.\nexport const settings = {} as const;\nexport const intervals = {:?} as const;\nexport const customMinutes = {};\nexport const maxMinutes = {};\n",
+        "// Generated from api::interface and config/themes.json by cargo test -p sermo --test bindings.\nexport const settings = {} as const;\nexport const intervals = {:?} as const;\nexport const customMinutes = {};\nexport const maxMinutes = {};\nexport const themes = {} as const;\n",
         serde_json::to_string(SETTINGS).unwrap(),
         INTERVALS,
         CUSTOM_MINUTES,
-        MAX_MINUTES
+        MAX_MINUTES,
+        serde_json::to_string(&themes).unwrap()
     );
     if std::env::var("SERMO_UPDATE_BINDINGS").as_deref() == Ok("1") {
         fs::write(&interface, &contract).unwrap();

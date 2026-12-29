@@ -299,15 +299,18 @@ impl Tray {
         self.language().labels()
     }
 
-    fn ensure_visible(&self) -> tauri::Result<bool> {
-        self.icon.set_visible(true)?;
+    fn show_tray(&self, visible: bool) -> tauri::Result<bool> {
         #[cfg(target_os = "macos")]
         {
-            // A status item can exist while AppKit has restored it hidden.
-            self.icon.with_inner_tray_icon(|icon| {
+            // Keep one status item. Removing it in tray-icon and recreating it
+            // loses the template size, badge length and AppKit's menu position.
+            self.icon.with_inner_tray_icon(move |icon| {
                 icon.ns_status_item().is_some_and(|item| {
-                    if !item.isVisible() {
-                        item.setVisible(true);
+                    if item.isVisible() != visible {
+                        item.setVisible(visible);
+                    }
+                    if !visible {
+                        return false;
                     }
                     // AppKit may keep isVisible true for an item that did
                     // not fit. Its window is then parked off the menu bar.
@@ -341,7 +344,10 @@ impl Tray {
             })
         }
         #[cfg(not(target_os = "macos"))]
-        Ok(true)
+        {
+            self.icon.set_visible(visible)?;
+            Ok(visible)
+        }
     }
 }
 
@@ -428,21 +434,17 @@ pub fn seen(app: &AppHandle) {
 /// Hide the Dock icon only when the menu bar provides a way to reopen the window.
 pub fn sync_dock(app: &AppHandle) {
     let tray = app.state::<Tray>();
-    let reachable = if app.state::<Current>().home.desktop().show_tray {
-        tray.ensure_visible().unwrap_or_else(|e| {
-            eprintln!("sermo: could not show the tray icon: {e}");
+    let reachable = tray
+        .show_tray(app.state::<Current>().home.desktop().show_tray)
+        .unwrap_or_else(|e| {
+            eprintln!("sermo: could not update the tray icon: {e}");
             false
-        })
-    } else {
-        let _ = tray.icon.set_visible(false);
-        false
-    };
+        });
     #[cfg(target_os = "macos")]
     {
         let visible = app
             .get_webview_window("main")
             .is_some_and(|w| w.is_visible().unwrap_or(false));
-        #[cfg(debug_assertions)]
         if std::env::var_os("SERMO_TRAY_TEST").is_some() {
             eprintln!(
                 "sermo: tray visible={reachable}, window visible={visible}, {:?}",

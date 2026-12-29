@@ -93,7 +93,7 @@ impl Engine {
         if self.check_open_file() {
             return Ok(0);
         }
-        let (delivery, messages, facts, mut channels) = {
+        let (delivery, messages, origins, facts, mut channels) = {
             let open = self.save.lock().unwrap_or_else(|e| e.into_inner());
             if open.is_empty()
                 || self.locked.load(Ordering::Relaxed)
@@ -129,12 +129,14 @@ impl Engine {
             watch.cursor = page.next;
             watch.dirty = page.more;
             watch.delivering = true;
+            let origins = projection::meta::ForwardOrigins::load(&self.w(), &page.messages);
             (
                 Delivery {
                     watch: &self.watch,
                     generation: watch.generation,
                 },
                 page.messages,
+                origins,
                 page.facts,
                 page.refresh,
             )
@@ -153,7 +155,7 @@ impl Engine {
                 if !delivery.current() {
                     return Ok(announced);
                 }
-                convert::message(&self.w(), &m, offset)
+                convert::message_in(&self.w(), &m, offset, &origins)
             };
             channels.insert(m.channel);
             self.emit(Event::MessageAdded(MessageAdded { message: view }));

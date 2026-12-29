@@ -52,10 +52,12 @@ appearance.accent
 appearance.amber
 appearance.blue
 appearance.compact
+appearance.custom
 appearance.gold
 appearance.green
 appearance.large
 appearance.motion
+appearance.options
 appearance.previews
 appearance.red
 appearance.regular
@@ -64,7 +66,9 @@ appearance.sample
 appearance.size
 appearance.slate
 appearance.small
+appearance.system_accent
 appearance.teal
+appearance.theme
 appearance.violet
 appearance.wide
 ask.event
@@ -719,10 +723,14 @@ first.language
 first.name
 first.submit
 first.title
+forward.cancel
+forward.count
 forward.empty
+forward.original
 forward.review
 forward.search
 forward.send
+forward.separator
 forward.title
 group.cancel
 group.description
@@ -1104,6 +1112,7 @@ message.selection
 message.shot
 message.sources
 message.status.answered
+message.status.saved
 message.status.sent
 mode.disabled
 mode.disabled.hint
@@ -1267,6 +1276,7 @@ privacy.submit
 profile.bio
 profile.bio.hint
 profile.bio.left
+profile.bio.shared
 profile.birthday
 profile.birthday.none
 profile.edit

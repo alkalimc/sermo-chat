@@ -76,8 +76,8 @@ pub enum Command {
     History(usize),
     /// Answer message n of the last `/history` list with the text.
     Reply(usize, String),
-    /// Forward message n of the last `/history` list to a person, the host or the favorites.
-    Forward(usize, String),
+    /// Positions in the last numbered history, with one destination.
+    Forward(Vec<usize>, String),
     /// Open the favorites.
     Fav,
     /// Remove message n of the last `/history` list: from the favorites there, from the
@@ -370,8 +370,15 @@ pub fn parse(line: &str) -> Command {
             _ => Command::Invalid("cli.usage.reply"),
         },
         "forward" | "fwd" => match args.split_once(char::is_whitespace) {
-            Some((n, to)) if n.parse::<usize>().is_ok_and(|n| n > 0) && !to.trim().is_empty() => {
-                Command::Forward(n.parse().unwrap_or(1), to.trim().to_owned())
+            Some((list, to)) if !to.trim().is_empty() => {
+                let numbers = list
+                    .split([',', '，'])
+                    .map(|n| n.parse::<usize>().ok().filter(|n| *n > 0))
+                    .collect::<Option<Vec<_>>>();
+                match numbers {
+                    Some(ns) => Command::Forward(ns, to.trim().to_owned()),
+                    None => Command::Invalid("cli.usage.forward"),
+                }
             }
             _ => Command::Invalid("cli.usage.forward"),
         },
@@ -456,10 +463,13 @@ mod tests {
         );
         assert_eq!(parse("/reply 2"), Command::Invalid("cli.usage.reply"));
         assert_eq!(parse("/reply x hi"), Command::Invalid("cli.usage.reply"));
-        assert_eq!(parse("/forward 3 fav"), Command::Forward(3, "fav".into()));
+        assert_eq!(
+            parse("/forward 3 fav"),
+            Command::Forward(vec![3], "fav".into())
+        );
         assert_eq!(
             parse("/forward 3 Some Name"),
-            Command::Forward(3, "Some Name".into())
+            Command::Forward(vec![3], "Some Name".into())
         );
         assert_eq!(parse("/forward 3"), Command::Invalid("cli.usage.forward"));
         assert_eq!(parse("/fav"), Command::Fav);

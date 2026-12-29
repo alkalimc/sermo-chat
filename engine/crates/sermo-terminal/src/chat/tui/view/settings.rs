@@ -155,7 +155,11 @@ pub(super) fn draw(f: &mut Frame, a: &mut State, p: &Palette) {
         let n = if editing.is_some() {
             6
         } else {
-            (item.detail.width() as u16).min(width / 2)
+            // Short labels leave room for a full endpoint and model name.
+            let available = usize::from(width - 5).saturating_sub(item.title.width());
+            item.detail
+                .width()
+                .min(available.max(usize::from(width / 2))) as u16
         };
         put(
             f,

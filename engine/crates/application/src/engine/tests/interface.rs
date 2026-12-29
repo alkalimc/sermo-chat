@@ -95,7 +95,7 @@ async fn personal_settings_share_one_device_file_without_allowing_keychain_or_pl
         .unwrap();
     e.set_device_setting(
         "appearance".into(),
-        r#"{"size":"large","reduce":true,"accent":"violet","lightPreset":"day","darkPreset":"tinted","dayAccent":"gold","quickReply":false,"doubleClickReply":false,"largeEmoji":true}"#.into(),
+        r##"{"size":"large","reduce":true,"accent":"violet","lightPreset":"day","darkPreset":"tinted","dayAccent":"gold","tintedColor":"#12AbEF","systemAccent":true,"quickReply":false,"doubleClickReply":false,"largeEmoji":true}"##.into(),
     )
     .await
     .unwrap();
@@ -136,6 +136,8 @@ async fn personal_settings_share_one_device_file_without_allowing_keychain_or_pl
     assert_eq!(data["appearance"]["accent"], "violet");
     assert_eq!(data["appearance"]["lightPreset"], "day");
     assert_eq!(data["appearance"]["dayAccent"], "gold");
+    assert_eq!(data["appearance"]["tintedColor"], "#12AbEF");
+    assert_eq!(data["appearance"]["systemAccent"], true);
     assert_eq!(data["appearance"]["darkPreset"], "tinted");
     assert_eq!(data["shot"]["theme"], "classic");
     assert_eq!(data["appearance"]["quickReply"], false);
@@ -143,6 +145,8 @@ async fn personal_settings_share_one_device_file_without_allowing_keychain_or_pl
     assert_eq!(data["appearance"]["largeEmoji"], true);
     for raw in [
         r#"{"accent":"unknown"}"#,
+        r##"{"nightColor":"#zzzzzz"}"##,
+        r#"{"systemAccent":"on"}"#,
         r#"{"lightPreset":"tinted"}"#,
         r#"{"darkPreset":"day"}"#,
         r#"{"largeEmoji":"yes"}"#,

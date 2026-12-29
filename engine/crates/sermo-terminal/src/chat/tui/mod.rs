@@ -373,6 +373,13 @@ pub async fn run(
                 text = format!("{}\n\n{}", ui.shortcuts(), text);
             }
             ui.finish(panel, outcome, text, session.take_prefill());
+            // A source can disappear or be disabled while another draft is
+            // open. Recheck on a session change, never on each keystroke.
+            if let Some(source) = ui.forward()
+                && session.check_forward(source) == Err(api::ApiError::NotFound)
+            {
+                ui.expire_forward();
+            }
             continue;
         }
         let status = guard.status();

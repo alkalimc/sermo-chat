@@ -539,6 +539,13 @@ pub struct SharedItem {
     pub link_text: Option<String>,
 }
 
+/// A live original in this save. Both identifiers are required to navigate.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct ForwardOrigin {
+    pub channel: ChannelId,
+    pub id: MessageId,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Type)]
 pub struct Message {
     /// Preserve the exact storage identity before projecting timestamps or
@@ -571,6 +578,9 @@ pub struct Message {
     /// original author as the author.
     #[serde(default)]
     pub forwarded_from: Option<Author>,
+    /// Shared by forwarded and saved copies. Absent for legacy or unavailable originals.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forward_origin: Option<ForwardOrigin>,
     /// The earlier message in this channel this one answers.
     #[serde(default)]
     pub reply: Option<Box<Quote>>,

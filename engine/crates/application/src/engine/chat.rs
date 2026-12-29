@@ -16,6 +16,53 @@ const HISTORY_MAX: u32 = 500;
 const SEARCH_MAX: u32 = 100;
 
 impl Engine {
+    /// Validate the entire selection before committing a comment or a copy.
+    pub fn check_forward_sources<'a>(
+        &self,
+        sources: impl Iterator<Item = (&'a ChannelId, &'a MessageId, &'a str)>,
+    ) -> ApiResult<()> {
+        let _save = self.active_save()?;
+        let sources = sources
+            .map(|(channel, id, tag)| {
+                Ok((
+                    convert::world_channel(channel)?,
+                    convert::world_message(id)?,
+                    tag,
+                ))
+            })
+            .collect::<ApiResult<Vec<_>>>()?;
+        let valid = message::ForwardOrigin::available(&self.w(), &sources).map_err(world_err)?;
+        valid.then_some(()).ok_or(ApiError::NotFound)
+    }
+
+    /// Recheck a live link before jumping outside the loaded history page.
+    /// A stale client cannot substitute either the copy or its destination.
+    pub fn forwarded_original(
+        &self,
+        channel: &ChannelId,
+        copy: &MessageId,
+        expected: &ForwardOrigin,
+    ) -> ApiResult<Message> {
+        let _save = self.active_save()?;
+        let w = self.w();
+        let copy = message::get(&w, convert::world_message(copy)?).map_err(world_err)?;
+        if copy.channel != convert::world_channel(channel)? {
+            return Err(ApiError::NotFound);
+        }
+        let origins = projection::meta::ForwardOrigins::load(&w, std::slice::from_ref(&copy));
+        let meta = MessageMeta::of(copy.attachment.as_ref());
+        if origins.link(&copy, &meta).as_ref() != Some(expected) {
+            return Err(ApiError::NotFound);
+        }
+        let source = message::get(&w, convert::world_message(&expected.id)?).map_err(world_err)?;
+        if convert::channel_id(source.channel) != expected.channel
+            || meta.forward_origin != Some(message::ForwardOrigin::new(&source))
+        {
+            return Err(ApiError::NotFound);
+        }
+        Ok(convert::message(&w, &source, self.now().offset_min))
+    }
+
     /// Channels with something in them, and the host's own; a direct channel opened and
     /// never written to is not a conversation yet.
     pub(crate) fn channels_impl(&self) -> ApiResult<Vec<ChannelSummary>> {
@@ -89,10 +136,7 @@ impl Engine {
         channel::get(&w, ch).map_err(world_err)?;
         let rows =
             message::history(&w, ch, before, limit.clamp(1, HISTORY_MAX)).map_err(world_err)?;
-        Ok(rows
-            .iter()
-            .map(|m| convert::message(&w, m, offset))
-            .collect())
+        Ok(convert::messages(&w, &rows, offset))
     }
 
     pub(crate) fn search_messages_impl(
@@ -111,10 +155,7 @@ impl Engine {
             |m| !MessageMeta::of(m.attachment.as_ref()).service,
         )
         .map_err(world_err)?;
-        Ok(rows
-            .iter()
-            .map(|m| convert::message(&w, m, offset))
-            .collect())
+        Ok(convert::messages(&w, &rows, offset))
     }
 }
 

@@ -1,9 +1,11 @@
 //! What was said, as the user sees it. The model-facing bytes live in the session log.
 
 mod draft;
+mod origin;
 mod withdrawn;
 
 pub use draft::Draft;
+pub use origin::{ForwardOrigin, visible_originals};
 pub use withdrawn::WithdrawnReply;
 
 use rusqlite::{Connection, OptionalExtension, Row};

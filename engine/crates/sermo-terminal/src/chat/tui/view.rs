@@ -161,7 +161,7 @@ fn wrapped(text: &str, width: usize) -> Vec<String> {
     rows
 }
 
-fn bubble(lines: &mut Vec<Line<'static>>, b: &Bubble, p: &Palette, width: usize) {
+fn bubble(lines: &mut Vec<Line<'static>>, b: &Bubble, p: &Palette, width: usize, link: &str) {
     if b.service {
         for (_, text) in &b.lines {
             lines.extend(
@@ -198,10 +198,20 @@ fn bubble(lines: &mut Vec<Line<'static>>, b: &Bubble, p: &Palette, width: usize)
         .max(6);
     let time = b.at.get(11..16).unwrap_or_default();
     let align = |l: Line<'static>| if b.own { l.right_aligned() } else { l };
-    lines.push(align(Line::from(vec![
-        Span::styled(clipped(&b.author, max.saturating_sub(6)), p.accent),
+    let mut heading = vec![
+        Span::styled(
+            clipped(&b.author, max.saturating_sub(7 + link.width())),
+            p.accent,
+        ),
         Span::styled(format!("  {time} "), p.muted),
-    ])));
+    ];
+    if !link.is_empty() {
+        heading.push(Span::styled(
+            link.to_owned(),
+            p.accent.add_modifier(Modifier::UNDERLINED),
+        ));
+    }
+    lines.push(align(Line::from(heading)));
     for (s, style) in rows {
         let padding = " ".repeat(size.saturating_sub(s.width()) + 1);
         lines.push(align(Line::from(Span::styled(
@@ -273,24 +283,31 @@ fn timeline(f: &mut Frame, r: Rect, a: &mut State, p: &Palette) {
     let width = r.width as usize;
     let mut lines = Vec::new();
     let mut focus = None;
+    let mut links = Vec::new();
     let result = wrapped(&a.result, width);
     let sheet = !a.busy && (result.len() > 2 || a.panel.picking);
     a.sheet = sheet;
     if !sheet {
         let mut day = "";
-        for b in &a.panel.history {
+        let original = clipped(&a.label("message.original", "↩ Original", "↩ 原文"), 10);
+        for (index, b) in a.panel.history.iter().enumerate() {
             let date = b.at.get(..10).unwrap_or_default();
             if date != day {
                 lines.push(Line::styled(date.to_owned(), p.muted).centered());
                 day = date;
             }
             let start = lines.len();
-            bubble(&mut lines, b, p, width);
+            let link = !a.busy && b.original.is_some() && !b.service;
+            bubble(&mut lines, b, p, width, if link { &original } else { "" });
             if !a.busy && a.highlight.as_ref() == Some(&b.id) {
                 focus = Some(start);
                 if let Some(label) = lines.get_mut(start) {
                     label.spans.insert(0, Span::styled(" › ", p.selected));
                 }
+            }
+            if link {
+                let end = if b.own { width } else { lines[start].width() };
+                links.push((start, end, index, original.width()));
             }
         }
     }
@@ -338,6 +355,16 @@ fn timeline(f: &mut Frame, r: Rect, a: &mut State, p: &Palette) {
     } else {
         h.saturating_sub(lines.len())
     };
+    for (line, end, index, len) in links {
+        if (start..start + h).contains(&line)
+            && let Some(action) = a.panel.history[index].original()
+        {
+            let x = r.x + end.saturating_sub(len) as u16;
+            let y = r.y + (gap + line - start) as u16;
+            a.targets
+                .push((Rect::new(x, y, len as u16, 1), Tap::Open(action)));
+        }
+    }
     for (i, line) in lines.into_iter().skip(start).take(h).enumerate() {
         f.render_widget(line, Rect::new(r.x, r.y + (gap + i) as u16, r.width, 1));
     }
@@ -558,8 +585,22 @@ fn menu(f: &mut Frame, a: &mut State, p: &Palette) {
             "↑↓ 选择   Enter 打开   Esc",
         ),
     };
+    let shortcut = items
+        .get(m.index)
+        .is_some_and(|row| {
+            matches!(&row.action, Action::Keep(id)
+        if a.panel.history.iter().any(|b| &b.id == id && b.original.is_some()))
+        })
+        .then(|| a.label("tui.original", "Alt+Enter Original", "Alt+Enter 原文"));
+    let help = if let Some(key) = &shortcut {
+        format!("{key}   {help}")
+    } else {
+        help
+    };
     let help = if help.width() <= usize::from(width - 4) {
         &help
+    } else if let Some(key) = &shortcut {
+        key
     } else {
         match m.mode {
             Mode::People => "Enter Alt+Enter Tab Esc",
@@ -671,6 +712,8 @@ pub fn draw(f: &mut Frame, a: &mut State) {
             "y / n".into()
         } else if a.panel.picking {
             a.names.text("cli.prompt.save")
+        } else if a.forward().is_some() {
+            a.label("composer.comment", "Add a comment…", "添加附言…")
         } else if a.panel.favorites {
             a.label("composer.note", "Write a note…", "写笔记…")
         } else if a.panel.library {
@@ -702,7 +745,7 @@ pub fn draw(f: &mut Frame, a: &mut State) {
         a.panel.title.clone()
     };
     let heading = if a.busy {
-        format!("◌  {title}   ·   Ctrl C")
+        format!("◌  {title}")
     } else if a.offset > 0 || !a.result.is_empty() && a.result.lines().count() > 2 {
         format!("{title}   ·   PgUp / PgDn   ·   Esc")
     } else {
@@ -732,7 +775,32 @@ pub fn draw(f: &mut Frame, a: &mut State) {
             );
         }
     }
-    if let Some(quote) = a.quote()
+    if let Some(messages) = a.forward()
+        && a.panel.question.is_none()
+    {
+        let mut seen = std::collections::HashSet::new();
+        let authors = messages
+            .iter()
+            .map(|m| a.names.author(&m.origin))
+            .filter(|name| seen.insert(name.clone()))
+            .collect::<Vec<_>>()
+            .join(&a.label("forward.separator", ", ", "、"));
+        let from = a.names.say("cli.forwarded", &[("name", &authors)]);
+        let summary = if let [message] = messages {
+            message.summary.clone()
+        } else {
+            a.label(
+                "forward.count",
+                "{count} forwarded messages",
+                "{count} 条转发的消息",
+            )
+            .replace("{count}", &messages.len().to_string())
+        };
+        body.height = body.height.saturating_sub(1);
+        let preview = Rect::new(body.x, body.bottom(), body.width, 2);
+        put(f, preview, 0, &format!("↗  {from}"), p.accent);
+        put(f, preview, 1, &format!("   {summary}"), p.muted);
+    } else if let Some(quote) = a.quote()
         && a.panel.question.is_none()
     {
         body.height = body.height.saturating_sub(1);
@@ -770,6 +838,21 @@ pub fn draw(f: &mut Frame, a: &mut State) {
             )
         };
         put(f, inset(footer, 2), 0, &keys, p.muted);
+    } else if a.forward().is_some() {
+        let send = if a.panel.favorites {
+            a.label("common.save", "Save", "保存")
+        } else {
+            a.label("composer.send", "Send", "发送")
+        };
+        let cancel = a.label("common.cancel", "Cancel", "取消");
+        let send = format!("Ctrl S  {send}");
+        let cancel = format!("Esc  {cancel}");
+        let left = Rect::new(1, footer.y, (send.width() as u16).min(w / 2 - 1), 1);
+        let right = Rect::new(w / 2, footer.y, (cancel.width() as u16).min(w / 2), 1);
+        put(f, left, 0, &send, p.accent);
+        put(f, right, 0, &cancel, p.muted);
+        a.targets.push((left, ctrl('s')));
+        a.targets.push((right, Tap::Shortcut(KeyCode::Esc.into())));
     } else {
         let mut x: u16 = 1;
         for (key, label, tap) in [

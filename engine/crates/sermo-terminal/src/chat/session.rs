@@ -31,6 +31,7 @@ use super::show::{Names, Offer, Show, Term, Working};
 #[derive(Debug, PartialEq, Eq)]
 pub enum Flow {
     Continue,
+    Preview(Vec<panel::Forward>),
     Quit,
 }
 
@@ -94,7 +95,7 @@ pub struct Session {
     chats: Vec<ChannelSummary>,
     /// The messages of the last `/history` list, which `/reply`, `/forward` and `/delete`
     /// number into.
-    numbered: Vec<MessageId>,
+    numbered: Vec<panel::Forward>,
     /// What the next line answers (y/n), when a command asked. The question is the input
     /// prompt while it waits, so it is never drawn over by a fresh prompt.
     pending: Option<Asking>,
@@ -433,7 +434,12 @@ impl Session {
             Command::Members => self.members(),
             Command::Topic(text) => self.topic(&text).await,
             Command::Fav => self.fav().await,
-            Command::Forward(n, to) => self.forward(n, &to).await,
+            Command::Forward(n, to) => {
+                if let Some(preview) = self.forward(n, &to).await {
+                    self.mark_seen().await;
+                    return Flow::Preview(preview);
+                }
+            }
             Command::Delete(n) => self.delete(n).await,
             Command::Regen if self.library => self.needs_model(),
             Command::Regen => self.regen().await,
@@ -758,11 +764,13 @@ impl Session {
         match opened {
             Ok(channel) => {
                 let name = self.names.person(&person.0);
-                self.term.note(
-                    &self
-                        .names
-                        .say("cli.talk.person", &[("name", &name), ("id", &person.0)]),
-                );
+                if !self.show.in_panel() {
+                    self.term.note(
+                        &self
+                            .names
+                            .say("cli.talk.person", &[("name", &name), ("id", &person.0)]),
+                    );
+                }
                 self.catch_up(&channel).await;
                 self.current = Some(Current {
                     channel,
@@ -1003,8 +1011,10 @@ impl Session {
         match self.engine.host_channel().await {
             Ok(channel) => {
                 let name = self.names.host();
-                self.term
-                    .note(&self.names.say("cli.talk.host", &[("name", &name)]));
+                if !self.show.in_panel() {
+                    self.term
+                        .note(&self.names.say("cli.talk.host", &[("name", &name)]));
+                }
                 self.catch_up(&channel).await;
                 self.current = Some(Current {
                     channel,
@@ -1583,7 +1593,7 @@ impl Session {
     /// Count the calls made since `at` and say how many and how long.
     async fn footer(&mut self, at: i64, started: Instant) {
         let n = self.collect(at).await;
-        if n > 0 {
+        if n > 0 && !self.show.in_panel() {
             self.term.note(&self.names.say(
                 if n == 1 {
                     "cli.footer.one"
@@ -1899,7 +1909,7 @@ impl Session {
                     self.term
                         .print(&self.show.whole_dated(m, i == 0, Some(i + 1)));
                 }
-                self.numbered = messages.iter().map(|m| m.id.clone()).collect();
+                self.numbered = messages.iter().map(|m| self.number(m)).collect();
             }
             Err(e) => self.fail(&e),
         }
@@ -1915,7 +1925,7 @@ impl Session {
 
     /// The message `n` of the last `/history` list, or the reason there is none, said.
     fn numbered_message(&self, n: usize) -> Option<MessageId> {
-        let found = self.numbered.get(n - 1).cloned();
+        let found = self.numbered.get(n - 1).map(|m| m.id.clone());
         if found.is_none() {
             self.term.line(&self.msg(if self.numbered.is_empty() {
                 "cli.history.no_list"
@@ -1934,12 +1944,16 @@ impl Session {
         self.say_reply(text, Some(id)).await;
     }
 
-    /// `/forward`: message `n` of the last `/history` to a person, the host or the
-    /// favorites. A person or the host answers it.
-    async fn forward(&mut self, n: usize, to: &str) {
-        let Some(id) = self.numbered_message(n) else {
-            return;
-        };
+    /// Full screen accepts a selection from one history page. Scripts keep
+    /// the single-number grammar so an invalid request cannot start a batch.
+    async fn forward(&mut self, mut numbers: Vec<usize>, to: &str) -> Option<Vec<panel::Forward>> {
+        if !self.show.in_panel() && numbers.len() > 1 {
+            self.term.line(&self.msg("cli.usage.forward"));
+            return None;
+        }
+        numbers.sort_unstable();
+        numbers.dedup();
+        self.numbered_message(*numbers.last()?)?;
         let (target, name) = if self.names_host(to) {
             (ForwardTo::Host, self.names.host())
         } else if matches!(
@@ -1954,15 +1968,39 @@ impl Session {
                     let name = self.names.person(&p.0);
                     (ForwardTo::Person { id: p }, name)
                 }
-                Err(e) => return self.term.line(&e),
+                Err(e) => {
+                    self.term.line(&e);
+                    return None;
+                }
             }
         };
-        self.forward_to(id, target, name).await;
+        let messages: Vec<_> = numbers
+            .into_iter()
+            .map(|n| self.numbered[n - 1].clone())
+            .collect();
+        if self.show.in_panel() && (target != ForwardTo::Favorites || messages.len() > 1) {
+            return self.preview(messages, target).await;
+        }
+        if let Err(error) = self.check_forward(&messages) {
+            self.fail(&error);
+            return None;
+        }
+        self.forward_to(messages.into_iter().map(|m| m.id), target, name, None)
+            .await;
+        None
     }
 
-    async fn forward_to(&mut self, id: MessageId, target: ForwardTo, name: String) {
+    async fn forward_to(
+        &mut self,
+        ids: impl IntoIterator<Item = MessageId>,
+        target: ForwardTo,
+        name: String,
+        draft: Option<(&[panel::Forward], &str)>,
+    ) -> panel::Outcome {
+        use panel::Outcome::{Done, ForwardProgress};
         if !matches!(target, ForwardTo::Favorites) && self.library {
-            return self.needs_model();
+            self.needs_model();
+            return Done;
         }
         let answered = !matches!(target, ForwardTo::Favorites);
         if !answered && let Ok(fav) = self.engine.favorites_channel().await {
@@ -1970,18 +2008,55 @@ impl Session {
         }
         let (started, at) = (Instant::now(), now_ms());
         let (engine, bridge) = (self.engine.clone(), self.bridge.clone());
+        // Record each write when accepted, before waiting for model replies.
+        // A failed second write or Ctrl-C must never resend the first one.
+        let mut progress = Done;
         let result = self
-            .interruptible(async move {
-                engine.forward(id, target).await?;
-                bridge.idle().await;
-                Ok::<(), api::ApiError>(())
+            .interruptible(async {
+                let submitted = async {
+                    if let Some((sources, comment)) = draft {
+                        self.check_forward(sources)?;
+                        if !comment.is_empty() {
+                            let channel = self
+                                .current
+                                .as_ref()
+                                .ok_or(ApiError::NotFound)?
+                                .channel
+                                .clone();
+                            engine
+                                .send_message(channel, comment.to_owned(), None, None)
+                                .await?;
+                            progress = ForwardProgress(0);
+                        }
+                    }
+                    for (i, id) in ids.into_iter().enumerate() {
+                        if let Some((sources, _)) = draft
+                            && !matches!(progress, Done)
+                        {
+                            self.check_forward(&sources[i..=i])?;
+                        }
+                        engine.forward(id, target.clone()).await?;
+                        progress = ForwardProgress(i + 1);
+                    }
+                    Ok::<_, ApiError>(())
+                }
+                .await;
+                if !matches!(progress, Done) {
+                    bridge.idle().await;
+                }
+                submitted
             })
             .await;
         match result {
+            Some(Err(ApiError::NotFound)) if draft.is_some() => {
+                self.fail(&ApiError::NotFound);
+                progress = panel::Outcome::ForwardUnavailable;
+            }
             Some(Err(e)) => self.fail(&e),
-            _ => self
+            _ if draft.is_none() => self
                 .term
                 .note(&self.names.say("cli.forward.done", &[("name", &name)])),
+            _ => {}
         }
         if answered {
             self.report_failures();
@@ -1989,6 +2064,7 @@ impl Session {
             self.footer(at, started).await;
             self.arrivals(false).await;
         }
+        progress
     }
 
     /// `/fav`: open the favorites.
@@ -1996,7 +2072,9 @@ impl Session {
         match self.engine.favorites_channel().await {
             Ok(channel) => {
                 self.show.mute_favorites(channel.clone());
-                self.term.note(&self.msg("cli.fav.open"));
+                if !self.show.in_panel() {
+                    self.term.note(&self.msg("cli.fav.open"));
+                }
                 self.current = Some(Current {
                     channel,
                     kind: Kind::Favorites,

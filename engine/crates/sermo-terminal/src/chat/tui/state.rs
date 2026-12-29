@@ -118,12 +118,26 @@ impl Suggestions {
 #[derive(Default)]
 struct Draft {
     reply: Option<(MessageId, String)>,
+    forward: Option<(Vec<Forward>, Editor)>,
     edit: Editor,
     history: Vec<String>,
     recall: Option<(usize, String)>,
 }
 
 impl Draft {
+    fn pending(&self) -> bool {
+        self.forward.is_some() || !self.edit.text.is_empty()
+    }
+
+    /// Keep the destination's original editor, cursor and reply out of the
+    /// comment. Neither sending nor cancelling forwards that earlier draft.
+    fn end_forward(&mut self) {
+        if let Some((_, saved)) = self.forward.take() {
+            self.edit = saved;
+            self.recall = None;
+        }
+    }
+
     fn remember(&mut self, line: &str) {
         self.recall = None;
         if !line.trim().is_empty() && !self.history.last().is_some_and(|s| s == line) {
@@ -233,6 +247,18 @@ impl State {
             .map(|(_, preview)| preview.as_str())
     }
 
+    pub fn forward(&self) -> Option<&[Forward]> {
+        self.draft
+            .forward
+            .as_ref()
+            .map(|(messages, _)| messages.as_slice())
+    }
+
+    pub fn expire_forward(&mut self) {
+        self.draft.end_forward();
+        self.result = self.names.api_error(&api::ApiError::NotFound);
+    }
+
     pub fn editor(&self) -> &Editor {
         if self.panel.question.is_some() {
             &self.confirmation
@@ -246,11 +272,11 @@ impl State {
             return false;
         };
         if Some(id) == self.panel.current.as_ref() {
-            return !self.draft.edit.text.is_empty();
+            return self.draft.pending();
         }
         self.drafts
             .get(&Some(id.clone()))
-            .is_some_and(|d| !d.edit.text.is_empty())
+            .is_some_and(Draft::pending)
     }
 
     pub fn label(&self, key: &str, en: &str, zh: &str) -> String {
@@ -457,7 +483,7 @@ impl State {
             "Ctrl B   Chats and saves     Ctrl P   People\nCtrl F   Search the library or messages (Tab to switch)\nCtrl R   Reply or save a recent message\nCtrl K   Quick actions\nCtrl T   Theme (System → Light → Dark)\nEnter    New line or run a slash command\nCtrl S   Send (also Alt Enter)    Tab   Complete\n↑ ↓      Recall drafts        PgUp / PgDn   Scroll\nEsc      Back     Ctrl C   Cancel     Ctrl D   Exit",
             "Ctrl B   会话与存档       Ctrl P   人物名册\nCtrl F   搜索资料库或聊天消息，Tab 切换范围\nCtrl R   引用回复或收藏最近的消息\nCtrl K   快捷操作\nCtrl T   主题（跟随系统 → 浅色 → 深色）\nEnter    换行或执行斜杠命令\nCtrl S   发送，也可用 Alt Enter     Tab 补全\n↑ ↓      输入历史         PgUp / PgDn 翻页\nEsc 返回     Ctrl C 取消     Ctrl D 退出");
         let mut help = format!(
-            "{keys}\nF4       {}",
+            "{keys}\n/forward 1,2 host\nF4       {}",
             self.label("menu.settings", "Settings", "设置")
         );
         if self.protected {
@@ -536,7 +562,7 @@ impl State {
             K::Char('p') if ctrl && !picker => return self.open(Mode::People),
             K::Char('k') if ctrl && !picker => return self.open(Mode::Actions),
             K::Char('f') if ctrl && !picker => return self.open(Mode::Library),
-            K::Char('r') if ctrl && self.panel.current.is_some() => {
+            K::Char('r') if ctrl && self.panel.current.is_some() && self.forward().is_none() => {
                 return self.open(Mode::Recent);
             }
             K::F(1) if !picker => return Some(Action::Input("/help".into())),
@@ -553,6 +579,9 @@ impl State {
                     let Action::Keep(id) = &row.action else {
                         return None;
                     };
+                    if key.code == K::Enter && key.modifiers.contains(Mod::ALT) {
+                        return self.panel.history.iter().find(|b| b.id == *id)?.original();
+                    }
                     if key.code == K::Char('s') {
                         return (!self.panel.favorites).then(|| row.action.clone());
                     }
@@ -597,8 +626,17 @@ impl State {
                 && (lookup
                     || picker
                     || key.modifiers.intersects(Mod::ALT | Mod::CONTROL)
-                    || is_command_line(&self.editor().text));
+                    || is_command_line(&self.editor().text)
+                        && (self.forward().is_none() || !self.editor().text.starts_with("//")));
         if submit {
+            if let Some(message) = self.forward() {
+                let comment = self.editor().text.trim();
+                if !comment.starts_with('/') || comment.starts_with("//") {
+                    // Keep both parts until the session acknowledges each write.
+                    let comment = comment.strip_prefix('/').unwrap_or(comment);
+                    return Some(Action::Forward(message.to_vec(), comment.to_owned()));
+                }
+            }
             let line = std::mem::take(&mut self.draft.edit).text;
             if !picker {
                 self.draft.remember(&line);
@@ -623,7 +661,9 @@ impl State {
         }
         match key.code {
             K::Esc => {
-                if self.result.is_empty() {
+                if self.forward().is_some() && self.back.is_none() {
+                    self.draft.end_forward();
+                } else if self.result.is_empty() {
                     self.draft.reply = None;
                 }
                 self.highlight = None;
@@ -672,6 +712,9 @@ impl State {
             );
         }
         self.confirmation = Editor::default();
+        if panel.library && !panel.favorites {
+            self.draft.end_forward();
+        }
         if self.draft.reply.as_ref().is_some_and(|(id, _)| {
             panel.library && !panel.favorites || !panel.history.iter().any(|m| m.id == *id)
         }) {
@@ -695,12 +738,44 @@ impl State {
             (m.mode.search() || m.mode == Mode::People && matches!(outcome, Outcome::Profile))
                 && !text.is_empty()
         });
+        let result = || clean(text.trim_end());
         self.result = match outcome {
+            Outcome::Assigned(result) => {
+                self.saved_role(result);
+                String::new()
+            }
+            Outcome::Preview(message) => {
+                if self.forward().is_some() {
+                    self.label(
+                        "tui.forward.pending",
+                        "Cancel the current forward first (Esc)",
+                        "请先按 Esc 取消当前转发",
+                    )
+                } else {
+                    self.draft.forward = Some((message, std::mem::take(&mut self.draft.edit)));
+                    self.draft.recall = None;
+                    result()
+                }
+            }
+            Outcome::ForwardProgress(sent) => {
+                self.draft.edit = Editor::default();
+                if let Some((messages, _)) = &mut self.draft.forward {
+                    messages.drain(..sent);
+                    if messages.is_empty() {
+                        self.draft.end_forward();
+                    }
+                }
+                result()
+            }
+            Outcome::ForwardUnavailable => {
+                self.draft.end_forward();
+                result()
+            }
             Outcome::Locate(id) if self.panel.history.iter().any(|m| m.id == id) => {
                 self.highlight = Some(id);
                 String::new()
             }
-            _ => clean(text.trim_end()),
+            _ => result(),
         };
         self.offset = 0;
     }

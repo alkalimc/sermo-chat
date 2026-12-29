@@ -1,7 +1,10 @@
-// Generated from styles/tokens.css by cargo test -p sermo --test bindings.
+// Generated from config/themes.json and styles/tokens.css by cargo test -p sermo --test bindings.
 use super::Tones;
 
+pub(super) const PRESETS: &[Tones] = &[CLASSIC, DAY, TINTED, NIGHT];
 pub(super) const CLASSIC: Tones = Tones {
+    name: "classic",
+    light: true,
     ink: 0x1a2229,
     bg: 0xd4ebce,
     panel: 0xffffff,
@@ -18,6 +21,8 @@ pub(super) const CLASSIC: Tones = Tones {
     band: 0xe6eee5,
 };
 pub(super) const DAY: Tones = Tones {
+    name: "day",
+    light: true,
     ink: 0x1a2229,
     bg: 0xcee9fd,
     panel: 0xffffff,
@@ -33,23 +38,9 @@ pub(super) const DAY: Tones = Tones {
     warn: 0x8a4b00,
     band: 0xedf1f4,
 };
-pub(super) const NIGHT: Tones = Tones {
-    ink: 0xf2f4f5,
-    bg: 0x18191d,
-    panel: 0x282d31,
-    field: 0x3c434b,
-    muted: 0xadb5bf,
-    accent: 0x3ee2cc,
-    accent_fill: 0x00796b,
-    accent_ink: 0xffffff,
-    own: 0x17524c,
-    other: 0x2d3439,
-    stamp_own: 0xcfe7e3,
-    danger: 0xff8f82,
-    warn: 0xf0b36a,
-    band: 0x2d363e,
-};
 pub(super) const TINTED: Tones = Tones {
+    name: "tinted",
+    light: false,
     ink: 0xecf5ff,
     bg: 0x0e1621,
     panel: 0x17212b,
@@ -60,10 +51,28 @@ pub(super) const TINTED: Tones = Tones {
     accent_ink: 0xffffff,
     own: 0x2b5278,
     other: 0x202f40,
-    stamp_own: 0xcfe7e3,
+    stamp_own: 0xc4def4,
     danger: 0xff8f82,
     warn: 0xf0b36a,
     band: 0x101923,
+};
+pub(super) const NIGHT: Tones = Tones {
+    name: "night",
+    light: false,
+    ink: 0xf2f4f5,
+    bg: 0x18191d,
+    panel: 0x282d31,
+    field: 0x3c434b,
+    muted: 0xadb5bf,
+    accent: 0x3ee2cc,
+    accent_fill: 0x00796b,
+    accent_ink: 0xffffff,
+    own: 0x292c31,
+    other: 0x33383c,
+    stamp_own: 0xa7b0ba,
+    danger: 0xff8f82,
+    warn: 0xf0b36a,
+    band: 0x2d363e,
 };
 
 pub(super) const ACCENTS: &[(&str, u32, u32, u32)] = &[

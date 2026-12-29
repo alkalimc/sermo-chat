@@ -26,6 +26,8 @@ pub struct MessageMeta {
     pub confidence: Option<index::Level>,
     /// Who wrote the original of a forwarded message (an actor id).
     pub forwarded_from: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub forward_origin: Option<world::message::ForwardOrigin>,
     /// When the original of a message kept in the favorites was written; the message's own
     /// time is when it was saved.
     pub original_at: Option<i64>,
@@ -61,6 +63,7 @@ impl MessageMeta {
                 .collect(),
             confidence: index::Level::deserialize(&v["confidence"]).ok(),
             forwarded_from: string("forwarded_from"),
+            forward_origin: world::message::ForwardOrigin::deserialize(&v["forward_origin"]).ok(),
             original_at: v["original_at"].as_i64(),
             service: v["service"].as_bool().unwrap_or_default(),
             picture: string("picture"),
@@ -70,6 +73,46 @@ impl MessageMeta {
             picture_lost: v["picture_lost"].as_bool().unwrap_or_default()
                 || (v["file"].is_string() && !v["picture"].is_string()),
         }
+    }
+}
+
+/// A page shares one source lookup. Ordinary pages need no extra SQL.
+#[derive(Default)]
+pub struct ForwardOrigins(
+    std::collections::HashMap<world::MessageId, (world::Actor, world::message::ForwardOrigin)>,
+);
+
+impl ForwardOrigins {
+    pub fn load(conn: &world::Connection, rows: &[world::message::Message]) -> Self {
+        let ids = rows
+            .iter()
+            .filter_map(|m| {
+                let source = m.attachment.as_ref()?.get("forward_origin")?;
+                Some(world::MessageId(source.get("id")?.as_i64()?))
+            })
+            .collect::<Vec<_>>();
+        Self(world::message::visible_originals(conn, &ids).unwrap_or_default())
+    }
+
+    pub fn link(
+        &self,
+        copy: &world::message::Message,
+        meta: &MessageMeta,
+    ) -> Option<api::views::ForwardOrigin> {
+        let origin = meta.forward_origin.as_ref()?;
+        let (author, live) = self.0.get(&origin.id)?;
+        // Never retarget a deleted, replaced or malformed original to
+        // another channel, author, a later row or the copy itself.
+        let by = meta
+            .forwarded_from
+            .as_deref()
+            .unwrap_or(copy.author.as_str());
+        (origin == live && origin.id < copy.id && by == author.as_str()).then(|| {
+            api::views::ForwardOrigin {
+                channel: crate::convert::channel_id(origin.channel),
+                id: crate::convert::message_id(origin.id),
+            }
+        })
     }
 }
 

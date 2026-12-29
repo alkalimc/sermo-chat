@@ -3,7 +3,14 @@
 use std::collections::BTreeMap;
 use std::fmt::Write;
 
-pub fn render(css: &str) -> String {
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Preset {
+    label: String,
+    mode: String,
+}
+
+pub fn render(css: &str, presets: &[Preset]) -> String {
     let mut rules = BTreeMap::<&str, BTreeMap<&str, &str>>::new();
     for block in css.split('}') {
         let Some((header, declarations)) = block.split_once('{') else {
@@ -39,14 +46,21 @@ pub fn render(css: &str) -> String {
         }
     }
     let mut out = String::from(
-        "// Generated from styles/tokens.css by cargo test -p sermo --test bindings.\nuse super::Tones;\n\n",
+        "// Generated from config/themes.json and styles/tokens.css by cargo test -p sermo --test bindings.\nuse super::Tones;\n\n",
     );
-    for (mode, name) in [
-        ("light", "classic"),
-        ("light", "day"),
-        ("dark", "night"),
-        ("dark", "tinted"),
-    ] {
+    let mut names = Vec::new();
+    for Preset { label: name, mode } in presets {
+        assert!(matches!(mode.as_str(), "light" | "dark"));
+        assert!(!name.is_empty() && name.bytes().all(|c| c.is_ascii_lowercase()));
+        names.push(name.to_uppercase());
+    }
+    writeln!(
+        out,
+        "pub(super) const PRESETS: &[Tones] = &[{}];",
+        names.join(", ")
+    )
+    .unwrap();
+    for Preset { label: name, mode } in presets {
         let base = format!(":root[data-theme=\"{mode}\"]");
         let mut colors = rules[":root"].clone();
         if let Some(defaults) = rules.get(base.as_str()) {
@@ -59,6 +73,8 @@ pub fn render(css: &str) -> String {
             name.to_uppercase()
         )
         .unwrap();
+        writeln!(out, "    name: {name:?},").unwrap();
+        writeln!(out, "    light: {},", mode == "light").unwrap();
         for key in [
             "ink",
             "bg",

@@ -2437,6 +2437,12 @@ async fn a_forward_reaches_the_recipient_with_its_author_and_is_answered() {
 
     let msgs = e.agent.history(ch, None, 5).unwrap();
     assert_eq!(msgs[0].text, "Cooler water, then.");
+    let root = api::views::ForwardOrigin {
+        channel: said.channel.clone(),
+        id: said.id.clone(),
+    };
+    assert_eq!(msgs[0].forward_origin.as_ref(), Some(&root));
+    assert!(msgs[1].forward_origin.is_none());
     assert_eq!(
         msgs[0].forwarded_from,
         Some(api::types::Author::Person {
@@ -2469,6 +2475,25 @@ async fn a_forward_reaches_the_recipient_with_its_author_and_is_answered() {
             .forward(raw_id(&said), &agent::Forward::Person(p("cy"))),
         Err(agent::Error::NoPersona(_))
     ));
+    let (fav, _) = e
+        .agent
+        .forward(raw_id(&msgs[0]), &agent::Forward::Favorites)
+        .unwrap();
+    let saved = || e.agent.history(fav, None, 1).unwrap().pop().unwrap();
+    assert_eq!(saved().forward_origin.as_ref(), Some(&root));
+    assert!(saved().forwarded_from.is_none());
+    let person = api::types::Target::Person { id: "ann".into() };
+    e.agent
+        .set_mode(&person, api::types::Mode::Disabled)
+        .unwrap();
+    assert!(saved().forward_origin.is_none());
+    e.agent
+        .set_mode(&person, api::types::Mode::Enabled)
+        .unwrap();
+    assert_eq!(saved().forward_origin, Some(root));
+    e.agent.delete_message(ann, raw_id(&said)).unwrap();
+    assert!(saved().forward_origin.is_none());
+    assert_eq!(saved().text, "Cooler water, then.");
 }
 
 #[tokio::test]

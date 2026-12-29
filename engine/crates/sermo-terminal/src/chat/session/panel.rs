@@ -1,15 +1,19 @@
 //! Read model for the full-screen client. Only the session owns the current
 //! channel, pending confirmations and command numbering.
 use super::*;
+use api::endpoints::Role;
+use api::views::{ForwardOrigin, RoleKind, RolesView};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Action {
     Start(Option<String>),
     Edit(Field, String),
+    Assign(RoleKind, Option<Role>),
     Input(String),
     Open(ChannelId),
     /// Keep the matching text, even for hits outside the last history page.
     Match(ChannelId, MessageId, String),
+    Original(MessageId, ForwardOrigin),
     Person(PersonId),
     Profile(PersonId),
     Roster,
@@ -19,7 +23,19 @@ pub enum Action {
     },
     Read(usize),
     Reply(MessageId, String),
+    Forward(Vec<Forward>, String),
     Keep(MessageId),
+}
+
+/// The stable identity and bounded preview of a numbered history row.
+/// Even an older message can be forwarded without keeping its attachment.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Forward {
+    pub id: MessageId,
+    channel: ChannelId,
+    fingerprint: String,
+    pub origin: Author,
+    pub summary: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -36,6 +52,8 @@ pub struct Preferences {
     pub account: Option<Settings>,
     pub language: Option<InterfaceLanguage>,
     pub tier: Option<Tier>,
+    pub roles: Option<RolesView>,
+    pub models: Vec<(String, String)>,
 }
 
 #[derive(Clone, Debug)]
@@ -60,6 +78,7 @@ impl Row {
 /// Drop the potentially large attachment data once its placeholder is known.
 pub struct Bubble {
     pub id: MessageId,
+    pub original: Option<ForwardOrigin>,
     pub own: bool,
     pub service: bool,
     pub author: String,
@@ -67,6 +86,12 @@ pub struct Bubble {
     pub context: Vec<String>,
     pub lines: Vec<(bool, String)>,
     pub sources: Option<String>,
+}
+
+impl Bubble {
+    pub fn original(&self) -> Option<Action> {
+        Some(Action::Original(self.id.clone(), self.original.clone()?))
+    }
 }
 
 #[derive(Default)]
@@ -89,11 +114,87 @@ pub enum Outcome {
     Quit,
     Done,
     List(Vec<Row>),
+    Assigned(ApiResult<(RoleKind, Option<Role>)>),
     Profile,
     Locate(MessageId),
+    Preview(Vec<Forward>),
+    /// Number of stored copies, excluding the separately accepted comment.
+    ForwardProgress(usize),
+    ForwardUnavailable,
 }
 
 impl Session {
+    pub(super) fn number(&self, m: &api::views::Message) -> Forward {
+        let mut summary = String::new();
+        if self.show.in_panel() && !m.service {
+            summary = excerpt(&api::cites::strip(&m.text), 120);
+            if summary.is_empty()
+                && (m.file_name.is_some() || m.attachment.is_some() || m.picture_lost)
+            {
+                summary = m
+                    .file_name
+                    .clone()
+                    .unwrap_or_else(|| self.msg("cli.picture"));
+            }
+        }
+        Forward {
+            id: m.id.clone(),
+            channel: m.channel.clone(),
+            fingerprint: m.anchor_fingerprint.clone(),
+            origin: m.forwarded_from.as_ref().unwrap_or(&m.author).clone(),
+            summary,
+        }
+    }
+
+    pub(super) async fn preview(
+        &mut self,
+        messages: Vec<Forward>,
+        target: ForwardTo,
+    ) -> Option<Vec<Forward>> {
+        if self.library && target != ForwardTo::Favorites {
+            self.needs_model();
+            return None;
+        }
+        if messages
+            .iter()
+            .any(|m| m.summary.is_empty() || !self.visible_author(&m.origin))
+        {
+            self.fail(&ApiError::Invalid {
+                field: "message".into(),
+            });
+            return None;
+        }
+        if let Err(error) = self.check_forward(&messages) {
+            self.fail(&error);
+            return None;
+        }
+        match &target {
+            ForwardTo::Host => self.host().await,
+            ForwardTo::Person { id } => self.open_person(id.clone()).await,
+            ForwardTo::Favorites => self.fav().await,
+        }
+        (self.destination()? == target).then_some(messages)
+    }
+
+    pub fn check_forward(&self, messages: &[Forward]) -> ApiResult<()> {
+        self.engine.check_forward_sources(
+            messages
+                .iter()
+                .map(|m| (&m.channel, &m.id, m.fingerprint.as_str())),
+        )
+    }
+
+    fn destination(&self) -> Option<ForwardTo> {
+        match &self.current.as_ref()?.kind {
+            Kind::Host => Some(ForwardTo::Host),
+            Kind::Favorites => Some(ForwardTo::Favorites),
+            Kind::Person(id) if self.visible_person(id) => {
+                Some(ForwardTo::Person { id: id.clone() })
+            }
+            _ => None,
+        }
+    }
+
     pub(in crate::chat) fn screen_guard(&self) -> application::screen::ScreenGuard {
         application::screen::ScreenGuard::load(self.engine.home().root())
     }
@@ -145,6 +246,7 @@ impl Session {
         }
         Bubble {
             id: m.id.clone(),
+            original: m.forward_origin.clone(),
             own: m.author == Author::User,
             service: m.service,
             author: self.names.author(&m.author),
@@ -159,11 +261,26 @@ impl Session {
     }
 
     pub async fn preferences(&self) -> Preferences {
-        Preferences {
+        let mut prefs = Preferences {
             account: self.engine.settings().await.ok(),
             language: self.engine.interface_language().await.ok(),
             tier: self.engine.quota().await.ok().map(|q| q.tier),
+            ..Preferences::default()
+        };
+        // This picker cannot provision credentials. Keep only usable model IDs.
+        if self.engine.home().can_edit_endpoints()
+            && let Ok(view) = self.engine.endpoints().await
+        {
+            prefs.roles = view.roles;
+            for p in view.profiles {
+                if p.has_key || p.profile.is_local() {
+                    for model in p.profile.models {
+                        prefs.models.push((p.profile.name.clone(), model.id));
+                    }
+                }
+            }
         }
+        prefs
     }
 
     pub async fn panel(&self) -> Panel {
@@ -293,6 +410,32 @@ impl Session {
         panel
     }
 
+    fn locate(&self, m: &api::views::Message) -> Action {
+        let text = if m.text.trim().is_empty() {
+            m.file_name
+                .clone()
+                .unwrap_or_else(|| self.show.context(m).join(" "))
+        } else {
+            super::super::render::message(&m.text, self.show.marker(), self.term.style)
+        };
+        Action::Match(
+            m.channel.clone(),
+            m.id.clone(),
+            format!(
+                "{}   ·   {}\n\n{text}",
+                self.names.author(&m.author),
+                Self::stamp(&m.at)
+            ),
+        )
+    }
+
+    fn original(&self, id: &MessageId, expected: &ForwardOrigin) -> ApiResult<Action> {
+        let channel = &self.current.as_ref().ok_or(ApiError::NotFound)?.channel;
+        let m = self.engine.forwarded_original(channel, id, expected)?;
+        let m = self.visible_message(m).ok_or(ApiError::NotFound)?;
+        Ok(self.locate(&m))
+    }
+
     async fn rows(&mut self, action: &Action) -> ApiResult<Vec<Row>> {
         Ok(match action {
             Action::Roster => self
@@ -335,20 +478,7 @@ impl Session {
                         Some(Row::new(
                             format!("{} · {}", title, self.names.author(&m.author)),
                             excerpt(&api::cites::strip(&m.text), 150),
-                            Action::Match(
-                                m.channel,
-                                m.id,
-                                format!(
-                                    "{}   ·   {}\n\n{}",
-                                    self.names.author(&m.author),
-                                    Self::stamp(&m.at),
-                                    super::super::render::message(
-                                        &m.text,
-                                        self.show.marker(),
-                                        self.term.style
-                                    )
-                                ),
-                            ),
+                            self.locate(&m),
                         ))
                     })
                     .collect()
@@ -379,13 +509,20 @@ impl Session {
         use Outcome::*;
         match action {
             Action::Start(person) => self.start(person.as_deref()).await,
-            Action::Input(line) => {
-                if self.input(line).await == Flow::Quit {
-                    return Quit;
-                }
-            }
+            Action::Input(line) => match self.input(line).await {
+                Flow::Quit => return Quit,
+                Flow::Preview(message) => return Preview(message),
+                Flow::Continue => {}
+            },
             _ if self.save_changed().await || self.picking || self.pending.is_some() => {
                 return Done;
+            }
+            Action::Assign(kind, role) => {
+                let saved = self.engine.set_role(*kind, role.clone()).await;
+                if saved.is_ok() && *kind == RoleKind::Chat {
+                    self.no_model = false;
+                }
+                return Assigned(saved.map(|()| (*kind, role.clone())));
             }
             Action::Edit(field, value) => {
                 let command = match field {
@@ -401,21 +538,9 @@ impl Session {
                 self.handle(command).await;
                 return Done;
             }
-            Action::Open(id) | Action::Match(id, ..) => match self.visible_channels().await {
-                Ok(channels) => match channels.into_iter().find(|c| c.id == *id) {
-                    Some(channel) => {
-                        self.open_chat(channel).await;
-                        if let Action::Match(_, message, text) = action
-                            && self.current.as_ref().is_some_and(|c| &c.channel == id)
-                        {
-                            self.term.line(text);
-                            self.mark_seen().await;
-                            return Locate(message.clone());
-                        }
-                    }
-                    None if self.current.as_ref().is_some_and(|c| &c.channel == id) => {}
-                    None => self.fail(&ApiError::NotFound),
-                },
+            Action::Open(_) | Action::Match(..) => return self.open_selection(action).await,
+            Action::Original(id, expected) => match self.original(id, expected) {
+                Ok(found) => return self.open_selection(&found).await,
                 Err(e) => self.fail(&e),
             },
             Action::Person(id) => {
@@ -431,13 +556,29 @@ impl Session {
                     self.say_reply(text, Some(id.clone())).await;
                 }
             }
+            Action::Forward(messages, comment) => {
+                if let Some(to) = self.destination() {
+                    let sent = self
+                        .forward_to(
+                            messages.iter().map(|m| m.id.clone()),
+                            to,
+                            String::new(),
+                            Some((messages, comment)),
+                        )
+                        .await;
+                    self.mark_seen().await;
+                    return sent;
+                }
+                self.fail(&ApiError::NotFound);
+            }
             Action::Keep(id) => {
                 self.forward_to(
-                    id.clone(),
+                    [id.clone()],
                     ForwardTo::Favorites,
                     self.msg("cli.favorites.title"),
+                    None,
                 )
-                .await
+                .await;
             }
             Action::Profile(id) => {
                 self.person_page(id.clone()).await;
@@ -451,5 +592,30 @@ impl Session {
         }
         self.mark_seen().await;
         Done
+    }
+
+    async fn open_selection(&mut self, action: &Action) -> Outcome {
+        let (Action::Open(id) | Action::Match(id, ..)) = action else {
+            return Outcome::Done;
+        };
+        match self.visible_channels().await {
+            Ok(channels) => match channels.into_iter().find(|c| c.id == *id) {
+                Some(channel) => {
+                    self.open_chat(channel).await;
+                    if let Action::Match(_, message, text) = action
+                        && self.current.as_ref().is_some_and(|c| &c.channel == id)
+                    {
+                        self.term.line(text);
+                        self.mark_seen().await;
+                        return Outcome::Locate(message.clone());
+                    }
+                }
+                None if self.current.as_ref().is_some_and(|c| &c.channel == id) => {}
+                None => self.fail(&ApiError::NotFound),
+            },
+            Err(e) => self.fail(&e),
+        }
+        self.mark_seen().await;
+        Outcome::Done
     }
 }

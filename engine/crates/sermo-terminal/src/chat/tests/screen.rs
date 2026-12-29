@@ -323,6 +323,49 @@ async fn recent_messages_use_stable_ids_for_reply_and_favorite() {
             .any(|b| b.own && b.context.iter().any(|line| line.contains("kettle")))
     );
     assert!(ui.quote().is_none());
+
+    submit(&mut r, &mut ui, Action::Input("/fav".into())).await;
+    let copy = &ui.panel.history[0];
+    let original = copy.original.clone().unwrap();
+    assert!(
+        r.engine
+            .forwarded_original(&original.channel, &copy.id, &original)
+            .is_err()
+    );
+    ui.key(ctrl('r'));
+    let jump = ui.key(KeyEvent::new(K::Enter, KeyModifiers::ALT)).unwrap();
+    submit(&mut r, &mut ui, jump).await;
+    assert_eq!(ui.highlight, Some(original.id));
+    assert_eq!(ui.panel.current, Some(original.channel));
+
+    ui.paste("old draft");
+    submit(&mut r, &mut ui, Action::Input("/fav".into())).await;
+    submit(&mut r, &mut ui, Action::Input("tea leaves".into())).await;
+    submit(&mut r, &mut ui, Action::Input("/history".into())).await;
+    submit(&mut r, &mut ui, Action::Input("/forward 1 ann".into())).await;
+    assert!(frame(&mut ui, 28, 9).contains("kettle"));
+    assert!(ui.editor().text.is_empty());
+    ui.key(K::Esc.into());
+    assert_eq!(ui.editor().text, "old draft");
+    submit(&mut r, &mut ui, Action::Input("/forward 2,1,2 ann".into())).await;
+    assert!(frame(&mut ui, 80, 24).contains("2 forwarded messages"));
+    assert!(ui.forward().unwrap()[0].summary.contains("kettle"));
+    let send = ui.key(ctrl('s')).unwrap();
+    r.script
+        .0
+        .lock()
+        .unwrap()
+        .extend([Reply::Say("Noted."), Reply::Say("Thanks.")]);
+    submit(&mut r, &mut ui, send).await;
+    assert!(ui.forward().is_none());
+    assert_eq!(ui.editor().text, "old draft");
+    let copies = ui
+        .panel
+        .history
+        .iter()
+        .filter(|b| b.original.is_some())
+        .count();
+    assert_eq!(copies, 2);
 }
 
 #[tokio::test]
@@ -432,6 +475,7 @@ fn check_contrast(buf: &Buffer) {
 fn sample_bubble(id: &str, own: bool, service: bool) -> Bubble {
     Bubble {
         id: id.into(),
+        original: None,
         own,
         service,
         at: "2026-01-01 12:00".into(),
@@ -814,10 +858,12 @@ def play(case):
             expect(b"28")
             send(b"hidden\r\x04")
         elif case == "plain":
-            expect(b"CtrlB")
+            expect(b"F4Settings")
             send(b"\x14/quit\r")
         elif case == "panic":
-            expect(b"Theme")
+            # The theme heading is also drawn while the first session is busy.
+            # Wait until the command editor accepts input before interrupting it.
+            expect(b"F4Settings")
             (config / "panic").touch()
         else:
             expect(b"Theme")

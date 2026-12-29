@@ -23,6 +23,20 @@ The macOS comparison covered AyuGram’s drawer, account editor, settings menus,
 | Help, premium, stars, gifts and business | Keep project diagnostics and help local. Exclude paid Telegram services. Use usage and intensity for local request control. |
 | Sermo-specific settings | Preload saves in settings and show the forms together with the list. Sort by last write descending, then natural name. Retain corpus selection, save management, endpoint and model roles, tool protocol, add-ons, usage, quiet hours and memory. An incoming follow-up belongs to a character and its save. |
 
+## Forwarding and source navigation
+
+The desktop picker opens a draft above the recipient’s composer. One item shows its author and text. Several use the authors and a count. The preview can be cancelled or redirected, and a comment is optional. Favorites keeps a copy immediately. Outgoing bubbles align with the right edge, with a 34 px source button across a 14 px gap when a source is available. Saved copies use the original time and show the date for earlier days.
+
+In the interactive terminal, `/forward 1 host` or a person’s name opens the corresponding draft. Use `/forward 1,3,2 host` to preview a batch in conversation order. Repeated entries appear once. A single `fav` saves immediately, while a batch such as `/forward 1,2 fav` opens a preview. Use Ctrl+S to send and Esc to cancel. After a partial failure the preview keeps only unsent items. Retrying skips the delivered comment and any successful copies. The original editor returns after completion or cancellation. Click **↩ Original** or choose a message with Ctrl+R and press Alt+Enter. The plain CLI keeps its immediate command behavior.
+
+The optional source reference travels through subsequent copies. Verify the source against the save before exposing a jump. Older copies without a source remain readable. Disabled and deleted originals have no active link.
+
+## Terminal settings
+
+The terminal and desktop read the same theme order and color tokens. Changing presets within the active light or dark mode preserves automatic switching. Terminals without color support omit these controls. The desktop can use the OS accent color. The terminal uses the selected preset’s color.
+
+F4 opens settings. Models and endpoints lists usable models from editable profiles. Pick a model for Chat or the assistant, or let the assistant use Chat’s selection. The terminal keeps the current reasoning preference. First run handles connection setup. Use `--folio <path>` at startup to choose a different corpus. A running terminal session retains its original corpus and save.
+
 ## Auto-lock
 
 At 1280 × 771 logical content pixels the desktop passcode panel starts 32 px below the top, measures 431 × 464 with the two information bands, and uses a centered 282 × 330 duration dialog. Shorter windows scroll within the panel. The terminal renders the same actions in character cells with inline editing, keyboard navigation, and mouse targets. The terminal omits the macOS sensor.

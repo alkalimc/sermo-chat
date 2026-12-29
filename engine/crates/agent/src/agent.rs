@@ -289,10 +289,7 @@ impl Agent {
         let offset = self.now().offset_min;
         let conn = self.db();
         let msgs = world::message::history(&conn, channel, before, limit)?;
-        Ok(msgs
-            .iter()
-            .map(|m| crate::view::message(&conn, m, offset))
-            .collect())
+        Ok(projection::convert::messages(&conn, &msgs, offset))
     }
 
     /// Whether a person may have a session: he has a persona in the corpus.

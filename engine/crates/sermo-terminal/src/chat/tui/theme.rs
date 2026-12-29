@@ -3,6 +3,7 @@
 //! only input from the terminal is the background hint inherited at launch.
 mod colors;
 use application::{Engine, home::Home};
+pub(super) const PRESETS: &[Tones] = colors::PRESETS;
 use serde_json::Value;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -36,6 +37,8 @@ impl Choice {
 
 #[derive(Clone, Copy)]
 pub(super) struct Tones {
+    pub name: &'static str,
+    pub light: bool,
     pub ink: u32,
     pub bg: u32,
     pub panel: u32,
@@ -54,19 +57,36 @@ pub(super) struct Tones {
 
 impl Tones {
     fn from_settings(prefs: &Value, light: bool) -> Self {
-        let (mut tones, key) = if light {
-            match prefs["lightPreset"].as_str() {
-                Some("day") => (colors::DAY, "dayAccent"),
-                _ => (colors::CLASSIC, "classicAccent"),
-            }
-        } else {
-            match prefs["darkPreset"].as_str() {
-                Some("tinted") => (colors::TINTED, "tintedAccent"),
-                _ => (colors::NIGHT, "nightAccent"),
-            }
-        };
+        let field = if light { "lightPreset" } else { "darkPreset" };
+        let mut tones = PRESETS
+            .iter()
+            .copied()
+            .find(|p| p.light == light && prefs[field] == p.name)
+            .unwrap_or(if light {
+                colors::CLASSIC
+            } else {
+                colors::NIGHT
+            });
+        let key = format!("{}Accent", tones.name);
+        let custom = format!("{}Color", tones.name);
         let accent = prefs[key].as_str().or_else(|| prefs["accent"].as_str());
-        if let Some(&(_, dark, day, fill)) = colors::ACCENTS
+        // Terminals have no CSS AccentColor. Keep the preset's manual choice.
+        if let Some(rgb) = prefs[custom]
+            .as_str()
+            .and_then(|s| s.strip_prefix('#'))
+            .and_then(|s| u32::from_str_radix(s, 16).ok())
+        {
+            // The same sRGB mixes as the desktop, rounded to terminal bytes.
+            let mix = |percent: u32, base: u32| {
+                [0, 8, 16].into_iter().fold(0, |out, shift| {
+                    let component = (rgb >> shift) & 255;
+                    let mixed = (component * percent + base * (100 - percent) + 50) / 100;
+                    out | (mixed << shift)
+                })
+            };
+            tones.accent = if light { mix(38, 0) } else { mix(24, 255) };
+            tones.accent_fill = mix(45, 0);
+        } else if let Some(&(_, dark, day, fill)) = colors::ACCENTS
             .iter()
             .find(|(name, ..)| Some(*name) == accent)
         {
@@ -77,15 +97,19 @@ impl Tones {
     }
 }
 
+struct Appearance {
+    choice: Choice,
+    light: Tones,
+    dark: Tones,
+}
+
 /// Shared by setup, the main screen and the non-echoing password reader.
 #[derive(Clone)]
 pub struct Theme {
     pub color: bool,
     pub compact: bool,
-    light_tones: Tones,
-    dark_tones: Tones,
     config: Option<PathBuf>,
-    choice: Arc<Mutex<Choice>>,
+    appearance: Arc<Mutex<Appearance>>,
     system_light: Arc<AtomicBool>,
     watcher: Option<Sender<Choice>>,
 }
@@ -119,20 +143,65 @@ impl Theme {
             config,
             color,
             compact: prefs["compact"] == true,
-            light_tones: Tones::from_settings(prefs, true),
-            dark_tones: Tones::from_settings(prefs, false),
-            choice: Arc::new(Mutex::new(choice)),
+            appearance: Arc::new(Mutex::new(Appearance {
+                choice,
+                light: Tones::from_settings(prefs, true),
+                dark: Tones::from_settings(prefs, false),
+            })),
             system_light: Arc::new(AtomicBool::new(light)),
             watcher: None,
         }
     }
 
+    fn appearance(&self) -> std::sync::MutexGuard<'_, Appearance> {
+        self.appearance
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     pub(super) fn tones(&self) -> Tones {
-        if self.light() {
-            self.light_tones
+        let current = self.appearance();
+        if self.is_light(current.choice) {
+            current.light
         } else {
-            self.dark_tones
+            current.dark
         }
+    }
+
+    /// Like desktop, changing the preset within the active scheme keeps System.
+    pub(super) fn choose_preset(&mut self, preset: Tones) -> bool {
+        let field = if preset.light {
+            "lightPreset"
+        } else {
+            "darkPreset"
+        };
+        let patch = serde_json::json!({ (field): preset.name });
+        let prefs = if let Some(dir) = &self.config {
+            let home = Home::new(dir);
+            if Engine::patch_appearance(&home, &patch).is_err() {
+                return false;
+            }
+            Engine::presentation(&home)
+                .ok()
+                .and_then(|mut v| v.get_mut("appearance").map(Value::take))
+                .unwrap_or(patch)
+        } else {
+            patch
+        };
+        let tones = Tones::from_settings(&prefs, preset.light);
+        if preset.light {
+            self.appearance().light = tones;
+        } else {
+            self.appearance().dark = tones;
+        }
+        if self.light() != preset.light {
+            self.set(if preset.light {
+                Choice::Light
+            } else {
+                Choice::Dark
+            });
+        }
+        true
     }
 
     pub fn toggle_compact(&mut self) -> bool {
@@ -150,14 +219,15 @@ impl Theme {
     }
 
     pub fn choice(&self) -> Choice {
-        *self
-            .choice
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.appearance().choice
     }
 
     pub fn light(&self) -> bool {
-        match self.choice() {
+        self.is_light(self.choice())
+    }
+
+    fn is_light(&self, choice: Choice) -> bool {
+        match choice {
             Choice::System => self.system_light.load(Ordering::Relaxed),
             Choice::Light => true,
             Choice::Dark => false,
@@ -180,10 +250,7 @@ impl Theme {
         if !self.color || self.choice() == next {
             return;
         }
-        *self
-            .choice
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = next;
+        self.appearance().choice = next;
         if let Some(watcher) = &self.watcher {
             let _ = watcher.send(next);
         }
@@ -341,6 +408,22 @@ fn parse(os: &str, success: bool, stdout: &str, stderr: &str) -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn custom_accents_follow_the_active_preset_and_desktop_contrast() {
+        let mut screen = Theme::new(None, true, false);
+        let prompt = screen.clone();
+        for &preset in PRESETS {
+            assert!(screen.choose_preset(preset));
+            assert_eq!(prompt.tones().name, preset.name);
+            assert_eq!(prompt.light(), preset.light);
+        }
+        let settings = serde_json::json!({"classicColor": "#ffffff", "nightColor": "#000000"});
+        let day = Tones::from_settings(&settings, true);
+        assert_eq!((day.accent, day.accent_fill), (0x616161, 0x737373));
+        let night = Tones::from_settings(&settings, false);
+        assert_eq!((night.accent, night.accent_fill), (0xc2c2c2, 0));
+    }
 
     #[test]
     fn background_hint_handles_ansi_indices_and_ignores_invalid_values() {
