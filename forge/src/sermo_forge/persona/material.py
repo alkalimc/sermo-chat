@@ -70,6 +70,7 @@ class _Rules:
         self.kinds = [(src, re.compile(rx), dst) for src, rx, dst in gen.title_kinds]
         self.drops = [re.compile(rx) for rx in gen.line_drops]
         self.example_titles = tuple(map(re.compile, gen.example_titles))
+        self.example_drops = tuple(map(re.compile, gen.example_drops))
 
     def kind(self, kind: str | None, title: str) -> str | None:
         if kind is None:
@@ -155,10 +156,14 @@ class _Speech:
     def add_example(self, uid: str, form: str, kind: str, scene: str, text: str) -> None:
         if self.examples and not self.source.attribution_only:
             quote = " ".join(text.split())
+            if any(rx.fullmatch(quote) for rx in self.source.rules.example_drops):
+                return
             self.candidates.append(Example(form, kind, quote, self.source.count(quote), uid))
             self.scenes.append(scene)
 
-    def dialogue(self, uid: str, scene: str, text: str, names: set[str]) -> None:
+    def dialogue(self, uid: str, scene: str, text: str, names: set[str], span: str | None) -> None:
+        if span and (excluded := self.source.gen.excluded_speakers.get(span)):
+            names = names.difference(excluded)
         for speaker, words, before in _speaker_lines(text, names, self.source.sep):
             if not self.examples and any(rx.fullmatch(words) for rx in self.source.rules.drops):
                 continue
@@ -243,7 +248,7 @@ def _person(src: Source, person_id: str) -> Material:
             speakers = names
             if local := src.scoped.get(span_of):
                 speakers = (names - local.keys()) | {k for k, owner in local.items() if owner == person_id}
-            speech.dialogue(uid, title or page, text, speakers)
+            speech.dialogue(uid, title or page, text, speakers, span_of)
             continue
         kind = rules.kind(_kind(shape, span_of), title)
         if kind is None:
@@ -303,11 +308,11 @@ def _host(source: Source, src: HostSource) -> Material:
     if dialogue and names:
         marks = ",".join("?" * len(dialogue))
         likes = " OR ".join("instr(text, ?) > 0" for _ in names)
-        for uid, title, page, text in db.execute(
-            f"SELECT id, title, page, text FROM chunks WHERE template IN ({marks}) "
+        for uid, title, page, text, span_of in db.execute(
+            f"SELECT id, title, page, text, span_of FROM chunks WHERE template IN ({marks}) "
             f"AND ({likes}) ORDER BY ord", [*dialogue, *(f"{n}{sep}" for n in names)],
         ):
-            speech.dialogue(uid, title or page, text, names)
+            speech.dialogue(uid, title or page, text, names, span_of)
     items: list[Item] = []
     # Restrict projections to matching titles. A full scan must not load every body into Python.
     clauses = " OR ".join("(title=? OR substr(title, -length(?))=?)" for _ in src.titles)

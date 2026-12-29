@@ -318,6 +318,10 @@ def test_story_lines_carry_what_they_answer(paths):
     story = for_person(db, "Alice", GEN, Persona(), estimate_tokens, ": ").story
     assert next(s.form_page for s in story if s.text == "The boats are late again.") == "Bob"
     assert next(s.form_page for s in story if s.text == "Then we wait.") == "Alice"
+    borrowed = replace(GEN, excluded_speakers={"local": ("Bob",)})
+    filtered = for_person(db, "Alice", borrowed, Persona(), estimate_tokens, ": ")
+    assert not any("boats are late" in s.text for s in filtered.story)
+    assert any("boats are late" in s.before for s in filtered.story)
 
 
 def test_line_drops_remove_matching_lines_only(paths):
@@ -1132,6 +1136,10 @@ def test_material_picks_examples_from_the_folio_and_counts_their_units_as_sent(p
     assert f"Good morning, Dr.{PLACEHOLDER}." in texts  # placeholder kept verbatim
     assert {e.form_page for e in mat.examples} == {"Alice", "Alice (Winter)"}
     assert {e.unit for e in mat.examples} <= mat.sent
+    without = for_person(db, "Alice", replace(GEN, example_drops=(r"Good morning,.*",)),
+                         Persona(example_min_tokens=1), estimate_tokens, ": ")
+    assert not any(e.text.startswith("Good morning,") for e in without.examples)
+    assert without.prompt_units == mat.prompt_units and without.story == mat.story
     lean = for_person(db, "Alice", GEN, Persona(material_tokens=1, story_tokens=0),
                       estimate_tokens, ": ")
     assert {e.unit for e in lean.examples} <= lean.sent  # even when the budget cut them

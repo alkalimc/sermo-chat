@@ -140,6 +140,10 @@ class Generator:
     #: Ordered full matches for a representative conversational trigger per voice form.
     #: Used only for local references. The model receives the same material.
     example_titles: tuple[str, ...] = ()
+    #: Keep context such as stage directions out of reusable speech examples.
+    example_drops: tuple[str, ...] = ()
+    #: A labelled device can carry another speaker. Key by scene, never by global alias.
+    excluded_speakers: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
 
     def reviewer(self, host: bool) -> str:
         return self.host_review if host else self.review
