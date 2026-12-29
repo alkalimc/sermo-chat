@@ -1,6 +1,7 @@
 //! One fresh LocalAuthentication context per request on a blocking worker.
 //! No credential or reusable authentication result crosses the WebView boundary.
 #![allow(unsafe_code)]
+use crate::native::Language;
 use block2::RcBlock;
 use objc2::{rc::Retained, runtime::Bool};
 use objc2_foundation::{NSError, NSString};
@@ -24,6 +25,12 @@ pub fn available() -> bool {
 
 pub fn authenticate() -> bool {
     let Some(ctx) = context() else { return false };
+    // macOS supplies the app name before this action in the Touch ID prompt.
+    let reason = match Language::panel_language().unwrap_or_default() {
+        Language::English => "verify your identity",
+        Language::Simplified => "验证您的身份",
+        Language::Traditional => "驗證您的身分",
+    };
     let (send, receive) = std::sync::mpsc::channel();
     let reply = RcBlock::new(move |success: Bool, _: *mut NSError| {
         let _ = send.send(success.as_bool());
@@ -32,7 +39,7 @@ pub fn authenticate() -> bool {
     // the error, and the receiver expiring is harmless. No password fallback.
     unsafe {
         ctx.setLocalizedFallbackTitle(Some(&NSString::from_str("")));
-        ctx.evaluatePolicy_localizedReason_reply(POLICY, &NSString::from_str("Sermo"), &reply);
+        ctx.evaluatePolicy_localizedReason_reply(POLICY, &NSString::from_str(reason), &reply);
     }
     let accepted = receive
         .recv_timeout(std::time::Duration::from_secs(60))

@@ -74,7 +74,7 @@ pub fn run_panel() -> std::io::Result<bool> {
         .into_owned();
     #[cfg(debug_assertions)]
     if std::env::var_os("SERMO_TRAY_TEST").is_some() {
-        eprintln!("sermo: picker language {:?}", panel_language());
+        eprintln!("sermo: picker language {:?}", Language::panel_language());
     }
     if let Some(path) = rfd::FileDialog::new()
         .set_title(&title)
@@ -84,14 +84,6 @@ pub fn run_panel() -> std::io::Result<bool> {
         std::io::stdout().write_all(path.as_os_str().as_bytes())?;
     }
     Ok(true)
-}
-
-#[cfg(target_os = "macos")]
-fn panel_language() -> Option<Language> {
-    objc2_foundation::NSBundle::mainBundle()
-        .preferredLocalizations()
-        .firstObject()
-        .map(|name| Language::from_locale(&name.to_string()))
 }
 
 #[cfg(target_os = "macos")]
@@ -116,7 +108,7 @@ fn choose(window: &tauri::WebviewWindow, language: Language) -> std::io::Result<
     // Keep the ordinary window-modal sheet whenever AppKit already speaks
     // the interface language.
     #[cfg(target_os = "macos")]
-    if panel_language() != Some(language) {
+    if Language::panel_language() != Some(language) {
         return localized_panel(language);
     }
     let title = language.labels().picture;
