@@ -70,7 +70,7 @@ RATE_WAIT_CAP = 300.0
 
 
 class Gate:
-    """A pause every thread of a run honours: a 429 for one call holds back all of them."""
+    """Shared backoff and outage state for one run, independent of the model and wire."""
 
     def __init__(self, clock: Callable[[], float] | None = None,
                  sleep: Callable[[float], None] | None = None) -> None:
@@ -78,14 +78,30 @@ class Gate:
         self.sleep = sleep or time.sleep
         self._lock = threading.Lock()
         self._until = 0.0
+        self._failures = 0
+        self._stopped = ""
+
+    def record(self, status: int | None, retries: int) -> None:
+        """Bound a sustained outage to two retry budgets. Never count bad drafts."""
+        with self._lock:
+            if status == 401:
+                self._stopped = "HTTP 401 authentication failure"
+            elif status is None or 500 <= status < 600:
+                self._failures += 1
+                if self._failures >= 2 * retries:
+                    self._stopped = f"{self._failures} consecutive upstream failures"
+            else:
+                self._failures = 0
 
     def hold(self, seconds: float) -> None:
         with self._lock:
             self._until = max(self._until, self.clock() + seconds)
 
-    def wait(self) -> None:
+    def wait(self, usage: Usage | None = None) -> None:
         while True:
             with self._lock:
+                if self._stopped:
+                    raise CallError(f"requests suspended for this run after {self._stopped}", usage=usage)
                 left = self._until - self.clock()
             if left <= 0:
                 return
@@ -156,11 +172,12 @@ class Client:
         while attempts < self.retries:
             if pause:
                 self.sleep((self.wait or llm.backoff)(attempts))
-            self.gate.wait()
+            self.gate.wait(wasted)
             try:
                 # One attempt at a time: attempts and rate-limit waits are counted here.
                 resp = llm.complete(self._target.endpoint, req, transport=self.transport, retries=1)
             except llm.LlmError as exc:
+                self.gate.record(exc.status, self.retries)
                 if exc.status == 429:
                     now = self.clock()
                     if not limited:
@@ -183,6 +200,7 @@ class Client:
                     raise CallError(str(exc), exc.raw, wasted) from exc
                 last, pause = _Transient(exc.reason, exc.raw), True
                 continue
+            self.gate.record(200, self.retries)
             attempts += 1
             pause = True
             usage = _usage(resp.usage)
