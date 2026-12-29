@@ -5,10 +5,11 @@ use super::*;
 #[derive(Clone, Debug, PartialEq)]
 pub enum Action {
     Start(Option<String>),
+    Edit(Field, String),
     Input(String),
     Open(ChannelId),
     /// Keep the matching text, even for hits outside the last history page.
-    Match(ChannelId, String),
+    Match(ChannelId, MessageId, String),
     Person(PersonId),
     Profile(PersonId),
     Roster,
@@ -19,6 +20,22 @@ pub enum Action {
     Read(usize),
     Reply(MessageId, String),
     Keep(MessageId),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Field {
+    Name,
+    Bio,
+    Birthday,
+    Quiet,
+}
+
+/// Read only on opening settings, never on a keystroke or a chat refresh.
+#[derive(Default)]
+pub struct Preferences {
+    pub account: Option<Settings>,
+    pub language: Option<InterfaceLanguage>,
+    pub tier: Option<Tier>,
 }
 
 #[derive(Clone, Debug)]
@@ -72,6 +89,8 @@ pub enum Outcome {
     Quit,
     Done,
     List(Vec<Row>),
+    Profile,
+    Locate(MessageId),
 }
 
 impl Session {
@@ -139,6 +158,14 @@ impl Session {
         }
     }
 
+    pub async fn preferences(&self) -> Preferences {
+        Preferences {
+            account: self.engine.settings().await.ok(),
+            language: self.engine.interface_language().await.ok(),
+            tier: self.engine.quota().await.ok().map(|q| q.tier),
+        }
+    }
+
     pub async fn panel(&self) -> Panel {
         let current = self.current.as_ref().map(|c| c.channel.clone());
         self.show.follow(current.clone());
@@ -192,7 +219,25 @@ impl Session {
             self.fail(&e);
             Vec::new()
         });
-        channels.sort_by(|a, b| b.last_at.cmp(&a.last_at));
+        let pins = self.engine.pinned_channels().await.unwrap_or_default();
+        channels.sort_by_key(|c| (!pins.contains(&c.id), std::cmp::Reverse(c.last_at.clone())));
+        // Empty conversations have no history row yet. A draft still needs
+        // a visible destination, even before the first message is sent.
+        if let Some(c) = &self.current
+            && !channels.iter().any(|v| v.id == c.channel)
+            && matches!(&c.kind, Kind::Group(_) | Kind::Person(_))
+            && !matches!(&c.kind, Kind::Person(id) if !self.visible_person(id))
+        {
+            panel.chats.push(Row::new(
+                c.label.clone(),
+                self.msg(if matches!(c.kind, Kind::Group(_)) {
+                    "cli.chats.kind.group"
+                } else {
+                    "cli.chats.kind.direct"
+                }),
+                Action::Open(c.channel.clone()),
+            ));
+        }
         for (kind, name, line) in [
             (ChannelKind::Host, self.names.host(), "/host"),
             (
@@ -207,6 +252,10 @@ impl Session {
                     .push(Row::new(name, line.into(), Action::Input(line.into())));
             }
         }
+        let favorites = channels
+            .iter()
+            .find(|c| c.kind == ChannelKind::Favorites)
+            .map(|c| c.id.clone());
         for c in channels {
             let title = self.title_of(&c);
             if Some(&c.id) == panel.current.as_ref() {
@@ -233,6 +282,13 @@ impl Session {
                 unread: c.unread,
                 action: Action::Open(c.id),
             });
+        }
+        if let Some(index) = panel.chats.iter().position(|r| {
+            matches!(&r.action, Action::Input(line) if line == "/fav")
+                || matches!(&r.action,
+            Action::Open(id) if Some(id) == favorites.as_ref())
+        }) {
+            panel.chats[..=index].rotate_right(1);
         }
         panel
     }
@@ -281,6 +337,7 @@ impl Session {
                             excerpt(&api::cites::strip(&m.text), 150),
                             Action::Match(
                                 m.channel,
+                                m.id,
                                 format!(
                                     "{}   ·   {}\n\n{}",
                                     self.names.author(&m.author),
@@ -330,16 +387,33 @@ impl Session {
             _ if self.save_changed().await || self.picking || self.pending.is_some() => {
                 return Done;
             }
-            Action::Open(id) | Action::Match(id, _) => match self.visible_channels().await {
+            Action::Edit(field, value) => {
+                let command = match field {
+                    Field::Name => Command::Name(value.clone()),
+                    Field::Bio => Command::Bio(Some(value.clone())),
+                    Field::Birthday => Command::Birthday(Some(if value.is_empty() {
+                        "clear".into()
+                    } else {
+                        value.clone()
+                    })),
+                    Field::Quiet => Command::Quiet(Some(value.clone())),
+                };
+                self.handle(command).await;
+                return Done;
+            }
+            Action::Open(id) | Action::Match(id, ..) => match self.visible_channels().await {
                 Ok(channels) => match channels.into_iter().find(|c| c.id == *id) {
                     Some(channel) => {
                         self.open_chat(channel).await;
-                        if let Action::Match(_, text) = action
+                        if let Action::Match(_, message, text) = action
                             && self.current.as_ref().is_some_and(|c| &c.channel == id)
                         {
                             self.term.line(text);
+                            self.mark_seen().await;
+                            return Locate(message.clone());
                         }
                     }
+                    None if self.current.as_ref().is_some_and(|c| &c.channel == id) => {}
                     None => self.fail(&ApiError::NotFound),
                 },
                 Err(e) => self.fail(&e),
@@ -365,7 +439,10 @@ impl Session {
                 )
                 .await
             }
-            Action::Profile(id) => self.person_page(id.clone()).await,
+            Action::Profile(id) => {
+                self.person_page(id.clone()).await;
+                return Profile;
+            }
             Action::Read(n) => self.read_unit(&n.to_string()).await,
             Action::Roster | Action::Search { .. } => match self.rows(action).await {
                 Ok(rows) => return List(rows),

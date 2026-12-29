@@ -167,6 +167,7 @@ pub struct State {
     pub panel: Panel,
     pub menu: Option<Menu>,
     pub settings: Option<super::settings::Sheet>,
+    pub preferences: Preferences,
     pub protected: bool,
     pub minutes: u32,
     pub interval: Option<u32>,
@@ -180,6 +181,7 @@ pub struct State {
     pub sheet: bool,
     pub collapsed: bool,
     pub offset: usize,
+    pub highlight: Option<MessageId>,
     pub limit: usize,
     pub page: usize,
     pub quit: bool,
@@ -200,6 +202,7 @@ impl State {
             panel: Panel::default(),
             menu: None,
             settings: None,
+            preferences: Preferences::default(),
             protected: false,
             minutes: 0,
             interval: None,
@@ -212,6 +215,7 @@ impl State {
             sheet: false,
             collapsed: false,
             offset: 0,
+            highlight: None,
             limit: 0,
             page: 1,
             quit: false,
@@ -432,6 +436,7 @@ impl State {
     }
 
     pub fn scroll(&mut self, up: bool, lines: usize) {
+        self.highlight = None;
         self.offset = if up == self.sheet {
             self.offset.saturating_sub(lines)
         } else {
@@ -621,6 +626,7 @@ impl State {
                 if self.result.is_empty() {
                     self.draft.reply = None;
                 }
+                self.highlight = None;
                 self.menu = self.back.take();
                 if !picker {
                     self.result.clear();
@@ -644,14 +650,16 @@ impl State {
     pub fn finish(
         &mut self,
         panel: Panel,
-        outcome: Outcome,
+        mut outcome: Outcome,
         text: String,
         prefill: Option<String>,
     ) {
         self.busy = false;
+        self.highlight = None;
         self.stream.clear();
         if self.panel.epoch != panel.epoch || self.panel.picking != panel.picking {
             self.settings = None;
+            self.preferences = Preferences::default();
             self.drafts.clear();
             self.draft = Draft::default();
             self.menu = None;
@@ -673,10 +681,10 @@ impl State {
         if let Some(line) = prefill {
             self.draft.edit.set(clean(&line));
         }
-        if let Outcome::List(rows) = outcome
-            && let Some(menu) = &mut self.menu
+        if let Some(menu) = &mut self.menu
+            && let Outcome::List(rows) = &mut outcome
         {
-            menu.rows = rows;
+            menu.rows = std::mem::take(rows);
             menu.index = 0;
             menu.submitted = true;
             if !menu.rows.is_empty() || text.is_empty() {
@@ -684,10 +692,16 @@ impl State {
             }
         }
         self.back = self.menu.take().filter(|m| {
-            (m.mode.search() || m.mode == Mode::People && self.panel.current.is_none())
+            (m.mode.search() || m.mode == Mode::People && matches!(outcome, Outcome::Profile))
                 && !text.is_empty()
         });
-        self.result = clean(text.trim_end());
+        self.result = match outcome {
+            Outcome::Locate(id) if self.panel.history.iter().any(|m| m.id == id) => {
+                self.highlight = Some(id);
+                String::new()
+            }
+            _ => clean(text.trim_end()),
+        };
         self.offset = 0;
     }
 }

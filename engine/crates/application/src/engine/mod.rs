@@ -799,7 +799,14 @@ impl Api for Engine {
             .map_err(io)
     }
     async fn search_messages(&self, query: String) -> ApiResult<Vec<Message>> {
-        self.search_messages_impl(&query)
+        self.search_messages_impl(None, &query)
+    }
+    async fn search_channel_messages(
+        &self,
+        channel: ChannelId,
+        query: String,
+    ) -> ApiResult<Vec<Message>> {
+        self.search_messages_impl(Some(&channel), &query)
     }
     async fn history(
         &self,

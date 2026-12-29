@@ -383,6 +383,7 @@ pub async fn run(
         // In a collapsed window, only exit and resize are safe. In particular
         // an invisible draft or confirmation must not be submitted.
         let collapsed = ui.collapsed;
+        let in_settings = ui.settings.is_some();
         while let Some(event) = read_until(&ui.theme, light, Some(&guard))? {
             if interaction(&event) {
                 let _ = guard.run(Request::Activity, None);
@@ -409,6 +410,10 @@ pub async fn run(
                 _ => continue,
             }
             break;
+        }
+        if !in_settings && ui.settings.is_some() {
+            ui.preferences = session.preferences().await;
+            ui.open_settings();
         }
     }
     Ok(())

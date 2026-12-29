@@ -224,14 +224,26 @@ async fn unlock_at_start(
         return Ok(());
     }
     let name = status.save.context("locked save has no name")?;
-    let prompt = format!("password for {name}: ");
+    let entries = api
+        .wording()
+        .await
+        .ok()
+        .map(|w| w.entries)
+        .unwrap_or_default();
+    let word = |key| {
+        entries
+            .get(key)
+            .map(String::as_str)
+            .unwrap_or_else(|| text::default(key))
+    };
+    let prompt = word("cli.password.for").replace("{name}", &name);
     for _ in 0..3 {
         let Some(password) = read(&prompt) else {
             bail!("the save is encrypted and no password was given");
         };
         match api.unlock(name.clone(), password).await {
             Ok(()) => return Ok(()),
-            Err(api::ApiError::WrongPassword) => eprintln!("wrong password"),
+            Err(api::ApiError::WrongPassword) => eprintln!("{}", word("cli.save.wrong_password")),
             Err(e) => bail!("cannot open {name}: {e}"),
         }
     }

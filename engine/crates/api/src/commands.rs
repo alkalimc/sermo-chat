@@ -152,6 +152,8 @@ commands! {
     /// Messages in every live conversation whose text holds all the words of `query`,
     /// newest first. Service lines are left out.
     fn search_messages(query: String) -> Vec<Message> = Ok(Vec::new());
+    /// Same matching rules, limited to the specified conversation before truncation.
+    fn search_channel_messages(channel: ChannelId, query: String) -> Vec<Message> = Ok(Vec::new());
     /// The direct channel with a person, created on first use.
     fn open_direct(person: PersonId) -> ChannelId;
     /// The host's channel.

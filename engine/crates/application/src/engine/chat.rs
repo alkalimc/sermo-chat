@@ -95,13 +95,21 @@ impl Engine {
             .collect())
     }
 
-    pub(crate) fn search_messages_impl(&self, query: &str) -> ApiResult<Vec<Message>> {
+    pub(crate) fn search_messages_impl(
+        &self,
+        channel: Option<&ChannelId>,
+        query: &str,
+    ) -> ApiResult<Vec<Message>> {
         let terms: Vec<String> = query.split_whitespace().map(str::to_owned).collect();
         let offset = self.now().offset_min;
         let w = self.w();
-        let rows = message::search_where(&w, &terms, SEARCH_MAX, |m| {
-            !MessageMeta::of(m.attachment.as_ref()).service
-        })
+        let rows = message::search_in(
+            &w,
+            channel.map(convert::world_channel).transpose()?,
+            &terms,
+            SEARCH_MAX,
+            |m| !MessageMeta::of(m.attachment.as_ref()).service,
+        )
         .map_err(world_err)?;
         Ok(rows
             .iter()

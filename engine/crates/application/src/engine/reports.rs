@@ -261,7 +261,7 @@ impl Engine {
             }
             "history" => Some(History),
             "shared_items" | "shared_thumbnail" => Some(SharedItems),
-            "search_messages" | "find_people" => Some(Search),
+            "search_messages" | "search_channel_messages" | "find_people" => Some(Search),
             "avatar"
             | "host_avatar"
             | "user_avatar"

@@ -4990,7 +4990,7 @@ fn hidden_service_lines_do_not_consume_the_search_limit() {
         Ok(())
     })
     .unwrap();
-    let hits = e.search_messages_impl("TEA").unwrap();
+    let hits = e.search_messages_impl(None, "TEA").unwrap();
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].text, "tea visible");
 }
@@ -5087,7 +5087,7 @@ fn populated_page_timings() {
     measure("roster", || e.roster_impl().unwrap());
     measure("facts", || e.facts_impl(FactFilter::default()).unwrap());
     measure("search_miss", || {
-        e.search_messages_impl("not-in-the-save").unwrap()
+        e.search_messages_impl(None, "not-in-the-save").unwrap()
     });
     let home = e.home.root().to_owned();
     drop(r);

@@ -422,6 +422,18 @@ pub fn search_where(
     limit: u32,
     visible: impl Fn(&Message) -> bool,
 ) -> Result<Vec<Message>> {
+    search_in(conn, None, terms, limit, visible)
+}
+
+/// Restrict before applying the result cap. A scoped query uses the channel
+/// index and never decodes messages from other conversations.
+pub fn search_in(
+    conn: &Connection,
+    channel: Option<ChannelId>,
+    terms: &[String],
+    limit: u32,
+    visible: impl Fn(&Message) -> bool,
+) -> Result<Vec<Message>> {
     let terms: Vec<String> = terms
         .iter()
         .map(|t| t.trim().to_lowercase())
@@ -430,14 +442,19 @@ pub fn search_where(
     if terms.is_empty() || limit == 0 {
         return Ok(Vec::new());
     }
+    let scope = if channel.is_some() {
+        "channel = ?1 AND"
+    } else {
+        ""
+    };
     let mut stmt = conn.prepare_cached(&format!(
         "SELECT {COLUMNS} FROM message
-         WHERE EXISTS (SELECT 1 FROM channel c WHERE c.id = message.channel AND c.deleted_at IS NULL)
+         WHERE {scope} EXISTS (SELECT 1 FROM channel c WHERE c.id = message.channel AND c.deleted_at IS NULL)
          ORDER BY id DESC"
     ))?;
     let text_index = stmt.column_index("text")?;
     let mut out = Vec::new();
-    let mut rows = stmt.query([])?;
+    let mut rows = stmt.query(rusqlite::params_from_iter(channel))?;
     while let Some(row) = rows.next()? {
         let text = row
             .get_ref(text_index)?
@@ -616,6 +633,8 @@ mod tests {
             .collect();
         assert_eq!(found.len(), 2);
         assert_eq!(found[0], later);
+        let scoped = search_in(&w, Some(g), &words(&["tea"]), 1, |_| true).unwrap();
+        assert_eq!(scoped[0].id, later);
         assert_eq!(search(&w, &words(&["tea"]), 1).unwrap().len(), 1);
         assert!(search(&w, &words(&["tea"]), 0).unwrap().is_empty());
         assert!(search(&w, &words(&["  "]), 10).unwrap().is_empty());

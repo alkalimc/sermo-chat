@@ -28,3 +28,10 @@ The macOS comparison covered AyuGram’s drawer, account editor, settings menus,
 At 1280 × 771 logical content pixels the desktop passcode panel starts 32 px below the top, measures 431 × 464 with the two information bands, and uses a centered 282 × 330 duration dialog. Shorter windows scroll within the panel. The terminal renders the same actions in character cells with inline editing, keyboard navigation, and mouse targets. The terminal omits the macOS sensor.
 
 AyuGram offers four durations and a custom clock. Sermo retains the existing Never option, the 15-minute initial setting, and a warning about unrecoverable saves. A custom duration requires Enter or OK so closing an unfinished edit leaves the previous preference intact.
+
+## Page and keyboard review
+
+- Settings use a common top edge and a scrollable interior. The desktop navigation stack slides in either direction for 210 ms. Reduced motion skips the transition. The terminal redraws on input and background events without an animation timer.
+- Both interfaces expose local settings search, profile fields, quiet hours and the automatic lock duration. Tabbing past the custom clock preserves the preset. Account editing supports February 29 and rejects incomplete dates.
+- Local archive search, the roster and the world log use a stable heading on desktop. Returning from a passage restores the result, its keyboard focus, filters and expanded result count. A save without a chat endpoint omits unavailable chat navigation.
+- Search within a chat filters the conversation before the engine applies its result limit. The terminal can jump to recent messages and display older matches in full. A disabled contact stays manageable from the roster, while other surfaces omit the contact. Re-enabling restores access to saved history.

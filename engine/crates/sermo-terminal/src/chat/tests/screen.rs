@@ -136,7 +136,11 @@ async fn search_read_back_and_switch_scope_leave_drafts_alone() {
     let hit = ui.key(K::Enter.into()).unwrap();
     assert!(matches!(hit, Action::Match(..)));
     submit(&mut r, &mut ui, hit).await;
-    assert!(ui.result.contains("important note"));
+    let text = frame(&mut ui, 80, 24);
+    assert!(text.contains("important note") && ui.highlight.is_some());
+    ui.key(K::Esc.into());
+    assert_eq!(ui.menu.as_ref().unwrap().query.text, "important");
+    ui.key(K::Esc.into());
     assert_eq!(ui.editor().text, "hold");
     assert!(r.script.0.lock().unwrap().is_empty());
 }

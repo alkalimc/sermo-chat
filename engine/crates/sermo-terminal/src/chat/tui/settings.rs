@@ -1,8 +1,9 @@
 //! The settings stack owns navigation and transient edits. Only typed
 //! effects or existing session commands may leave it. Never edit the draft.
 use super::{editor::Editor, state::State, theme::Choice};
-use crate::chat::session::panel::Action;
+use crate::chat::session::panel::{Action, Field};
 use api::interface::{CUSTOM_MINUTES, INTERVALS, Page, SETTINGS, parse_duration};
+use api::{types::Tier, views::InterfaceLanguage};
 use ratatui::crossterm::event::{KeyCode as K, KeyEvent, KeyModifiers as Mod};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -18,6 +19,7 @@ enum Route {
 enum Intent {
     Go(Route),
     Run(&'static str),
+    Edit(Field),
     Theme(Choice),
     Compact,
     Interval(u32),
@@ -66,6 +68,7 @@ pub struct Sheet {
     pub query: Editor,
     pub note: String,
     pub error: String,
+    pub field: Option<(Field, Editor)>,
     pub time: Option<Editor>,
     pub replace_time: bool,
 }
@@ -99,7 +102,9 @@ impl Sheet {
     }
 
     pub fn paste(&mut self, text: &str) {
-        if let Some(time) = &mut self.time {
+        if let Some((_, edit)) = &mut self.field {
+            edit.insert(text);
+        } else if let Some(time) = &mut self.time {
             if text.len() <= 5 && text.bytes().all(|c| c.is_ascii_digit() || c == b':') {
                 self.replace_time = false;
                 time.set(text.to_owned());
@@ -154,13 +159,21 @@ impl Sheet {
             }
         };
         let mut note = String::new();
+        let prefs = &a.preferences;
+        let account = prefs.account.as_ref();
+        let quiet = account.and_then(|s| s.quiet_hours.as_ref());
+        let hours = quiet.map(|q| format!("{}-{}", q.from, q.to));
+        let choice = |key, en, zh, line, tier| {
+            let label = label(key, en, zh);
+            cmd(label, line).choice(prefs.tier == Some(tier))
+        };
         let rows = match route {
             Route::Root => SETTINGS
                 .iter()
                 .copied()
                 .flatten()
                 .filter_map(|&page| {
-                    let item = match page {
+                    let mut item = match page {
                         // Editing the endpoint or replacing the running corpus requires the desktop.
                         Endpoints | Corpus => return None,
                         Account => link(Route::Page(page)).value(a.panel.user.clone()),
@@ -185,18 +198,58 @@ impl Sheet {
                         About => cmd(name(page), "/about"),
                         _ => link(Route::Page(page)),
                     };
+                    if let Go(route) = item.intent {
+                        let children = Sheet::build(a, route);
+                        for row in children.rows {
+                            item.keywords.push(' ');
+                            item.keywords.push_str(&row.title.to_lowercase());
+                            if row.selected == Some(true) {
+                                item.detail = row.title;
+                            }
+                        }
+                    }
                     Some(item)
                 })
                 .collect(),
             Route::Page(Account) => vec![
-                cmd(label("profile.bio", "Bio", "个人简介"), "/bio"),
-                cmd(label("profile.birthday", "Birthday", "生日"), "/birthday"),
+                Item::new(label("profile.name", "Name", "姓名"), Edit(Field::Name))
+                    .value(a.panel.user.clone()),
+                Item::new(label("profile.bio", "Bio", "个人简介"), Edit(Field::Bio))
+                    .value(account.and_then(|s| s.bio.clone()).unwrap_or_default()),
+                Item::new(
+                    label("profile.birthday", "Birthday", "生日"),
+                    Edit(Field::Birthday),
+                )
+                .value(
+                    account
+                        .and_then(|s| s.birthday.as_ref())
+                        .map(|d| format!("{:02}-{:02}", d.month, d.day))
+                        .unwrap_or_default(),
+                ),
             ],
-            Route::Page(Quiet) => vec![
-                cmd(label("quiet.dnd", "Do not disturb", "免打扰"), "/quiet"),
-                cmd(label("privacy.on", "On", "开启"), "/quiet on"),
-                cmd(label("privacy.off", "Off", "关闭"), "/quiet off"),
-            ],
+            Route::Page(Quiet) => {
+                let mut rows = vec![
+                    cmd(
+                        label("quiet.dnd", "Do not disturb", "免打扰"),
+                        if quiet.is_some() {
+                            "/quiet off"
+                        } else {
+                            "/quiet on"
+                        },
+                    )
+                    .value(enabled(quiet.is_some())),
+                ];
+                if let Some(range) = hours {
+                    rows.push(
+                        Item::new(
+                            label("tui.hours", "Quiet hours", "免打扰时间"),
+                            Edit(Field::Quiet),
+                        )
+                        .value(range),
+                    );
+                }
+                rows
+            }
             Route::Page(Privacy) => {
                 let (state, intent) = if a.protected {
                     (label("privacy.on", "On", "开启"), Go(Route::Passcode))
@@ -276,12 +329,24 @@ impl Sheet {
             .map(|(mode, title)| Item::new(title, Theme(mode)).choice(a.theme.choice() == mode))
             .collect(),
             Route::Page(Quota) => vec![
-                cmd(name(Quota), "/tier"),
+                cmd(label("quota.top", "Overview", "概览"), "/tier"),
                 cmd(label("tui.stats", "Usage", "使用统计"), "/stats"),
-                cmd(label("quota.tier.low", "Low", "低"), "/tier low"),
-                cmd(label("quota.tier.middle", "Middle", "中"), "/tier middle"),
-                cmd(label("quota.tier.high", "High", "高"), "/tier high"),
-                cmd(label("quota.tier.ultra", "Ultra", "极高"), "/tier ultra"),
+                choice("quota.tier.low", "Low", "低", "/tier low", Tier::Low),
+                choice(
+                    "quota.tier.middle",
+                    "Middle",
+                    "中",
+                    "/tier middle",
+                    Tier::Middle,
+                ),
+                choice("quota.tier.high", "High", "高", "/tier high", Tier::High),
+                choice(
+                    "quota.tier.ultra",
+                    "Ultra",
+                    "极高",
+                    "/tier ultra",
+                    Tier::Ultra,
+                ),
             ],
             Route::Page(Advanced) => vec![
                 cmd(
@@ -297,8 +362,10 @@ impl Sheet {
                 cmd(
                     label("lang.corpus", "Corpus language", "语料语言"),
                     "/lang corpus",
-                ),
-                cmd(label("lang.english", "English", "英语"), "/lang en"),
+                )
+                .choice(prefs.language == Some(InterfaceLanguage::Corpus)),
+                cmd(label("lang.english", "English", "英语"), "/lang en")
+                    .choice(prefs.language == Some(InterfaceLanguage::English)),
             ],
             Route::Page(Endpoints | Corpus | Saves | Plugins | About) => {
                 unreachable!("not a nested page")
@@ -318,13 +385,14 @@ impl Sheet {
             query: Editor::default(),
             note,
             error: String::new(),
+            field: None,
             time: None,
             replace_time: false,
         }
     }
 
     fn back(mut self, a: &State) -> Option<Self> {
-        if self.time.take().is_some() {
+        if self.field.take().is_some() || self.time.take().is_some() {
             self.replace_time = false;
             self.error.clear();
             return Some(self);
@@ -389,7 +457,16 @@ impl State {
             self.settings = sheet.back(self);
             return None;
         }
-        if let Some(time) = &mut sheet.time {
+        if let Some((field, edit)) = &mut sheet.field {
+            if key.code == K::Enter {
+                let value = edit.text.trim().to_owned();
+                if !value.is_empty() || matches!(*field, Field::Bio | Field::Birthday) {
+                    return Some(Action::Edit(*field, value));
+                }
+            } else {
+                edit.key(key);
+            }
+        } else if let Some(time) = &mut sheet.time {
             if key.code == K::Enter {
                 self.interval = parse_duration(&time.text);
                 if self.interval.is_none() {
@@ -429,6 +506,11 @@ impl State {
                     let row = visible[sheet.index];
                     match row.intent {
                         Intent::Run(cmd) => return Some(Action::Input(cmd.into())),
+                        Intent::Edit(field) => {
+                            let mut edit = Editor::default();
+                            edit.set(row.detail.clone());
+                            sheet.field = Some((field, edit));
+                        }
                         Intent::Go(route) => {
                             let mut next = Sheet::build(self, route);
                             next.stack = sheet.stack;

@@ -272,6 +272,7 @@ fn welcome(f: &mut Frame, r: Rect, a: &mut State, p: &Palette) {
 fn timeline(f: &mut Frame, r: Rect, a: &mut State, p: &Palette) {
     let width = r.width as usize;
     let mut lines = Vec::new();
+    let mut focus = None;
     let result = wrapped(&a.result, width);
     let sheet = !a.busy && (result.len() > 2 || a.panel.picking);
     a.sheet = sheet;
@@ -283,7 +284,14 @@ fn timeline(f: &mut Frame, r: Rect, a: &mut State, p: &Palette) {
                 lines.push(Line::styled(date.to_owned(), p.muted).centered());
                 day = date;
             }
+            let start = lines.len();
             bubble(&mut lines, b, p, width);
+            if !a.busy && a.highlight.as_ref() == Some(&b.id) {
+                focus = Some(start);
+                if let Some(label) = lines.get_mut(start) {
+                    label.spans.insert(0, Span::styled(" › ", p.selected));
+                }
+            }
         }
     }
     if a.busy {
@@ -305,7 +313,10 @@ fn timeline(f: &mut Frame, r: Rect, a: &mut State, p: &Palette) {
     let h = r.height as usize;
     a.page = h.saturating_sub(2).max(1);
     a.limit = lines.len().saturating_sub(h);
-    a.offset = a.offset.min(a.limit);
+    a.offset = match focus {
+        Some(line) => a.limit.saturating_sub(line.saturating_sub(h / 3)),
+        None => a.offset.min(a.limit),
+    };
     if !sheet && !a.busy && a.panel.current.is_none() && lines.len() + 9 <= h {
         welcome(f, r, a, p);
     } else if lines.is_empty() {
@@ -352,7 +363,11 @@ fn rows(
 ) -> Vec<(Rect, Tap)> {
     let mut targets = Vec::new();
     let chats = !a.panel.picking && a.menu.as_ref().is_none_or(|menu| menu.mode == Mode::Chats);
-    let stride = if r.height >= 10 && !(chats && a.theme.compact) {
+    let previews = a
+        .menu
+        .as_ref()
+        .is_some_and(|m| matches!(m.mode, Mode::Recent | Mode::Messages | Mode::Library));
+    let stride = if (r.height >= 10 || previews && r.height >= 2) && !(chats && a.theme.compact) {
         2
     } else {
         1
@@ -477,7 +492,11 @@ fn menu(f: &mut Frame, a: &mut State, p: &Palette) {
     } else {
         format!("   {} / {}", m.index + 1, items.len())
     };
-    let (head, target) = theme_hint(f, inset(r, 2), a, p);
+    let (head, target) = if width < 38 {
+        (inset(r, 2), None)
+    } else {
+        theme_hint(f, inset(r, 2), a, p)
+    };
     a.targets.extend(target);
     put(f, head, 0, &format!("{title}{count}"), p.accent);
     let search = Rect::new(r.x + 1, r.y + 1, width - 2, 1);
@@ -539,7 +558,17 @@ fn menu(f: &mut Frame, a: &mut State, p: &Palette) {
             "↑↓ 选择   Enter 打开   Esc",
         ),
     };
-    put(f, inset(r, 2), height - 1, &help, p.accent);
+    let help = if help.width() <= usize::from(width - 4) {
+        &help
+    } else {
+        match m.mode {
+            Mode::People => "Enter Alt+Enter Tab Esc",
+            Mode::Library | Mode::Messages => "Enter   Tab   Esc",
+            Mode::Recent if !a.panel.favorites => "Enter   Ctrl+S   Esc",
+            _ => "↑↓   Enter   Esc",
+        }
+    };
+    put(f, inset(r, 1), height - 1, help, p.accent);
     f.set_cursor_position(Position::new(field.x + x as u16, field.y));
 }
 

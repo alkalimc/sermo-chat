@@ -50,6 +50,38 @@ pub(super) fn draw(f: &mut Frame, a: &mut State, p: &Palette) {
     }
     a.targets
         .push((Rect::new(r.right() - 3, r.y, 3, 1), Tap::Close));
+    if let Some((field, edit)) = &sheet.field {
+        use crate::chat::session::panel::Field;
+        let label = &items[sheet.index].title;
+        let cols = (width - 4) as usize;
+        let (lines, x, y) = edit.layout(cols);
+        let visible = usize::from(height - 4);
+        let start = y.saturating_sub(visible - 1);
+        let inner = inset(r, 2);
+        put(f, inner, 1, label, p.accent);
+        for (j, line) in lines.iter().skip(start).take(visible).enumerate() {
+            let row = Rect::new(inner.x, r.y + 2 + j as u16, inner.width, 1);
+            fill(f, row, p.field);
+            put(f, row, 0, line, p.field);
+        }
+        f.set_cursor_position(Position::new(
+            inner.x + x as u16,
+            r.y + 2 + (y - start) as u16,
+        ));
+        let hint = match field {
+            Field::Birthday => "MM-DD",
+            Field::Quiet => "HH:MM-HH:MM",
+            _ => "Ctrl+U",
+        };
+        put(
+            f,
+            inset(r, 1),
+            height - 1,
+            &format!("{hint}  Enter  Esc"),
+            p.accent,
+        );
+        return;
+    }
     if sheet.searchable() {
         let edit = &sheet.query;
         let line = Rect::new(r.x + 2, r.y + 1, r.width - 4, 1);
@@ -123,7 +155,7 @@ pub(super) fn draw(f: &mut Frame, a: &mut State, p: &Palette) {
         let n = if editing.is_some() {
             6
         } else {
-            (item.detail.width() as u16).min(width / 3)
+            (item.detail.width() as u16).min(width / 2)
         };
         put(
             f,

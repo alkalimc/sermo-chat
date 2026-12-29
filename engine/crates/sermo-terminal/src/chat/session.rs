@@ -2588,13 +2588,23 @@ impl Session {
         }
         match self.engine.quota().await {
             Ok(q) => {
-                self.term.note(&self.names.say(
-                    "cli.tier.status",
-                    &[
-                        ("tier", &name(q.tier)),
-                        ("band", &format!("{:?}", q.band).to_lowercase()),
-                    ],
-                ));
+                self.term.note(
+                    &self.names.say(
+                        "cli.tier.status",
+                        &[
+                            (
+                                "tier",
+                                &self
+                                    .names
+                                    .word(&format!("quota.tier.{}", name(q.tier)), name(q.tier)),
+                            ),
+                            ("band", &{
+                                let band = format!("{:?}", q.band).to_lowercase();
+                                self.names.word(&format!("quota.band.{band}"), &band)
+                            }),
+                        ],
+                    ),
+                );
                 self.term.note(&self.names.say(
                     "cli.tier.pacing",
                     &[("visits", &q.visits_per_day.to_string())],
@@ -2742,7 +2752,7 @@ impl Session {
                 if s.current { "*" } else { " " },
                 s.name,
                 s.size_kb,
-                self.encrypted_mark(s.encrypted),
+                self.encrypted_mark(s),
                 self.card_text(s)
             ));
             if let Some(command) = &s.command {
@@ -2785,8 +2795,13 @@ impl Session {
     }
 
     /// The mark after an encrypted save in a list; nothing otherwise.
-    fn encrypted_mark(&self, encrypted: bool) -> String {
-        if encrypted {
+    fn encrypted_mark(&self, save: &SaveInfo) -> String {
+        if save.encrypted
+            && !(matches!(save.state, api::views::SaveState::Locked)
+                && self
+                    .msg("cli.save.card.locked")
+                    .starts_with(&self.msg("cli.save.encrypted")))
+        {
             format!("  {}", self.msg("cli.save.encrypted"))
         } else {
             String::new()
@@ -3023,7 +3038,7 @@ impl Session {
                 i + 1,
                 s.name,
                 s.size_kb,
-                self.encrypted_mark(s.encrypted),
+                self.encrypted_mark(s),
                 self.card_text(s)
             ));
         }
@@ -3288,6 +3303,16 @@ impl Session {
                     .filter(|c| kinds.contains(&c.kind))
                     .map(|c| c.kb)
                     .sum();
+                if kb == 0
+                    && !usage
+                        .categories
+                        .iter()
+                        .any(|c| c.files > 0 && kinds.contains(&c.kind))
+                {
+                    return self
+                        .term
+                        .note(&self.names.word("storage.empty", "No files stored"));
+                }
                 self.confirm(
                     self.names.say("cli.storage.ask", &[("size", &size(kb))]),
                     Pending::ClearStorage(kinds),
