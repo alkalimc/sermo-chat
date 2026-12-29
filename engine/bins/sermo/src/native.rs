@@ -69,6 +69,14 @@ impl Language {
     }
 
     #[cfg(target_os = "macos")]
+    pub fn panel_language() -> Option<Self> {
+        objc2_foundation::NSBundle::mainBundle()
+            .preferredLocalizations()
+            .firstObject()
+            .map(|name| Self::from_locale(&name.to_string()))
+    }
+
+    #[cfg(target_os = "macos")]
     pub fn apple_languages(self) -> &'static str {
         match self {
             Self::English => "(en)",
