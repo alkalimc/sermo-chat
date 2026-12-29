@@ -7,6 +7,7 @@ from typing import Annotated
 import typer
 
 from .vocabulary import vocabulary
+from .wording_report import write_report
 from .corpus import refresh_metadata
 from .persona import cli as persona_cli
 
@@ -21,6 +22,12 @@ def register_commands(cli):
             refresh_metadata(paths.folio, pk, section)
         except (ValueError, sqlite3.Error) as exc:
             cli.die(str(exc), "run forge build")
+        if section == "wording":
+            try:
+                write_report(pk, paths.reports)
+            except OSError as exc:
+                cli.die(f"Folio already updated. Could not write WORDING.md: {exc}",
+                        "fix the reports directory and run forge report vocabulary")
         count = len(vocabulary(pk.wording)) if section == "wording" else len(pk.extensions)
         label = "wording keys" if section == "wording" else "extensions"
         cli.console.print(f"[green]{paths.folio}[/green]  {count} {label}")
@@ -48,5 +55,24 @@ def register_commands(cli):
                        + "\n", encoding="utf-8")
         cli.console.print(f"[green]{out}[/green]  {len(words)} keys")
 
+
+    @cli.report_app.command("vocabulary")
+    def report_vocabulary(
+        pack: PackOpt = "",
+        home: HomeOpt = None,
+        language: Annotated[list[str] | None, typer.Option(
+            "--language", "-l", help="Also check this language even when absent. Repeatable."
+        )] = None,
+        check: Annotated[bool, typer.Option("--check", help="Fail on missing or unconfirmed translations.")] = False,
+    ) -> None:
+        """Trace rules and review translations in reports/WORDING.md. No folio required."""
+        pk, paths = cli.resolve(pack, home)
+        try:
+            issues = write_report(pk, paths.reports, language or ())
+        except (OSError, ValueError) as exc:
+            cli.die(str(exc))
+        cli.console.print(f"{paths.reports / 'WORDING.md'}  {issues} review items")
+        if check and issues:
+            raise typer.Exit(1)
 
     persona_cli.register(cli.app, resolve=cli.resolve, die=cli.die, console=cli.console)

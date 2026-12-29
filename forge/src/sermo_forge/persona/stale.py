@@ -76,7 +76,7 @@ class Result:
 
 
 def check(db: sqlite3.Connection, cache: RawCache, version: str, subjects: Iterable[str],
-          material_of: Callable[[str], Material]) -> Result:
+          material_of: Callable[[str], Material], *, host_version: str | None = None) -> Result:
     ids = {r[0] for r in db.execute("SELECT id FROM chunks")}
     res = Result(version=version)
     for subject in subjects:
@@ -85,14 +85,18 @@ def check(db: sqlite3.Connection, cache: RawCache, version: str, subjects: Itera
             if not material_of(subject).empty:
                 res.never.append(subject)
             continue
-        if entry.get("generator_version") != version:
+        expected = host_version if subject == HOST and host_version else version
+        if entry.get("generator_version") != expected:
             res.older_version += 1
             continue
         source = entry.get("source")
-        if not isinstance(source, dict):
+        if not isinstance(source, dict) or not all(
+            isinstance(source.get(field), list) and all(isinstance(uid, str) for uid in source[field])
+            for field in ("sent", "attributed")
+        ):
             res.no_record.append(subject)
             continue
-        sent, before = set(source.get("sent", ())), set(source.get("attributed", ()))
+        sent, before = set(source["sent"]), set(source["attributed"])
         row = Row(subject, len(sent), len(sent - ids),
                   len(material_of(subject).attributed - before))
         if row.changed:

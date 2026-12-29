@@ -24,7 +24,7 @@ def register(app: typer.Typer, *, resolve: Callable[[str, Path | None], tuple[Pa
         home: Annotated[Path | None, typer.Option(
             "--home", help="Artifact root (default: <workspace>/sermo-artifacts).")] = None,
         probe: Annotated[bool, typer.Option(
-            "--probe", help="Only the probe set: thickest three, thinnest two.")] = False,
+            "--probe", help="Three thick and two thin profiles, plus the shared assistant when enabled.")] = False,
         only: Annotated[list[str] | None, typer.Option(
             "--only", help="One subject (person id, display name, alias, or `host`); "
                            "repeatable.")] = None,
@@ -67,6 +67,9 @@ def register(app: typer.Typer, *, resolve: Callable[[str, Path | None], tuple[Pa
                              progress=tick, jobs=jobs, adopt=adopt)
         except UsageError as exc:
             die(str(exc), exc.hint)
+            return
+        except ValueError as exc:
+            die(str(exc), "check the persona settings and source material")
             return
         found = result.stale
         if found is not None:

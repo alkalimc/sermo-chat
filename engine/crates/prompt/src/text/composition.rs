@@ -4,11 +4,20 @@
 use super::Wording;
 
 impl Wording {
-    pub(super) fn compose(&mut self) {
-        if let Some(manner) = self.entries.get("host.manner") {
-            let value = format!("{}\n{manner}", self.get("harness.host.manner"));
-            self.entries.insert("harness.host.manner".into(), value);
+    /// Before synthesis, the adapter brief supplies the assistant's identity.
+    /// A selected persona replaces that brief. Policy always comes from the client.
+    pub fn for_session(corpus: &super::Words, layers: &crate::persona::HostLayers) -> Self {
+        let mut words = Self::new(corpus);
+        if layers.in_world.trim().is_empty()
+            && let Some(manner) = words.entries.get("host.manner")
+        {
+            let value = format!("{}\n{manner}", words.get("harness.host.manner"));
+            words.entries.insert("harness.host.manner".into(), value);
         }
+        words
+    }
+
+    pub(super) fn compose(&mut self) {
         for key in ["host.intro.app", "host.intro.terminal"] {
             let intro = self
                 .get(key)

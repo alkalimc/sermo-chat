@@ -147,6 +147,10 @@ def check(output: dict, *, host: bool, gen: Generator, lex: Lexicons, p: Persona
     # ⑤ the user is named only by the placeholder, in every slot.
     for name in gen.fields(host):
         for text in _texts(output, name):
+            if host and gen.assistant_brief and any(
+                token != lex.placeholder and token in text for token in ("{host}", "{user}")
+            ):
+                add(Finding(STRUCTURE, name, "unresolved assistant template placeholder"))
             for hit in lex.user_name_hits(text):
                 add(Finding(STRUCTURE, name, f"names the user other than by the placeholder: "
                                              f"{hit}"))

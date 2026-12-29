@@ -1521,19 +1521,28 @@ mod tests {
 
     #[test]
     fn host_meta_only_in_its_own_block() {
-        let w = Wording::new(&BTreeMap::new());
+        let corpus = BTreeMap::from([("host.manner".into(), "BRIEF".into())]);
+        let mut layers = HostLayers {
+            in_world: String::new(),
+            meta: String::new(),
+        };
+        assert!(
+            Wording::for_session(&corpus, &layers)
+                .get("harness.host.manner")
+                .contains("BRIEF")
+        );
+        layers.in_world = "IN <U>".into();
+        layers.meta = "META".into();
+        let w = Wording::for_session(&corpus, &layers);
         let n = Names::new("<U>", Some("Rhea"), &w);
         let ctx = Ctx {
             wording: &w,
             names: &n,
             scene: ("*", "*"),
         };
-        let layers = HostLayers {
-            in_world: "IN <U>".into(),
-            meta: "META".into(),
-        };
         let a = block_a_host(&ctx, "H", &layers, Frontend::Terminal);
         assert!(a.contains("IN Rhea") && a.contains("META"));
+        assert!(a.contains("a tool confirms") && !a.contains("BRIEF"));
         let b = persona_section(
             &ctx,
             &Member::Host {

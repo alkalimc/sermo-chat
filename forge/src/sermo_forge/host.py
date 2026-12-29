@@ -29,6 +29,12 @@ def pack_options(options):
     return result
 
 
+def write_reports(pack, paths):
+    if pack.wording:
+        from .wording_report import write_report
+        write_report(pack, paths.reports)
+
+
 def register(cli):
     from .product_commands import register_commands
     register_commands(cli)

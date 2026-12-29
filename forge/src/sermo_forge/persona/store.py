@@ -24,6 +24,8 @@ import sqlite3
 from pathlib import Path
 from typing import Any
 
+from .generator import HOST_FIELDS
+
 #: Output field -> prompts slot.
 SLOTS = {
     "system_prompt": "system",
@@ -82,6 +84,10 @@ def write(db: sqlite3.Connection, subject: str, output: dict[str, Any],
     if lines:
         rows.append((LINES, "\n".join(lines)))
     slots = [slot for slot, _ in rows] + ([] if lines else [LINES])
+    if fields == HOST_FIELDS:
+        # A legacy assistant may also have unused roster slots. Replace the
+        # known generated slots together, preserving coldstart and extensions.
+        slots = [*SLOTS.values(), LINES]
     with db:
         db.execute(f"DELETE FROM prompts WHERE subject=? AND slot IN ({','.join('?' * len(slots))})",
                    (subject, *slots))
@@ -121,40 +127,28 @@ class RawCache:
         return self.root / f"{safe_name(subject)}.json"
 
     def load(self, subject: str, version: str) -> dict[str, Any] | None:
-        path = self.path(subject)
-        if not path.exists():
-            return None
-        try:
-            entry = json.loads(path.read_text(encoding="utf-8"))
-        except json.JSONDecodeError:
-            return None
-        if entry.get("subject") != subject or entry.get("generator_version") != version:
+        entry = self.entry(subject)
+        if entry is None or entry.get("generator_version") != version:
             return None
         output = entry.get("output")
         return output if isinstance(output, dict) else None
 
     def lines(self, subject: str, version: str) -> list[str]:
         """The example lines saved with the reply of this version."""
-        path = self.path(subject)
-        if not path.exists():
-            return []
-        try:
-            entry = json.loads(path.read_text(encoding="utf-8"))
-        except json.JSONDecodeError:
+        entry = self.entry(subject)
+        if entry is None or entry.get("generator_version") != version:
             return []
         lines = entry.get("lines")
-        if entry.get("generator_version") != version or not isinstance(lines, list):
+        if not isinstance(lines, list):
             return []
         return [ln for ln in lines if isinstance(ln, str)]
 
     def entry(self, subject: str) -> dict[str, Any] | None:
         """The stored entry of any version, or None."""
         path = self.path(subject)
-        if not path.exists():
-            return None
         try:
             entry = json.loads(path.read_text(encoding="utf-8"))
-        except json.JSONDecodeError:
+        except (FileNotFoundError, UnicodeDecodeError, json.JSONDecodeError):
             return None
         return entry if isinstance(entry, dict) and entry.get("subject") == subject else None
 

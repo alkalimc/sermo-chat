@@ -97,8 +97,8 @@ PACK = Pack(
 ./forge build --no-samples            # 4. iterate quickly offline after editing parser rules
 ./forge build                         # 5. full offline build with samples/INDEX.md
 ./forge baseline accept               # 6. lock reviewed counts after reading samples/INDEX.md
-./forge persona --probe               # 7. (if roster exists) generate & inspect 5 sample personas
-./forge persona                       # 8. generate & gate all personas
+./forge persona --probe               # 7. optional paid sample, up to 5 people plus a managed assistant
+./forge persona                       # 8. optional paid run for all eligible subjects
 ```
 
 Return to the product root in a separate shell and test the resulting `.folio` with the CLI.
@@ -251,6 +251,12 @@ Use `{name}` in `user.title` and `{year}`, `{month}`, `{day}`, `{time}` in `cloc
 
 The builder rejects unsupported fields and template slots. The reader ignores unrecognized optional entries. Add a content field in the registry and update the [checked projections](development.md#generated-contracts). Use versioned extensions for unrelated data. A reader capability that is essential to interpret a file needs an explicit requirement.
 
+### Reviewing vocabulary
+
+Declare a `word_defaults` callback on the highest applicable Wiki rule node. Return a mapping from target keys to `WordDefault(source, render)` rules. Explicit declarations win. Defaults resolve against the final merged fields, starting with the most specific node. A conversion may return `None` to try an earlier rule. A cycle stops the build.
+
+Build and wording refresh write `reports/WORDING.md` beside the pack's other maintainer reports. Run `./forge report vocabulary -p <pack> --language en --check` to review the adapter offline without changing a folio. This checks all declared languages plus any requested ones. It shows field origins, overrides, dependencies and fallback paths. Missing translations and unconfirmed copies of the source fail the check. The report cannot assess translation accuracy. The provenance stays out of the distributed file.
+
 ### Fast wording refresh (`forge wording`)
 
 Editing `wording`, `holidays`, `publication` (`credits`), or `wiki.host_avatar_url` does **not** require `forge build` (which clears personas). Stamp them into an existing `.folio` in place:
@@ -379,6 +385,10 @@ A roster character becomes interactive once the `.folio` `prompts` table holds a
 `./forge persona` calls the `persona` role in `$SERMO_HOME/settings.toml` (never falling back to `chat`), checks each reply against three gates (**meta leak**, **schema/token budget & user placeholder**, and **prescriptive capability/ignorance claims**), and caches raw replies in `<home>/<pack>/persona/raw/`. A full `forge build` recreates the prompt table. A subsequent `./forge persona` can restore matching cached entries and may make paid calls for missing or changed entries. Use `./forge persona --stale` to review changes offline.
 
 To customize prompts, section labels, gate lexicons (`meta_terms`, `meta_patterns`, `prescriptive_patterns`, `user_name_patterns`), unit filters (`title_kinds`, `line_drops`), or per-character `Correction` overrides, define `GENERATOR = Generator(...)` in `packs/<name>/persona.py` (`sermo_forge.persona.Generator`; prompt placeholders: `{name}`, `{forms}`, `{material}`, `{prompt_tokens}`, `{prompt_chars}`, `{capability_chars}`, `{tone_min}`, `{tone_max}`, `{user_rule}`, `{user_placeholder}`).
+
+Set `synthesize_host=True` on a shared rule node to include one in-world assistant in full and probe runs. Use `--only host` to select it alone. Supply its identity, role, address, manner and greeting through source wording. Optionally select attributed passages with `HostSource`. A designed assistant without attributed speech uses only its role description. The shared generator supplies the assistant prompt and output schema. Static assistant layers and custom assistant prompts are incompatible with this mode.
+
+The assistant uses the same endpoint as the roster and a separate cache version. Only a validated pair replaces the public `in_world` and private `meta` slots. The greeting remains independent. The client supplies common behavior, limits the private layer to the assistant's own conversation and uses `host.manner` when the public layer is absent. Building, updating vocabulary and running reports never request personas.
 
 For quick local experiments without rebuilding a `.folio`, the runtime also loads `$SERMO_HOME/prompts/<subject>.yaml` (`system`, `tone`, `capability`), overriding the `.folio` slots locally.
 

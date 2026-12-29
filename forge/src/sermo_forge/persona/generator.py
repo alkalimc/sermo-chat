@@ -1,6 +1,7 @@
 """The generator: prompts, output schema, lexicons, and the version that names them.
 
-All of it is pack content. A pack supplies `GENERATOR` in a `persona` module next to its
+The pack supplies roster instructions and source selectors. The host owns the shared
+assistant instructions. A pack supplies `GENERATOR` in a `persona` module next to its
 `PACK` (`packs/<name>/persona.py`); without one, the neutral English default below is
 used. The default exists so the mechanism runs end to end on any pack; a real corpus
 wants a generator written in its own language, for its own fiction.
@@ -16,7 +17,7 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from ..pack import Pack, pack_component
@@ -112,6 +113,8 @@ class Generator:
     user_name_patterns: tuple[str, ...] = ()
     #: Hand-written corrections by subject.
     corrections: Mapping[str, Correction] = field(default_factory=dict)
+    #: Private synthesis input for the product's two-layer assistant contract.
+    assistant_brief: str = ""
 
     def corrected(self, subject: str, output: dict[str, Any]) -> dict[str, Any]:
         """`output` with the subject's correction laid over it."""
@@ -126,6 +129,8 @@ class Generator:
         return self.labels.get(kind) or DEFAULT_LABELS.get(kind, kind)
 
     def fields(self, host: bool) -> tuple[str, ...]:
+        if host and self.assistant_brief:
+            return HOST_FIELDS
         return PERSON_FIELDS + (HOST_FIELDS if host else ())
 
     def schema(self, host: bool) -> dict[str, Any]:
@@ -134,7 +139,8 @@ class Generator:
         generated = [key for key in self.fields(host)
                      if key != "capability_line" or not self.identity_fields]
         props: dict[str, Any] = {name: {"type": "string"} for name in generated}
-        props["tone_rules"] = {"type": "array", "items": {"type": "string"}}
+        if "tone_rules" in generated:
+            props["tone_rules"] = {"type": "array", "items": {"type": "string"}}
         return {"type": "object", "properties": props, "required": generated,
                 "additionalProperties": False}
 
@@ -142,11 +148,18 @@ class Generator:
         return fill(self.user_rule, {"user_placeholder": placeholder}) if placeholder else ""
 
     def version(self, *, model: str, reasoning: str | None, params: Persona,
-                placeholder: str = "") -> str:
+                placeholder: str = "", assistant: bool = False) -> str:
         """Digest of everything that changes what the model is asked. Gate lexicons are
         left out on purpose: a resumed run re-checks stored rows against the current
         lexicons, so tightening a gate costs no regeneration for rows that still pass."""
+        if self.assistant_brief and not assistant:
+            # A change to the assistant's brief never invalidates the entire roster.
+            return replace(self, host_system="", host_user="", host=None, assistant_brief="").version(
+                model=model, reasoning=reasoning, params=params, placeholder=placeholder)
         h = hashlib.sha256()
+        if self.assistant_brief:
+            h.update(self.assistant_brief.encode())
+            h.update(b"\x00")
         for part in (CODE_VERSION, self.system, self.user, self.host_system, self.host_user,
                      json.dumps(self.schema(True), sort_keys=True),
                      json.dumps(dict(self.labels), sort_keys=True, ensure_ascii=False),
@@ -269,11 +282,11 @@ DEFAULT = Generator(
 
 
 def load(pack: Pack) -> Generator:
-    """The pack's `persona.GENERATOR`, else the neutral default."""
+    """Bind the adapter to the configured assistant contract, including new adapters."""
+    from .assistant import bind
+
     mod = pack_component(pack, "persona")
-    if mod is None:
-        return DEFAULT
-    gen = getattr(mod, "GENERATOR", None)
+    gen = DEFAULT if mod is None else getattr(mod, "GENERATOR", None)
     if not isinstance(gen, Generator):
         raise TypeError(f"{mod.__name__} defines no module-level GENERATOR: Generator")
-    return gen
+    return bind(pack, gen)

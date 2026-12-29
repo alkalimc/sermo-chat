@@ -489,6 +489,41 @@ def test_placeholder_itself_passes():
 # --------------------------------------------------------------------------- #
 
 
+def test_designed_assistant_uses_the_same_run_and_keeps_last_good_layers(toy, paths, endpoints_file):
+    pack = replace(toy, synthesize_host=True,
+                   wording={"host.name": "Guide", "host.role": "Harbor archivist"})
+    gen = generator_mod.load(pack)
+    assert gen.host and not gen.host.names
+    assert gen.fields(True) == ("in_world", "meta")
+
+    def reply(body):
+        if "Harbor archivist" not in body["input"][1]["content"]:
+            return recorded("responses_ok.json")
+        assert set(body["text"]["format"]["schema"]["properties"]) == {"in_world", "meta"}
+        raw = recorded("responses_host.json")
+        msg = next(i for i in raw["output"] if i["type"] == "message")
+        msg["content"][0]["text"] = json.dumps({"in_world": "Archivist", "meta": "Quiet"})
+        return raw
+
+    endpoint = FakeEndpoint(reply)
+    report = run(pack, paths, endpoints_file, endpoint, gen=gen).report
+    assert report.outcomes[-1].subject == "host" and report.outcomes[-1].status == WRITTEN
+    assert report.outcomes[0].status == WRITTEN
+    before = rows(paths)
+    assert before["host", "in_world"] == ("Archivist", report.host_version)
+    assert before["host", "meta"] == ("Quiet", report.host_version)
+    assert report.host_version != report.version and ("host", "system") not in before
+    again = run(pack, paths, endpoints_file, FakeEndpoint(), only=["host"], gen=gen,
+                lookup=key_lookup(None))
+    assert again.report.outcomes[0].status == RESUMED
+    changed = replace(pack, wording={**pack.wording, "host.role": "New role"})
+    failed = run(changed, paths, endpoints_file, FakeEndpoint(recorded("responses_ok.json")),
+                 gen=generator_mod.load(changed), only=["host"]).report
+    assert failed.version == report.version and failed.host_version != report.host_version
+    assert failed.outcomes[0].status == FAILED and rows(paths) == before
+    assert RawCache(paths.pack_dir / "persona/raw").load("host", report.host_version)
+
+
 def test_run_writes_passing_people_and_reports_the_rest(toy, paths, endpoints_file):
     replies = {"Alice": "responses_ok.json", "Bob": "responses_prescriptive.json",
                "Carol": "responses_meta_leak.json", "Frank": "responses_ok.json",
@@ -620,9 +655,11 @@ def test_adopt_takes_earlier_replies_as_current_without_a_call(toy, paths, endpo
     hep = FakeEndpoint(recorded("responses_host.json"))
     host = run(toy, paths, endpoints_file, hep, only=["host"], gen=GEN)
     assert [o.status for o in host.report.outcomes] == [WRITTEN]
-    moved = run(toy, paths, endpoints_file, hep, only=["host"], gen=edited,
-                adopt=host.report.version)
-    assert [o.status for o in moved.report.outcomes] == [WRITTEN] and len(hep.requests) == 2
+    with pytest.raises(UsageError, match="Only roster"):
+        run(toy, paths, endpoints_file, hep, only=["host"], gen=edited, adopt=host.report.version)
+    moved = run(toy, paths, endpoints_file, hep, gen=edited, adopt=host.report.version,
+                lookup=key_lookup(None))
+    assert not moved.report.outcomes and len(hep.requests) == 1
 
 
 def test_a_failing_regeneration_removes_the_old_rows(toy, paths, endpoints_file):

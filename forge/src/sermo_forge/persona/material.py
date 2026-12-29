@@ -22,7 +22,7 @@ import re
 import sqlite3
 import unicodedata
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from .generator import Generator, HostSource
 from .params import Persona
@@ -113,7 +113,7 @@ class Material:
     @property
     def sent(self) -> set[str]:
         """Ids of the units whose text is in the material as sent."""
-        return ({i.unit for i in self.items} | {s.unit for s in self.story}
+        return ({i.unit for i in self.items if i.unit} | {s.unit for s in self.story}
                 | {e.unit for e in self.examples})
 
     def counts(self) -> dict[str, int]:
@@ -406,6 +406,15 @@ def for_host(db: sqlite3.Connection, src: HostSource, gen: Generator, p: Persona
     names = set(src.names)
     rules = _Rules(gen)
     display = src.names[0] if src.names else HOST
+    brief = None
+    if gen.assistant_brief:
+        display = json.loads(gen.assistant_brief)["host.name"]
+        size = count(gen.assistant_brief)
+        if size > p.material_tokens:
+            raise ValueError("Assistant brief exceeds persona.material_tokens")
+        brief = Item("card", display, "", gen.assistant_brief, size)
+        remaining = p.material_tokens - size
+        p = replace(p, material_tokens=remaining, story_tokens=min(p.story_tokens, remaining))
     story: list[Line] = []
     cands: list[Example] = []
     scenes: list[str] = []
@@ -431,9 +440,10 @@ def for_host(db: sqlite3.Connection, src: HostSource, gen: Generator, p: Persona
                                          count(words) if before else tokens, uid))
                     scenes.append(title or page)
     items: list[Item] = []
-    for uid, template, page, title, text, span_of in db.execute(
+    candidates = db.execute(
         "SELECT id, template, page, title, text, span_of FROM chunks ORDER BY ord"
-    ):
+    ) if src.titles else ()
+    for uid, template, page, title, text, span_of in candidates:
         if not title or not any(title == t or title.endswith(f" › {t}") for t in src.titles):
             continue
         kind = rules.kind(_kind(shapes.get(template, template), span_of), title)
@@ -445,5 +455,8 @@ def for_host(db: sqlite3.Connection, src: HostSource, gen: Generator, p: Persona
             items.append(Item(kind, page, title, body, count(title + body), uid))
     mat = Material(subject=HOST, display=display, forms=list(src.names), attributed=attributed)
     _budget(mat, items, story, p)
-    mat.examples = select_examples(cands, scenes, {display: 0}, p, rules.drops)
+    if brief:
+        mat.items.insert(0, brief)
+    else:
+        mat.examples = select_examples(cands, scenes, {display: 0}, p, rules.drops)
     return mat

@@ -120,9 +120,10 @@ const DEFAULTS: &[(&str, &str)] = &[
     ),
     (
         "harness.host.manner",
-        "You assist {user}. Choose how to respond to what is happening. The people involved \
-         decide what to do with a suggestion. When records disagree you can point out the \
-         difference and leave the cause open until you learn more.",
+        "You assist {user}. Respond to the need at hand. Verify facts in the records, \
+         explain why a contact fits and clarify any missing details for a reminder. \
+         Report an action as complete only once a tool confirms it. Offer choices without \
+         pressure. When records disagree, describe the difference and leave the cause open.",
     ),
     (
         "harness.guide.intro",

@@ -34,6 +34,7 @@ def write(rep: Report, root: Path, *, probe: bool) -> list[Path]:
     root.mkdir(parents=True, exist_ok=True)
     data = {
         "generator_version": rep.version,
+        "assistant_version": rep.host_version,
         "counter": rep.counter,
         "user_placeholder": rep.placeholder,
         "probe": probe,
@@ -59,6 +60,7 @@ def _markdown(rep: Report, probe: bool) -> str:
         f"# forge persona{' --probe' if probe else ''}",
         "",
         f"- generator version: `{rep.version}`",
+        *([f"- assistant version: `{rep.host_version}`"] if rep.host_version else []),
         f"- token counter: {rep.counter}",
         f"- user-name placeholder: {('`' + rep.placeholder + '`') if rep.placeholder else 'none'}",
         f"- `persona.meta_leak`: {rep.meta_leak}",

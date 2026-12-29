@@ -78,6 +78,7 @@ class Report:
     outcomes: list[Outcome] = field(default_factory=list)
     #: Roster persons with no rows after the run, whatever the reason.
     missing: list[str] = field(default_factory=list)
+    host_version: str | None = None
 
     @property
     def skipped(self) -> list[Outcome]:
@@ -190,6 +191,10 @@ class Context:
     #: Subjects whose model call may be in flight at once.
     jobs: int = 1
     _client: Client | None = None
+    host_version: str | None = None
+
+    def version_for(self, subject: str) -> str:
+        return self.host_version if subject == HOST and self.host_version else self.version
 
     def client(self) -> Client:
         if self._client is None:
@@ -259,11 +264,12 @@ def prepare(ctx: Context, subject: str, lex: gates.Lexicons,
                            count=ctx.count)
 
     if not ctx.force:
+        version = ctx.version_for(subject)
         stored = store.read(ctx.db, subject, fields)
-        if stored is not None and stored[0] == ctx.version:
+        if stored is not None and stored[0] == version:
             lines = store.read_lines(ctx.db, subject)
             original = dict(stored[1])
-            if ctx.gen.identity_fields:
+            if ctx.gen.identity_fields and "capability_line" in fields:
                 stored[1]["capability_line"] = identity_line(ctx, subject)
             verdict = judge(ctx.gen.corrected(subject, stored[1]))
             if verdict.passed:
@@ -275,11 +281,12 @@ def prepare(ctx: Context, subject: str, lex: gates.Lexicons,
                 # A correction the rows do not carry yet: written like a restore.
                 out.status = RESTORED
                 return _settle(ctx, out, judge, fields)
-        cached = ctx.cache.load(subject, ctx.version)
+        cached = ctx.cache.load(subject, version)
         if cached is not None:
             return _settle(ctx, Outcome(subject, RESTORED, output=cached,
                                         raw_path=ctx.cache.path(subject),
-                                        lines=ctx.cache.lines(subject, ctx.version)),
+                                        lines=[] if host and ctx.gen.assistant_brief
+                                        else ctx.cache.lines(subject, version)),
                            judge, fields)
 
     mat = _material(ctx, subject)
@@ -309,7 +316,10 @@ def conclude(ctx: Context, p: Pending, result: Reply | CallError) -> Outcome:
     out.output, out.attempts = result.output, result.attempts
     out.usage = result.usage + result.wasted
     assert out.material is not None
-    out.raw_path = ctx.cache.save(out.subject, ctx.version, result.output, result.raw,
+    if p.host and ctx.gen.assistant_brief and not p.judge(result.output).passed:
+        # A failed replacement must not displace the last approved cache.
+        return _settle(ctx, out, p.judge, p.fields)
+    out.raw_path = ctx.cache.save(out.subject, ctx.version_for(out.subject), result.output, result.raw,
                                   out.usage.as_dict(), stale.source_of(out.material),
                                   out.lines)
     return _settle(ctx, out, p.judge, p.fields)
@@ -335,15 +345,16 @@ def identity_line(ctx: Context, subject: str) -> str:
 def _settle(ctx: Context, out: Outcome, judge: Callable[[dict], gates.Verdict],
             fields: tuple[str, ...]) -> Outcome:
     assert out.output is not None
-    if ctx.gen.identity_fields:
+    if ctx.gen.identity_fields and "capability_line" in fields:
         out.output = {**out.output, "capability_line": identity_line(ctx, out.subject)}
     out.output = ctx.gen.corrected(out.subject, out.output)
     out.lines = ctx.gen.corrected_lines(out.subject, out.lines)
     out.verdict = judge(out.output)
     if out.verdict.passed:
-        store.write(ctx.db, out.subject, out.output, fields, ctx.version, out.lines)
+        store.write(ctx.db, out.subject, out.output, fields, ctx.version_for(out.subject), out.lines)
     else:
-        store.remove(ctx.db, out.subject, fields)
+        if out.subject != HOST or not ctx.gen.assistant_brief:
+            store.remove(ctx.db, out.subject, fields)
         out.status, out.reasons = FAILED, out.verdict.reasons()
     return out
 
@@ -379,7 +390,8 @@ def _pooled(ctx: Context, subjects: list[str], lex: gates.Lexicons, skip: dict[s
 
 
 def run(ctx: Context, subjects: list[str], counter_name: str) -> Report:
-    rep = Report(version=ctx.version, counter=counter_name, placeholder=ctx.placeholder)
+    rep = Report(version=ctx.version, counter=counter_name, placeholder=ctx.placeholder,
+                 host_version=ctx.host_version)
     lex = gates.Lexicons(ctx.gen, ctx.placeholder)
     skip = ineligible(ctx.db, ctx.params)
     done = 0

@@ -76,6 +76,8 @@ def execute(
 ) -> Result:
     if jobs is not None and jobs < 1:
         raise UsageError("--jobs must be at least 1")
+    if adopt is not None and (not adopt.strip() or force or regenerate or stale):
+        raise UsageError("--adopt requires a version and cannot be combined with --force or --stale")
     if regenerate and not stale:
         raise UsageError("--regenerate goes with --stale", "use --force to redo a subject")
     if not paths.folio.exists():
@@ -97,6 +99,8 @@ def execute(
         # A request-billed proxy pays per call, not per token: overlap a few calls.
         jobs = REQUEST_JOBS if per_request else 1
     gen = generator or generator_mod.load(pack)
+    if pack.synthesize_host and not gen.assistant_brief:
+        raise UsageError("This pack requires the shared assistant generator")
     # Use one existing file for identity, material, placeholder and prompt writes.
     # No write transaction is held while selecting a model or waiting for a reply.
     preview = stale and not regenerate
@@ -108,8 +112,10 @@ def execute(
         except (ValueError, sqlite3.Error) as exc:
             raise UsageError(str(exc), "run forge build") from exc
         placeholder = raw if isinstance(raw, str) else ""
-        version = gen.version(model=role.model, reasoning=role.reasoning, params=params,
-                              placeholder=placeholder)
+        version_args = dict(model=role.model, reasoning=role.reasoning, params=params,
+                            placeholder=placeholder)
+        version = gen.version(**version_args)
+        host_version = gen.version(assistant=True, **version_args) if gen.assistant_brief else None
         if counter is not None:
             count, counter_name = counter, "injected"
         else:
@@ -118,6 +124,8 @@ def execute(
         def connect() -> Client:
             # The keychain is read only when a call is actually needed: a run that resumes
             # every subject needs no key.
+            if adopt is not None:
+                raise UsageError("Adoption is offline. No valid stored reply is available.")
             try:
                 target = persona_target(endpoints, lookup)
             except EndpointsError as exc:
@@ -136,20 +144,23 @@ def execute(
             skip = ineligible(db, params)
             found = stale_mod.check(
                 db, RawCache(root / "raw"), version, [s for s in subjects if s not in skip],
-                stale_mod.current_material(db, gen, pack.chunking.sep("label")))
+                stale_mod.current_material(db, gen, pack.chunking.sep("label")),
+                host_version=host_version)
             listed = [stale_mod.write(found, root)]
             if not regenerate:
                 return Result(report=Report(version=version, counter=counter_name),
                               written=listed, stale=found)
             subjects, force = found.to_regenerate, True
         if adopt:
-            moved = _adopt(db, RawCache(root / "raw"), subjects, adopt, version)
+            if subjects == [HOST]:
+                raise UsageError("Only roster replies can be adopted")
+            subjects = _adopt(db, RawCache(root / "raw"), subjects, adopt, version)
             if progress:
-                progress(f"adopted {moved} replies of {adopt} as {version}")
+                progress(f"adopted {len(subjects)} replies of {adopt} as {version}")
         ctx = Context(db=db, gen=gen, params=params, version=version, count=count,
                       sep=pack.chunking.sep("label"), cache=RawCache(root / "raw"),
                       connect=connect, placeholder=placeholder, force=force,
-                      progress=progress, jobs=jobs)
+                      progress=progress, jobs=jobs, host_version=host_version)
         rep = run(ctx, subjects, counter_name)
         written = listed + report_mod.write(rep, root, probe=probe)
         if probe:
@@ -164,17 +175,18 @@ def execute(
 
 
 def _adopt(db: sqlite3.Connection, cache: RawCache, subjects: list[str], old: str,
-           new: str) -> int:
-    """Take replies written under generator version `old` as current, without a call.
-    For when a change to the generator is known not to touch them (the host's text moves
-    every person's version). The host is never adopted: its own text is what changed."""
-    moved = 0
+           new: str) -> list[str]:
+    """Reuse selected roster replies after a compatible version change, entirely offline.
+    The assistant has its own inputs and cannot be adopted from a roster version.
+    """
+    moved = []
     for subject in subjects:
         if subject == HOST:
             continue
         stored = store_restamp(db, subject, old, new)
         cached = cache.restamp(subject, old, new)
-        moved += bool(stored or cached)
+        if stored or cached:
+            moved.append(subject)
     return moved
 
 
@@ -188,7 +200,7 @@ def _subjects(db: sqlite3.Connection, gen: generator_mod.Generator, params: Pers
             if subject is None:
                 raise UsageError(f"no person named {name!r}",
                                  "use a person id, a display name, an alias, or `host`")
-            if subject == HOST and not gen.host_system:
+            if subject == HOST and not (gen.host_system and gen.host):
                 raise UsageError("the pack's generator does not generate the host")
             if subject in skip:
                 raise UsageError(f"{subject} gets no persona: {skip[subject]}",
@@ -198,5 +210,5 @@ def _subjects(db: sqlite3.Connection, gen: generator_mod.Generator, params: Pers
                 picked.append(subject)
         return picked
     if probe:
-        return probe_set(db, params)
+        return probe_set(db, params) + ([HOST] if gen.assistant_brief else [])
     return roster(db) + ([HOST] if gen.host_system and gen.host is not None else [])

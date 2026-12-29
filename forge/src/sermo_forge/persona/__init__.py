@@ -1,10 +1,10 @@
-"""`forge persona`: offline persona synthesis, gated, into the folio's `prompts` table.
+"""Generate personas at maintenance time for the folio's `prompts` table.
 
-The maintainer runs this once per generator version; the application only assembles what
-it writes and never generates a persona itself. One call per person:
+The application assembles saved personas and never generates them. Each eligible
+roster member and the optional in-world assistant follow the same pipeline.
 
     material (every form, each item tagged with its form page)
-      -> generator prompt (the pack's; a neutral default otherwise)
+      -> roster prompt or the shared assistant prompt
       -> the `persona` endpoint role, structured output
       -> gates: meta-layer leak, structure and budget, prescriptive phrasing
       -> `prompts` rows, only for a person who passes every gate

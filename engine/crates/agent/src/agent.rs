@@ -170,7 +170,7 @@ impl Agent {
             return Err(crate::error::Error::Invalid("save_pack".into()));
         }
         let conversation = folio.conversation()?;
-        let wording = Wording::new(&conversation.wording);
+        let wording = Wording::for_session(&conversation.wording, parts.personas.layers());
         let descriptions = wording.descriptions();
         let corpus = Corpus {
             host_name: wording.get("host.name").to_owned(),

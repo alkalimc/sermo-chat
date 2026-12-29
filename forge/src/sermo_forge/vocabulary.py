@@ -16,7 +16,7 @@ _REQUIRED = {"user.title": {"name"}, "clock.in_world": {"year", "month", "day", 
 _OPTIONAL = {"host.greeting": {"user", "host"}, "host.manner": {"user", "host"}}
 
 
-def _tag(value):
+def language_tag(value):
     if isinstance(value, str) and _TAG.fullmatch(tag := value.lower().replace("_", "-")):
         return tag
     raise ValueError("Invalid language tag")
@@ -29,12 +29,12 @@ def validate_wording(words):
         field = key
         if key.startswith("i18n."):
             _, tag, field = key.split(".", 2)
-            if tag != _tag(tag) or field not in _TRANSLATABLE:
+            if tag != language_tag(tag) or field not in _TRANSLATABLE:
                 raise ValueError(f"Unsupported localized field: {key}")
         if field not in _FIELDS:
             raise ValueError(f"Unsupported corpus wording: {key}")
         if field == "locale":
-            _tag(value)
+            language_tag(value)
         variables = set(re.findall(r"\{(\w+)\}", value))
         required = _REQUIRED.get(field, set())
         if (not required <= variables <= required | _OPTIONAL.get(field, set())
@@ -47,7 +47,7 @@ def vocabulary(words: Mapping[str, str], translations: Mapping[str, Mapping[str,
     combined = dict(words)
     for tag, terms in (translations or {}).items():
         for field, value in terms.items():
-            key = f"i18n.{_tag(tag)}.{field}"
+            key = f"i18n.{language_tag(tag)}.{field}"
             if key in combined:
                 raise ValueError(f"Duplicate localized field: {key}")
             combined[key] = value
