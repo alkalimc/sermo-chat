@@ -27,7 +27,7 @@ from .material import HOST, estimate_tokens
 from .params import Persona
 from .run import Context, Report, ineligible, probe_set, resolve_subject, roster, run
 from .store import RawCache
-from .store import restamp as store_restamp
+from .store import read as read_stored
 
 
 class UsageError(Exception):
@@ -73,6 +73,7 @@ def execute(
     progress: Callable[[str], None] | None = None,
     jobs: int | None = None,
     adopt: str | None = None,
+    retain_inputs: bool = True,
 ) -> Result:
     if jobs is not None and jobs < 1:
         raise UsageError("--jobs must be at least 1")
@@ -92,9 +93,12 @@ def execute(
                          'add under [roles]: persona = { profile = "<name>", '
                          'model = "<id>", reasoning = "high" }')
     shared = paths.home / "settings.toml"
-    params = Persona.load(params_path or (shared if shared.exists() else paths.home / "params.toml"))
+    profile = endpoints.profile(role.profile)
+    assert profile is not None  # checked when parsing
+    model = next((m for m in profile.models if m.id == role.model), None)
     per_request = endpoints.per_request(role)
-    params = params.billed(per_request)
+    params = Persona.load(params_path or (shared if shared.exists() else paths.home / "params.toml"),
+                          per_request=per_request, context_window=model.context_window if model else None)
     if jobs is None:
         # A request-billed proxy pays per call, not per token: overlap a few calls.
         jobs = REQUEST_JOBS if per_request else 1
@@ -133,8 +137,6 @@ def execute(
             return Client(target, retries=params.retries, transport=transport,
                           rate_limit_wait_s=params.rate_limit_wait_s, on_limit=progress)
 
-        profile = endpoints.profile(role.profile)
-        assert profile is not None  # checked when parsing
         root = paths.pack_dir / "persona"
         subjects = _subjects(db, gen, params, probe=probe, only=only)
         found: stale_mod.Result | None = None
@@ -154,13 +156,12 @@ def execute(
         if adopt:
             if subjects == [HOST]:
                 raise UsageError("Only roster replies can be adopted")
-            subjects = _adopt(db, RawCache(root / "raw"), subjects, adopt, version)
-            if progress:
-                progress(f"adopted {len(subjects)} replies of {adopt} as {version}")
+            subjects = _adoptable(db, RawCache(root / "raw"), subjects, adopt, gen.fields(False))
         ctx = Context(db=db, gen=gen, params=params, version=version, count=count,
                       sep=pack.chunking.sep("label"), cache=RawCache(root / "raw"),
                       connect=connect, placeholder=placeholder, force=force,
-                      progress=progress, jobs=jobs, host_version=host_version)
+                      progress=progress, jobs=jobs, host_version=host_version,
+                      retain_inputs=probe or retain_inputs, adopt=adopt)
         rep = run(ctx, subjects, counter_name)
         written = listed + report_mod.write(rep, root, probe=probe)
         if probe:
@@ -174,20 +175,17 @@ def execute(
     return Result(report=rep, written=written, stale=found)
 
 
-def _adopt(db: sqlite3.Connection, cache: RawCache, subjects: list[str], old: str,
-           new: str) -> list[str]:
-    """Reuse selected roster replies after a compatible version change, entirely offline.
-    The assistant has its own inputs and cannot be adopted from a roster version.
-    """
-    moved = []
+def _adoptable(db: sqlite3.Connection, cache: RawCache, subjects: list[str], old: str,
+               fields: tuple[str, ...]) -> list[str]:
+    """Select old replies without changing them. Settlement validates before updating."""
+    selected = []
     for subject in subjects:
         if subject == HOST:
             continue
-        stored = store_restamp(db, subject, old, new)
-        cached = cache.restamp(subject, old, new)
-        if stored or cached:
-            moved.append(subject)
-    return moved
+        stored = read_stored(db, subject, fields)
+        if (stored and stored[0] == old) or (not stored and cache.load(subject, old) is not None):
+            selected.append(subject)
+    return selected
 
 
 def _subjects(db: sqlite3.Connection, gen: generator_mod.Generator, params: Persona, *,

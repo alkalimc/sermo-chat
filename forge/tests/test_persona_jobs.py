@@ -233,12 +233,15 @@ def main_only(idents: set[int]) -> bool:
 
 
 def test_a_pooled_resume_makes_no_call(toy, paths, endpoints_file):  # noqa: F811
-    run(toy, paths, endpoints_file, FakeEndpoint(OK), jobs=2)
+    first = run(toy, paths, endpoints_file, FakeEndpoint(OK), jobs=2)
+    successful = [o.subject for o in first.report.outcomes if o.status == "written"]
     ep = FakeEndpoint(OK)
-    again = run(toy, paths, endpoints_file, ep, jobs=2, lookup=key_lookup(None))
-    assert not ep.requests
-    assert {o.status for o in again.report.outcomes} <= {"resumed", "skipped", "no material",
-                                                          "failed"}
+    again = run(toy, paths, endpoints_file, ep, jobs=2, only=successful, lookup=key_lookup(None))
+    assert not ep.requests and {o.status for o in again.report.outcomes} == {"resumed"}
+    # A rejected first draft never poisons the retry cache.
+    retry = FakeEndpoint(recorded("responses_host.json"))
+    fixed = run(toy, paths, endpoints_file, retry, only=["host"], jobs=2)
+    assert len(retry.requests) == 1 and fixed.report.outcomes[0].status == "written"
 
 
 def test_a_429_in_the_pool_is_retried(toy, paths, endpoints_file, monkeypatch):  # noqa: F811

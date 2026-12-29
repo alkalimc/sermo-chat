@@ -321,7 +321,11 @@ def test_material_budget_drops_and_counts(paths):
     db = open_db(paths)
     tight = Persona(material_tokens=30, story_tokens=8)
     mat = for_person(db, "Alice", GEN, tight, estimate_tokens, ": ")
-    assert mat.tokens <= 30
+    assert mat.tokens == estimate_tokens(mat.render(GEN, ": ")) <= 30
+    assert tight.for_speech(1).tone_rules == (1, 1)
+    assert tight.for_speech(4) is tight
+    literal = "{user_placeholder} / {prompt_chars}"
+    assert generator_mod.fill("{material}", {"material": literal, "prompt_chars": 10}) == literal
     assert mat.dropped and mat.story_found == 3 and len(mat.story) < 3
 
 
@@ -339,9 +343,18 @@ def test_budget_fills_identity_and_voice_before_dossier_and_keeps_what_fits(path
 
 def test_story_budget_is_reserved_before_the_items(paths):
     db = open_db(paths)
-    p = Persona(material_tokens=60, story_tokens=15)
+    p = Persona(material_tokens=60, story_tokens=27)
     mat = for_person(db, "Alice", GEN, p, estimate_tokens, ": ")
-    assert mat.story and sum(s.tokens for s in mat.story) <= 15 and mat.tokens <= 60
+    assert mat.story and sum(s.tokens for s in mat.story) <= 27 and mat.tokens <= 60
+    from sermo_forge.persona.evidence import Line, Material
+    from sermo_forge.persona.sampling import budget
+
+    candidates = [Line("A", title, "x", 1) for title in ("Short", "long" * 100)]
+    for cap in (1, 70):
+        mat = Material("A", "A", ["A"])
+        budget(mat, [], candidates, Persona(material_tokens=500, story_tokens=cap), GEN, len, ": ")
+        assert len(mat.render(GEN, ": ")) <= cap
+        assert mat.story == (candidates[:1] if cap > 1 else [])
 
 
 def test_thin_people_send_everything_under_the_default_budget(paths):
@@ -492,17 +505,18 @@ def test_placeholder_itself_passes():
 def test_designed_assistant_uses_the_same_run_and_keeps_last_good_layers(toy, paths, endpoints_file):
     pack = replace(toy, synthesize_host=True,
                    wording={"host.name": "Guide", "host.role": "Harbor archivist"})
-    gen = generator_mod.load(pack)
+    gen = replace(generator_mod.load(pack), identity_fields=("home",))
     assert gen.host and not gen.host.names
     assert gen.fields(True) == ("in_world", "meta")
 
     def reply(body):
-        if "Harbor archivist" not in body["input"][1]["content"]:
-            return recorded("responses_ok.json")
-        assert set(body["text"]["format"]["schema"]["properties"]) == {"in_world", "meta"}
+        output = ({"in_world": "Attentive", "meta": "Precise"}
+                  if "Harbor archivist" in body["input"][1]["content"] else
+                  {"system_prompt": "You speak plainly.", "tone_rules": ["a", "b", "c"]})
+        assert set(body["text"]["format"]["schema"]["properties"]) == set(output)
         raw = recorded("responses_host.json")
         msg = next(i for i in raw["output"] if i["type"] == "message")
-        msg["content"][0]["text"] = json.dumps({"in_world": "Archivist", "meta": "Quiet"})
+        msg["content"][0]["text"] = json.dumps(output)
         return raw
 
     endpoint = FakeEndpoint(reply)
@@ -510,15 +524,29 @@ def test_designed_assistant_uses_the_same_run_and_keeps_last_good_layers(toy, pa
     assert report.outcomes[-1].subject == "host" and report.outcomes[-1].status == WRITTEN
     assert report.outcomes[0].status == WRITTEN
     before = rows(paths)
-    assert before["host", "in_world"] == ("Archivist", report.host_version)
-    assert before["host", "meta"] == ("Quiet", report.host_version)
+    assert before["host", "in_world"] == ("Attentive", report.host_version)
+    assert before["host", "meta"] == ("Precise", report.host_version)
     assert report.host_version != report.version and ("host", "system") not in before
     again = run(pack, paths, endpoints_file, FakeEndpoint(), only=["host"], gen=gen,
                 lookup=key_lookup(None))
     assert again.report.outcomes[0].status == RESUMED
+    # Changes to roster instructions leave the assistant reusable and vice versa.
+    edited = replace(gen, system=gen.system + " Alternate phrasing.")
+    same = run(pack, paths, endpoints_file, FakeEndpoint(), only=["host"], gen=edited,
+               lookup=key_lookup(None)).report
+    assert same.version != report.version and same.host_version == report.host_version
+    assert before["Alice", "capability"][0] and before["Alice", "lines"][0]
+    cache = RawCache(paths.pack_dir / "persona/raw")
+    assert set(cache.load("Alice", report.version)) == {"system_prompt", "tone_rules"}
+    with open_db(paths) as db:
+        db.execute("UPDATE prompts SET body='Wrong' WHERE subject='Alice' AND slot IN ('capability','lines')")
+        db.execute("UPDATE prompts SET body='' WHERE subject='Alice' AND slot='system'")
+    local = run(pack, paths, endpoints_file, FakeEndpoint(), only=["Alice"], gen=gen,
+                lookup=key_lookup(None)).report
+    assert local.outcomes[0].status == RESTORED and rows(paths) == before
     changed = replace(pack, wording={**pack.wording, "host.role": "New role"})
     failed = run(changed, paths, endpoints_file, FakeEndpoint(recorded("responses_ok.json")),
-                 gen=generator_mod.load(changed), only=["host"]).report
+                 gen=replace(generator_mod.load(changed), identity_fields=("home",)), only=["host"]).report
     assert failed.version == report.version and failed.host_version != report.host_version
     assert failed.outcomes[0].status == FAILED and rows(paths) == before
     assert RawCache(paths.pack_dir / "persona/raw").load("host", report.host_version)
@@ -565,7 +593,7 @@ def test_run_writes_passing_people_and_reports_the_rest(toy, paths, endpoints_fi
     erin = next(s for s in report["subjects"] if s["subject"] == "Erin")
     assert erin["status"] == SKIPPED and "min_own_units" in erin["reasons"][0]
     md = (paths.pack_dir / "persona" / "REPORT.md").read_text()
-    assert "| Erin | skipped |" in md and "skipped, no words of their own: 2" in md
+    assert "| Erin | skipped |" in md and "skipped for insufficient evidence: 2" in md
     assert KEY not in json.dumps(report)
 
 
@@ -622,11 +650,12 @@ def test_a_correction_wins_over_the_cached_reply_without_a_call(toy, paths, endp
     third = run(toy, paths, endpoints_file, ep, only=["Alice"], gen=gen, lookup=key_lookup(None))
     assert [o.status for o in third.report.outcomes] == [RESUMED]
 
-    # A correction that fails the gates removes the rows like any reply that fails them.
+    # A failed correction must leave the last approved revision available.
+    before = rows(paths)
     bad = replace(GEN, corrections={"Alice": Correction(
         reason="x", fields={"system_prompt": ""})})
-    run(toy, paths, endpoints_file, ep, only=["Alice"], gen=bad, lookup=key_lookup(None))
-    assert not any(sub == "Alice" for sub, _slot in rows(paths))
+    result = run(toy, paths, endpoints_file, ep, only=["Alice"], gen=bad, lookup=key_lookup(None))
+    assert result.report.outcomes[0].status == FAILED and rows(paths) == before
 
 
 def test_a_new_generator_version_regenerates(toy, paths, endpoints_file):
@@ -643,6 +672,12 @@ def test_adopt_takes_earlier_replies_as_current_without_a_call(toy, paths, endpo
     first = run(toy, paths, endpoints_file, ep, only=["Alice"]).report.version
     # A change to the host's text moves every version; without --adopt that is a new call.
     edited = replace(GEN, host_system=GEN.host_system + "\n")
+    bad = replace(edited, corrections={"Alice": Correction(reason="invalid", fields={"system_prompt": ""})})
+    rejected = run(toy, paths, endpoints_file, ep, only=["Alice"], gen=bad, adopt=first,
+                   lookup=key_lookup(None))
+    assert rejected.report.outcomes[0].status == FAILED
+    assert rows(paths)["Alice", "system"][1] == first
+    assert RawCache(paths.pack_dir / "persona/raw").entry("Alice")["generator_version"] == first
     adopted = run(toy, paths, endpoints_file, ep, only=["Alice"], gen=edited, adopt=first,
                   lookup=key_lookup(None))
     assert [o.status for o in adopted.report.outcomes] == [RESUMED]
@@ -662,11 +697,15 @@ def test_adopt_takes_earlier_replies_as_current_without_a_call(toy, paths, endpo
     assert not moved.report.outcomes and len(hep.requests) == 1
 
 
-def test_a_failing_regeneration_removes_the_old_rows(toy, paths, endpoints_file):
+def test_failing_regeneration_preserves_approved_rows_and_cache(toy, paths, endpoints_file):
     run(toy, paths, endpoints_file, FakeEndpoint(recorded("responses_ok.json")), only=["Alice"])
-    run(toy, paths, endpoints_file, FakeEndpoint(recorded("responses_prescriptive.json")),
-        only=["Alice"], force=True)
-    assert not any(s == "Alice" for s, _sl in rows(paths))
+    before = rows(paths)
+    cache = RawCache(paths.pack_dir / "persona/raw")
+    original = cache.entry("Alice")
+    failed = run(toy, paths, endpoints_file, FakeEndpoint(recorded("responses_prescriptive.json")),
+                 only=["Alice"], force=True)
+    assert failed.report.outcomes[0].status == FAILED
+    assert rows(paths) == before and cache.entry("Alice") == original
 
 
 def test_call_errors_leave_rows_alone_and_exit_nonzero(toy, paths, endpoints_file):
@@ -736,6 +775,10 @@ def test_request_billing_selects_the_larger_budgets():
     p = Persona().billed(e.per_request(role))
     assert (p.material_tokens, p.story_tokens) == (10000, 5000)
     assert Persona().billed(False) == Persona()
+    for billed in (False, True):
+        roomy = Persona.load(None, context_window=90000, per_request=billed)
+        assert roomy.material_tokens == roomy.story_tokens == 72000
+        assert Persona.load(None, context_window=32000, per_request=billed) == Persona().billed(billed)
     token = Endpoints.from_toml(ENDPOINTS.format(wire="chat"))
     assert not token.per_request(token.roles.persona)
     with pytest.raises(EndpointsError):
@@ -906,6 +949,9 @@ def test_a_changed_unit_that_was_never_sent_does_not_count(paths, tmp_path):
     material_of = stale_mod.current_material(db, GEN, ": ")
     res = stale_mod.check(db, cache, "v1", ["Alice"], material_of)
     assert res.current == 1 and not res.stale  # "profile:0abc" is not in the folio, unsent
+    # The chunk survives, but it is no longer evidence for this speaker.
+    db.execute("DELETE FROM unit_persons WHERE person_id='Alice' AND chunk_id='voice:0004'")
+    assert stale_mod.check(db, cache, "v1", ["Alice"], material_of).stale[0].changed == 1
 
 
 def test_never_generated_no_record_and_older_versions_are_told_apart(paths, tmp_path):
@@ -1042,6 +1088,7 @@ def test_material_picks_examples_from_the_folio_and_counts_their_units_as_sent(p
     lean = for_person(db, "Alice", GEN, Persona(material_tokens=1, story_tokens=0),
                       estimate_tokens, ": ")
     assert {e.unit for e in lean.examples} <= lean.sent  # even when the budget cut them
+    assert not stale_mod.source_of(lean)["sent"]
 
 
 def test_lines_are_stored_with_the_rows_and_restored_from_the_cache(toy, paths, endpoints_file):

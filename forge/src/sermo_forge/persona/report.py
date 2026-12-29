@@ -68,8 +68,8 @@ def _markdown(rep: Report, probe: bool) -> str:
         "- subjects: " + " · ".join(f"{k} {v}" for k, v in sorted(rep.by_status().items())),
         f"- usage: input {u.input:,} (cached {u.cached:,}) · output {u.output:,} "
         f"(reasoning {u.reasoning:,})",
-        f"- roster persons without a persona: {len(rep.missing)} (skipped, no words of "
-        f"their own: {len(rep.skipped)})",
+        f"- roster persons without a persona: {len(rep.missing)} (skipped for "
+        f"insufficient evidence: {len(rep.skipped)})",
         "",
     ]
     failed = [o for o in rep.outcomes if o.reasons]
@@ -109,6 +109,7 @@ def _summary(mat: Material) -> list[str]:
     shown = " · ".join(f"{k} {counts[k]}" for k in (*KINDS, "story") if k in counts)
     lines = [f"- forms: {' / '.join(mat.forms)}",
              f"- material sent: {mat.tokens:,} tokens — {shown or 'nothing'}",
+             f"- distinct speech samples: {mat.speech_count}",
              f"- story lines: {len(mat.story):,} sampled of {mat.story_found:,}"]
     if mat.dropped:
         lines.append("- left out for budget: "

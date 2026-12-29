@@ -5,8 +5,7 @@ and the ids of every unit that could have been (before the budget). Unit ids are
 hashes, so after a sync and rebuild the two sets can be compared with the new folio
 without a network call:
 
-* stale: a unit whose text was sent is gone from the folio (its text changed, or the
-  unit was removed or re-cut). The persona was written from words that no longer exist.
+* stale: a unit used for this subject disappeared or lost its attribution.
 * new material only: every sent unit is still there, but units now attributed to the
   person were not before. Weaker, since the budget may never have picked them up, so it
   is listed apart.
@@ -26,7 +25,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .generator import Generator
-from .material import HOST, Material, for_host, for_person
+from .material import HOST, Material, Source
 from .params import Persona
 from .store import RawCache
 
@@ -35,19 +34,14 @@ _ALL = Persona(material_tokens=10**9, story_tokens=10**9)
 
 
 def source_of(mat: Material) -> dict[str, list[str]]:
-    return {"sent": sorted(mat.sent), "attributed": sorted(mat.attributed)}
+    return {"sent": sorted(mat.prompt_units), "attributed": sorted(mat.attributed)}
 
 
 def current_material(db: sqlite3.Connection, gen: Generator, sep: str
                      ) -> Callable[[str], Material]:
     """Material of a subject from the folio as it is now, unbudgeted. Token counts are
     not needed here, so none are taken."""
-    def of(subject: str) -> Material:
-        if subject == HOST:
-            assert gen.host is not None
-            return for_host(db, gen.host, gen, _ALL, lambda _t: 0, sep)
-        return for_person(db, subject, gen, _ALL, lambda _t: 0, sep)
-    return of
+    return Source(db, gen, _ALL, lambda _t: 0, sep, attribution_only=True).read
 
 
 @dataclass(frozen=True)
@@ -77,7 +71,6 @@ class Result:
 
 def check(db: sqlite3.Connection, cache: RawCache, version: str, subjects: Iterable[str],
           material_of: Callable[[str], Material], *, host_version: str | None = None) -> Result:
-    ids = {r[0] for r in db.execute("SELECT id FROM chunks")}
     res = Result(version=version)
     for subject in subjects:
         entry = cache.entry(subject)
@@ -97,8 +90,8 @@ def check(db: sqlite3.Connection, cache: RawCache, version: str, subjects: Itera
             res.no_record.append(subject)
             continue
         sent, before = set(source["sent"]), set(source["attributed"])
-        row = Row(subject, len(sent), len(sent - ids),
-                  len(material_of(subject).attributed - before))
+        current = material_of(subject).attributed
+        row = Row(subject, len(sent), len(sent - current), len(current - before))
         if row.changed:
             res.stale.append(row)
         elif row.new:
@@ -125,7 +118,7 @@ def markdown(res: Result) -> str:
         f"- written by an older generator version (a normal run regenerates them): "
         f"{res.older_version}", "",
         "## Stale", "",
-        "A unit whose text was sent to the generator is no longer in the folio. "
+        "A source unit disappeared or is no longer attributed to this speaker. "
         "`forge persona --stale --regenerate` calls the endpoint again for these.", "",
     ]
     out += _table(res.stale) if res.stale else ["None."]

@@ -16,8 +16,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from collections.abc import Mapping
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from typing import Any
 
 from ..pack import Pack, pack_component
@@ -25,11 +26,11 @@ from .params import Persona
 
 #: Bump when the framework changes how prompts are assembled, which material is selected,
 #: or how outputs are read: none of that is in the pack text the digest also covers.
-CODE_VERSION = "3"
+CODE_VERSION = "4"
 
-#: Output fields every subject returns, in order.
+#: Stored roster fields, including the optionally code-derived identity.
 PERSON_FIELDS = ("system_prompt", "tone_rules", "capability_line")
-#: Output fields the host returns on top of `PERSON_FIELDS`.
+#: A managed assistant returns only these two fields.
 HOST_FIELDS = ("in_world", "meta")
 
 #: Placeholders a user template may use; each is replaced literally, so a template may
@@ -115,6 +116,10 @@ class Generator:
     corrections: Mapping[str, Correction] = field(default_factory=dict)
     #: Private synthesis input for the product's two-layer assistant contract.
     assistant_brief: str = ""
+    #: Permanent voice text must not assign a recipient to future conversations.
+    listener_patterns: tuple[str, ...] = ()
+    #: Names for the player that disqualify a quote as a reusable voice sample.
+    listener_terms: tuple[str, ...] = ()
 
     def corrected(self, subject: str, output: dict[str, Any]) -> dict[str, Any]:
         """`output` with the subject's correction laid over it."""
@@ -152,34 +157,34 @@ class Generator:
         """Digest of everything that changes what the model is asked. Gate lexicons are
         left out on purpose: a resumed run re-checks stored rows against the current
         lexicons, so tightening a gate costs no regeneration for rows that still pass."""
-        if self.assistant_brief and not assistant:
-            # A change to the assistant's brief never invalidates the entire roster.
-            return replace(self, host_system="", host_user="", host=None, assistant_brief="").version(
-                model=model, reasoning=reasoning, params=params, placeholder=placeholder)
-        h = hashlib.sha256()
-        if self.assistant_brief:
-            h.update(self.assistant_brief.encode())
-            h.update(b"\x00")
-        for part in (CODE_VERSION, self.system, self.user, self.host_system, self.host_user,
-                     json.dumps(self.schema(True), sort_keys=True),
-                     json.dumps(dict(self.labels), sort_keys=True, ensure_ascii=False),
-                     repr(self.title_kinds), repr(self.line_drops), self.user_rule, repr(self.identity_fields),
-                     placeholder, repr(self.host),
-                     model, reasoning or "", repr(params.prompt_values()),
-                     str(params.material_tokens), str(params.story_tokens),
-                     repr((params.example_lines, params.example_tokens,
-                           params.example_min_tokens))):
-            h.update(part.encode())
-            h.update(b"\x00")
-        return f"{self.label}-{h.hexdigest()[:12]}"
+        managed = bool(self.assistant_brief)
+        if assistant and managed:
+            prompts = (self.host_system, self.host_user, self.assistant_brief, repr(self.host))
+            limits = {"prompt_chars": params.prompt_tokens}
+        else:
+            prompts = (self.system, self.user, self.user_rule)
+            limits = params.prompt_values()
+            if not managed:  # Older generators share one version for both paths.
+                prompts += (self.host_system, self.host_user, repr(self.host))
+            if self.identity_fields:
+                limits.pop("capability_chars")
+            else:
+                limits.update(example_lines=params.example_lines, example_tokens=params.example_tokens,
+                              example_min=params.example_min_tokens)
+        # Only model-facing inputs invalidate a reply. Recompute local fields on reuse.
+        spec = (CODE_VERSION, prompts, self.schema(assistant or not managed), dict(self.labels),
+                self.title_kinds, self.line_drops, placeholder, model, reasoning or "",
+                limits, params.material_tokens, params.story_tokens)
+        data = json.dumps(spec, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        return f"{self.label}-{hashlib.sha256(data.encode()).hexdigest()[:12]}"
+
+
+_SLOT = re.compile(r"\{(" + "|".join(PLACEHOLDERS) + r")\}")
 
 
 def fill(template: str, values: Mapping[str, object]) -> str:
-    out = template
-    for key in PLACEHOLDERS:
-        if key in values:
-            out = out.replace("{" + key + "}", str(values[key]))
-    return out
+    """Interpolate the template once. Inserted evidence is always literal."""
+    return _SLOT.sub(lambda m: str(values.get(m[1], m[0])), template)
 
 
 DEFAULT_LABELS: Mapping[str, str] = {
@@ -273,9 +278,8 @@ DEFAULT = Generator(
     label="default",
     system=_DEFAULT_SYSTEM,
     user=_DEFAULT_USER,
-    user_rule=("The material writes the user's name as {user_placeholder}. Wherever the "
-               "person addresses the user by name, write {user_placeholder} exactly as it "
-               "is; never make up a name for the user."),
+    user_rule=("The original audience is context only. Never assume a conversation partner or "
+               "write the placeholder {user_placeholder} into the persona."),
     meta_terms=DEFAULT_META_TERMS,
     prescriptive_patterns=DEFAULT_PRESCRIPTIVE,
 )

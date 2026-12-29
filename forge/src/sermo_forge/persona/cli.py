@@ -64,7 +64,7 @@ def register(app: typer.Typer, *, resolve: Callable[[str, Path | None], tuple[Pa
         try:
             result = execute(pk, paths, probe=probe, only=only, force=force,
                              stale=stale, regenerate=regenerate, endpoints_path=endpoints,
-                             progress=tick, jobs=jobs, adopt=adopt)
+                             progress=tick, jobs=jobs, adopt=adopt, retain_inputs=False)
         except UsageError as exc:
             die(str(exc), exc.hint)
             return
@@ -84,7 +84,7 @@ def register(app: typer.Typer, *, resolve: Callable[[str, Path | None], tuple[Pa
                       + " · ".join(f"{k} {v}" for k, v in sorted(rep.by_status().items())))
         console.print(f"persona.meta_leak {rep.meta_leak} · prescriptive.rate "
                       f"{rep.prescriptive_rate} · roster without a persona {len(rep.missing)} "
-                      f"(skipped, no words of their own: {len(rep.skipped)})")
+                      f"(skipped for insufficient evidence: {len(rep.skipped)})")
         for path in result.written[:2]:
             console.print(f"[cyan]{path}[/cyan]")
         if probe:

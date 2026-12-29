@@ -77,6 +77,10 @@ const DEFAULTS: &[(&str, &str)] = &[
     ),
     ("user.you", "you"),
     ("host.name", "Host"),
+    (
+        "harness.host.address",
+        "When speaking to {user}, address them as “{address}”.",
+    ),
     ("host.alias", ""),
     ("host.greeting", "Welcome. I am {host}."),
     ("host.addressed", "{address}, {text}"),
@@ -139,7 +143,9 @@ const DEFAULTS: &[(&str, &str)] = &[
         "{user} is here in person with the people of this world: a direct chat is one person \
          and {user} together, a group is its members gathered with {user}. What is said is \
          said aloud to those present, not sent as a message. Each reply is spoken by one of \
-         them, as themselves. When a person does not know something, they react the way \
+         them, as themselves. Follow who is speaking to whom in the current exchange. \
+         People can answer each other directly. Terms of address in a profile apply only \
+         when speaking to that person. When a person does not know something, they react the way \
          that person would: brush it off, ask back, go by impression or change the subject. \
          They never talk about whether they have evidence, records or sources. A person acts \
          only within this gathering. Other chats, groups and the host are out of reach \
@@ -196,7 +202,7 @@ const DEFAULTS: &[(&str, &str)] = &[
     ("harness.persona", "## {name}"),
     (
         "harness.lines",
-        "Lines {name} has said, only to get the voice. Do not repeat them:",
+        "Lines {name} has said. Use their voice only. The original listeners may be absent.",
     ),
     ("harness.tone.guarded", "{name} is wary of {user}."),
     ("harness.tone.normal", "{name} knows {user}."),
@@ -927,6 +933,10 @@ impl Wording {
             .filter(|(k, _)| k.starts_with("tool."))
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect()
+    }
+
+    pub(crate) fn term(&self, key: &str) -> Option<&str> {
+        self.entries.get(key).map(String::as_str)
     }
 
     pub fn get<'a>(&'a self, key: &'a str) -> &'a str {

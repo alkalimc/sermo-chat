@@ -4,8 +4,8 @@ Resume rule, per subject, in order:
 
 1. Rows in the folio carry the current generator version and still pass the gates:
    skip. (Gates are re-checked because the lexicons may have been tightened.)
-2. The raw cache holds a reply for the current version: gate it and write or drop the
-   rows, with no call. `forge build` recreates the folio, so this restores a whole run
+2. The raw cache holds a reply for the current version: recheck it before
+   writing, with no call. `forge build` recreates the folio, so this restores a whole run
    for free.
 3. Otherwise one call. A person with no material is not called at all: a generator
    given nothing will invent someone.
@@ -15,9 +15,8 @@ dialogue units is skipped, with no material assembled and no call, and any rows 
 hold are removed: with no words of their own there is no voice to write down, only a
 card to embellish. The probe set and `--only` apply the same rule.
 
-`--force` skips 1 and 2. A call that fails for good leaves the folio untouched and is
-reported; a reply that fails a gate removes the subject's rows, so the roster shows the
-person as missing rather than an older persona.
+`--force` skips 1 and 2. Failed replacements leave previously validated rows and
+the last good reply intact. The report records the failed attempt.
 
 Figures (`persona.meta_leak`, `prescriptive.rate`) are measured over every subject's
 current output, written or not: over written rows alone they would be zero by
@@ -33,18 +32,19 @@ is the one a serial run gives.
 
 from __future__ import annotations
 
-import json
 import sqlite3
 from collections.abc import Callable
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
+from functools import cached_property
 from pathlib import Path
 from typing import Any
 
 from . import gates, stale, store
 from .client import CallError, Client, Reply, Usage
 from .generator import Generator, fill
-from .material import HOST, Counter, Material, for_host, for_person, speech_units
+from .grounding import assemble, references
+from .material import HOST, Counter, Material, Source, speech_units
 from .params import Persona
 
 PROBE_THICK = 3
@@ -192,6 +192,12 @@ class Context:
     jobs: int = 1
     _client: Client | None = None
     host_version: str | None = None
+    retain_inputs: bool = True
+    adopt: str | None = None
+
+    @cached_property
+    def source(self) -> Source:
+        return Source(self.db, self.gen, self.params, self.count, self.sep)
 
     def version_for(self, subject: str) -> str:
         return self.host_version if subject == HOST and self.host_version else self.version
@@ -210,22 +216,16 @@ class Context:
             self.progress(message)
 
 
-def prompts_for(ctx: Context, mat: Material, host: bool) -> tuple[str, str]:
+def prompts_for(ctx: Context, mat: Material, host: bool, *,
+                params: Persona | None = None) -> tuple[str, str]:
     values: dict[str, object] = {
         "name": mat.display, "forms": ctx.sep.join(mat.forms) if host else " / ".join(mat.forms),
-        "material": mat.render(ctx.gen, ctx.sep), **ctx.params.prompt_values(),
+        "material": mat.render(ctx.gen, ctx.sep), **(params or ctx.params).prompt_values(),
         "user_rule": ctx.gen.user_line(ctx.placeholder), "user_placeholder": ctx.placeholder,
     }
     system = ctx.gen.host_system if host else ctx.gen.system
     user = (ctx.gen.host_user or ctx.gen.user) if host else ctx.gen.user
     return fill(system, values), fill(user, values)
-
-
-def _material(ctx: Context, subject: str) -> Material:
-    if subject == HOST:
-        assert ctx.gen.host is not None
-        return for_host(ctx.db, ctx.gen.host, ctx.gen, ctx.params, ctx.count, ctx.sep)
-    return for_person(ctx.db, subject, ctx.gen, ctx.params, ctx.count, ctx.sep)
 
 
 @dataclass
@@ -259,42 +259,54 @@ def prepare(ctx: Context, subject: str, lex: gates.Lexicons,
         store.remove(ctx.db, subject, fields)
         return Outcome(subject, SKIPPED, reasons=[skip[subject]])
 
+    # Rebuild deterministic fields from today's folio even when the model reply is reused.
+    local = bool(ctx.gen.identity_fields) and not host
+    try:
+        mat = ctx.source.read(subject) if local else None
+    except ValueError as exc:
+        return Outcome(subject, ERROR, reasons=[str(exc)])
+    limits = ctx.params
+    if mat:
+        available = mat.speech_count
+        if not available and limits.min_own_units:
+            return Outcome(subject, SKIPPED, reasons=["no attributed speech fits the material budget"])
+        limits = limits.for_speech(available)
+
     def judge(output: dict[str, Any]) -> gates.Verdict:
-        return gates.check(output, host=host, gen=ctx.gen, lex=lex, p=ctx.params,
-                           count=ctx.count)
+        return gates.check(output, host=host, gen=ctx.gen, lex=lex, p=limits, count=ctx.count)
 
     if not ctx.force:
-        version = ctx.version_for(subject)
+        version = ctx.adopt or ctx.version_for(subject)
         stored = store.read(ctx.db, subject, fields)
+        if ctx.adopt and (draft := ctx.cache.load(subject, version)) is not None:
+            # Adopt the actual cached draft only after reapplying current local fields.
+            out = Outcome(subject, RESUMED if stored else RESTORED, output=draft,
+                          raw_path=ctx.cache.path(subject), lines=ctx.cache.lines(subject, version))
+            return _settle(ctx, out, judge, fields, local_material=mat)
         if stored is not None and stored[0] == version:
             lines = store.read_lines(ctx.db, subject)
-            original = dict(stored[1])
-            if ctx.gen.identity_fields and "capability_line" in fields:
-                stored[1]["capability_line"] = identity_line(ctx, subject)
-            verdict = judge(ctx.gen.corrected(subject, stored[1]))
-            if verdict.passed:
-                out = Outcome(subject, RESUMED, output=stored[1], verdict=verdict,
-                              raw_path=_existing(ctx.cache.path(subject)), lines=lines)
-                if (ctx.gen.corrected(subject, stored[1]) == original
-                        and ctx.gen.corrected_lines(subject, lines) == lines):
-                    return out
-                # A correction the rows do not carry yet: written like a restore.
-                out.status = RESTORED
-                return _settle(ctx, out, judge, fields)
+            out = Outcome(subject, RESUMED, output=stored[1], lines=lines)
+            prior = _settle(ctx, out, judge, fields, local_material=mat)
+            if prior.status != FAILED or ctx.adopt:
+                return prior
         cached = ctx.cache.load(subject, version)
         if cached is not None:
-            return _settle(ctx, Outcome(subject, RESTORED, output=cached,
-                                        raw_path=ctx.cache.path(subject),
-                                        lines=[] if host and ctx.gen.assistant_brief
-                                        else ctx.cache.lines(subject, version)),
-                           judge, fields)
+            lines = [] if local or (host and ctx.gen.assistant_brief) else ctx.cache.lines(subject, version)
+            out = Outcome(subject, RESTORED, output=cached, raw_path=ctx.cache.path(subject), lines=lines)
+            return _settle(ctx, out, judge, fields, local_material=mat)
 
-    mat = _material(ctx, subject)
-    out = Outcome(subject, WRITTEN, material=mat, lines=[e.text for e in mat.examples])
+    if ctx.adopt:
+        return Outcome(subject, ERROR, reasons=["no compatible roster reply to adopt"])
+    if mat is None:
+        try:
+            mat = ctx.source.read(subject)
+        except ValueError as exc:
+            return Outcome(subject, ERROR, reasons=[str(exc)])
+    out = Outcome(subject, WRITTEN, material=mat, lines=references(mat))
     if mat.empty:
         out.status, out.reasons = EMPTY, ["no material to generate from"]
         return out
-    system, user = out.prompt = prompts_for(ctx, mat, host)
+    system, user = out.prompt = prompts_for(ctx, mat, host, params=limits)
     ctx.say(f"{subject}: calling ({mat.tokens:,} material tokens)")
     return Pending(out, system, user, ctx.gen.schema(host), host, fields, judge)
 
@@ -316,46 +328,33 @@ def conclude(ctx: Context, p: Pending, result: Reply | CallError) -> Outcome:
     out.output, out.attempts = result.output, result.attempts
     out.usage = result.usage + result.wasted
     assert out.material is not None
-    if p.host and ctx.gen.assistant_brief and not p.judge(result.output).passed:
-        # A failed replacement must not displace the last approved cache.
-        return _settle(ctx, out, p.judge, p.fields)
-    out.raw_path = ctx.cache.save(out.subject, ctx.version_for(out.subject), result.output, result.raw,
-                                  out.usage.as_dict(), stale.source_of(out.material),
-                                  out.lines)
-    return _settle(ctx, out, p.judge, p.fields)
-
-
-def _existing(path: Path) -> Path | None:
-    return path if path.exists() else None
-
-
-def identity_line(ctx: Context, subject: str) -> str:
-    row = ctx.db.execute("SELECT display, facets FROM persons WHERE person_id=?",
-                         (subject,)).fetchone()
-    if row is None:
-        return ctx.gen.host.names[0] if subject == HOST and ctx.gen.host else subject
-    facets = json.loads(row[1])
-    fields = list(dict.fromkeys(
-        str(facets[key]).strip() for key in ctx.gen.identity_fields
-        if facets.get(key) and str(facets[key]).strip() not in {"未知", "不明", "暂无", row[0]}
-    ))
-    return (" · ".join(fields) or row[0])[:ctx.params.capability_chars]
+    local = out.material if ctx.gen.identity_fields and not p.host else None
+    return _settle(ctx, out, p.judge, p.fields, local_material=local, reply=result)
 
 
 def _settle(ctx: Context, out: Outcome, judge: Callable[[dict], gates.Verdict],
-            fields: tuple[str, ...]) -> Outcome:
+            fields: tuple[str, ...], *, local_material: Material | None,
+            reply: Reply | None = None) -> Outcome:
     assert out.output is not None
-    if ctx.gen.identity_fields and "capability_line" in fields:
-        out.output = {**out.output, "capability_line": identity_line(ctx, out.subject)}
-    out.output = ctx.gen.corrected(out.subject, out.output)
-    out.lines = ctx.gen.corrected_lines(out.subject, out.lines)
+    original, lines = out.output, out.lines
+    out.output, out.lines = assemble(ctx.db, ctx.gen, out.subject, original, lines,
+                                     local_material, ctx.params.capability_chars)
     out.verdict = judge(out.output)
-    if out.verdict.passed:
-        store.write(ctx.db, out.subject, out.output, fields, ctx.version_for(out.subject), out.lines)
-    else:
-        if out.subject != HOST or not ctx.gen.assistant_brief:
-            store.remove(ctx.db, out.subject, fields)
+    version = ctx.version_for(out.subject)
+    if not out.verdict.passed:
         out.status, out.reasons = FAILED, out.verdict.reasons()
+        return out
+    if reply is not None:
+        assert out.material is not None
+        out.raw_path = ctx.cache.save(out.subject, version, reply.output, reply.raw,
+                                      out.usage.as_dict(), stale.source_of(out.material), lines)
+    if out.status == RESUMED and not ctx.adopt:
+        if original == out.output and lines == out.lines:
+            return out
+        out.status = RESTORED
+    store.write(ctx.db, out.subject, out.output, fields, version, out.lines)
+    if ctx.adopt and out.raw_path is not None:
+        ctx.cache.restamp(out.subject, ctx.adopt, version)
     return out
 
 
@@ -399,6 +398,10 @@ def run(ctx: Context, subjects: list[str], counter_name: str) -> Report:
     def finish(out: Outcome) -> None:
         nonlocal done
         done += 1
+        if not ctx.retain_inputs:
+            # Full CLI runs need only the summary. Keep large evidence blocks in
+            # memory only while their calls are in flight.
+            out.material = out.prompt = None
         ctx.say(f"[{done}/{len(subjects)}] {out.subject}: {out.status}"
                 + (f" — {out.reasons[0]}" if out.reasons else ""))
 

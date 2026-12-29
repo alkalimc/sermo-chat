@@ -138,7 +138,7 @@ pub fn block_a_host(
 ) -> String {
     let mut parts = vec![
         block_a_with(ctx, "harness.rules.host", false, false),
-        heading(ctx, host_name),
+        host_heading(ctx, host_name),
     ];
     for layer in [&layers.in_world, &layers.meta] {
         if !layer.trim().is_empty() {
@@ -152,6 +152,17 @@ pub fn block_a_host(
 
 fn heading(ctx: &Ctx<'_>, name: &str) -> String {
     ctx.fill("harness.persona", &[("name", name)])
+}
+
+fn host_heading(ctx: &Ctx<'_>, name: &str) -> String {
+    let mut lines = vec![heading(ctx, name)];
+    if let Some(role) = ctx.wording.term("host.role") {
+        lines.push(role.to_owned());
+    }
+    if let Some(address) = ctx.wording.term("host.address") {
+        lines.push(ctx.fill("harness.host.address", &[("address", address)]));
+    }
+    lines.join("\n")
 }
 
 /// Someone whose persona a person session carries.
@@ -183,8 +194,10 @@ pub fn persona_section(ctx: &Ctx<'_>, member: &Member<'_>) -> String {
                 .lines
                 .lines()
                 .filter(|line| {
-                    let role = ctx.wording.get("user.you");
-                    (role.is_empty() || role.is_ascii() || !line.contains(role))
+                    ["user.you", "host.address"]
+                        .iter()
+                        .filter_map(|key| ctx.wording.term(key))
+                        .all(|term| !line.contains(term))
                         && ctx.names.sub(line).as_ref() == *line
                 })
                 .collect::<Vec<_>>()
@@ -199,7 +212,7 @@ pub fn persona_section(ctx: &Ctx<'_>, member: &Member<'_>) -> String {
             parts.join("\n")
         }
         Member::Host { name, in_world } => {
-            let mut parts = vec![heading(ctx, name)];
+            let mut parts = vec![host_heading(ctx, name)];
             if !in_world.trim().is_empty() {
                 parts.push(ctx.names.sub(in_world.trim()).into_owned());
             }
@@ -1521,7 +1534,11 @@ mod tests {
 
     #[test]
     fn host_meta_only_in_its_own_block() {
-        let corpus = BTreeMap::from([("host.manner".into(), "BRIEF".into())]);
+        let corpus = BTreeMap::from([
+            ("host.manner".into(), "BRIEF".into()),
+            ("host.role".into(), "Archivist".into()),
+            ("host.address".into(), "Captain".into()),
+        ]);
         let mut layers = HostLayers {
             in_world: String::new(),
             meta: String::new(),
@@ -1551,6 +1568,27 @@ mod tests {
             },
         );
         assert!(b.contains("IN Rhea") && !b.contains("META"));
+        for block in [a, b] {
+            assert!(
+                block.contains("Archivist") && block.contains("Rhea, address them as “Captain”")
+            );
+        }
+        let voice = Persona {
+            identity: "Scout".into(),
+            system: "SYS".into(),
+            tone: String::new(),
+            lines: "Captain, look!\nCome along, <U>.\nClear skies.".into(),
+        };
+        let other = persona_section(
+            &ctx,
+            &Member::Person {
+                name: "P",
+                persona: &voice,
+            },
+        );
+        assert!(
+            other.contains("Clear skies.") && !other.contains("Captain") && !other.contains("Rhea")
+        );
         assert_eq!(entry(&["hi", "", "  ", "ctx"]), "hi\n\nctx");
     }
 

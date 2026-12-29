@@ -72,6 +72,7 @@ class Lexicons:
         self.quoted = [re.compile(f"{re.escape(o)}[^{re.escape(c)}\n]*{re.escape(c)}")
                        for o, c in gen.quotes]
         self.placeholder = placeholder
+        self.listener = [(p, re.compile(p, re.IGNORECASE)) for p in gen.listener_patterns]
         self.user_names = [(p, re.compile(p)) for p in gen.user_name_patterns]
         # The placeholder's word outside a whole placeholder, in any case, means the model
         # rewrote the token, which assembly then cannot substitute. A corpus's placeholder
@@ -91,6 +92,9 @@ class Lexicons:
     @staticmethod
     def _hits(text: str, patterns: Iterable[tuple[str, re.Pattern[str]]]) -> list[str]:
         return [m.group(0) for _name, rx in patterns for m in rx.finditer(text)]
+
+    def listener_hits(self, text: str) -> list[str]:
+        return self._hits(text, self.listener)
 
     def meta_hits(self, text: str) -> list[str]:
         return self._hits(text, self.meta)
@@ -144,13 +148,20 @@ def check(output: dict, *, host: bool, gen: Generator, lex: Lexicons, p: Persona
         add(Finding(STRUCTURE, "tone_rules",
                     f"{len(rules)} rules, outside persona.tone_rules {lo}-{hi}"))
 
-    # ⑤ the user is named only by the placeholder, in every slot.
+    if gen.listener_patterns and isinstance(rules, list) and all(isinstance(r, str) for r in rules):
+        if len({" ".join(r.split()).casefold() for r in rules}) != len(rules):
+            add(Finding(STRUCTURE, "tone_rules", "duplicate observations"))
+        if sum(count(r) for r in rules) > p.prompt_tokens:
+            add(Finding(STRUCTURE, "tone_rules", "combined rules exceed persona.prompt_tokens"))
+
+    # Managed descriptions are reused across private and group sessions.
     for name in gen.fields(host):
         for text in _texts(output, name):
-            if host and gen.assistant_brief and any(
-                token != lex.placeholder and token in text for token in ("{host}", "{user}")
-            ):
-                add(Finding(STRUCTURE, name, "unresolved assistant template placeholder"))
+            if name != "capability_line" and (gen.assistant_brief or lex.listener):
+                if any(t and t in text for t in ("{host}", "{user}", lex.placeholder)):
+                    add(Finding(STRUCTURE, name, "conversation placeholders belong to the session"))
+                for hit in lex.listener_hits(text):
+                    add(Finding(PRESCRIPTIVE, name, f"fixed conversation partner {hit!r}"))
             for hit in lex.user_name_hits(text):
                 add(Finding(STRUCTURE, name, f"names the user other than by the placeholder: "
                                              f"{hit}"))

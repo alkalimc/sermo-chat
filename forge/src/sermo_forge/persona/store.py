@@ -4,7 +4,7 @@ Rows: one per slot, all stamped with the generator version. A subject's slots ar
 replaced together in one transaction, so a subject is either fully written by one
 version or not at all.
 
-The raw cache (`<pack dir>/persona/raw/<subject>.json`) holds each subject's last reply
+The raw cache (`<pack dir>/persona/raw/<subject>.json`) holds each subject's last approved reply
 with its version. `forge build` creates the folio afresh, which drops every prompt row;
 the cache lets the next `forge persona` restore rows for the same version without
 calling the endpoint again.
@@ -103,13 +103,6 @@ def remove(db: sqlite3.Connection, subject: str, fields: tuple[str, ...]) -> Non
     with db:
         db.execute(f"DELETE FROM prompts WHERE subject=? AND slot IN ({','.join('?' * len(slots))})",
                    (subject, *slots))
-
-
-def restamp(db: sqlite3.Connection, subject: str, old: str, new: str) -> int:
-    """Move a subject's rows of version `old` to version `new`; how many moved."""
-    with db:
-        return db.execute("UPDATE prompts SET generator_version=? "
-                          "WHERE subject=? AND generator_version=?", (new, subject, old)).rowcount
 
 
 def safe_name(subject: str) -> str:

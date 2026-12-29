@@ -17,137 +17,18 @@ then corpus order. Whatever does not fit is counted, not silently lost.
 from __future__ import annotations
 
 import json
-import math
 import re
 import sqlite3
-import unicodedata
-from collections.abc import Callable, Iterable
-from dataclasses import dataclass, field, replace
+from collections.abc import Iterable
 
+from .evidence import Counter, Example, Item, Line, Material
+from .evidence import KINDS as KINDS, estimate_tokens as estimate_tokens
 from .generator import Generator, HostSource
 from .params import Persona
+from .sampling import budget, select_examples
 
 HOST = "host"
-
-#: Fill order: what says most about how a person speaks and who they are comes first.
-KINDS = ("card", "voice", "dossier", "quote", "char_ref", "lore")
-#: Builder shapes whose units hold a person's own words rather than words about them.
 SPEECH_SHAPES = ("voice", "dialogue")
-
-Counter = Callable[[str], int]
-
-
-def estimate_tokens(text: str) -> int:
-    """Token estimate when the pack's reference tokenizer is unavailable.
-
-    One token per wide (East Asian full-width) character, one per four other characters.
-    Subword tokenizers spend at most about one token on a wide character and about four
-    characters of Latin text per token, so this errs on the long side, which is the safe
-    side for a budget gate.
-    """
-    wide = sum(1 for ch in text if unicodedata.east_asian_width(ch) in ("W", "F"))
-    return wide + math.ceil((len(text) - wide) / 4)
-
-
-@dataclass(frozen=True)
-class Item:
-    kind: str
-    form_page: str
-    title: str
-    text: str
-    tokens: int
-    #: Id of the folio unit the text comes from.
-    unit: str = ""
-
-
-@dataclass(frozen=True)
-class Line:
-    form_page: str
-    scene: str
-    text: str
-    #: Tokens of `text` and `before` together: both are sent.
-    tokens: int
-    #: The line just before it in the unit, when it is not their own: what the line
-    #: answers (another speaker, narration, a caption, a branch option). A bare line of
-    #: dialogue says little about how someone speaks until you see what it replies to.
-    before: str = ""
-    unit: str = ""
-
-
-@dataclass(frozen=True)
-class Example:
-    """One of the person's own lines picked as a tone reference."""
-
-    form_page: str
-    kind: str  # "voice" or "story"
-    text: str
-    tokens: int
-    unit: str
-
-
-@dataclass
-class Material:
-    subject: str
-    display: str
-    forms: list[str]
-    items: list[Item] = field(default_factory=list)
-    story: list[Line] = field(default_factory=list)
-    #: Items and lines left out for budget, per kind.
-    dropped: dict[str, int] = field(default_factory=dict)
-    #: Story lines found before sampling.
-    story_found: int = 0
-    #: Ids of every unit that yielded an item or a line before the budget, sent or not.
-    attributed: set[str] = field(default_factory=set)
-    #: The person's own lines kept as tone references; stored beside the generated slots,
-    #: not sent to the generator.
-    examples: list[Example] = field(default_factory=list)
-
-    @property
-    def empty(self) -> bool:
-        return not self.items and not self.story
-
-    @property
-    def tokens(self) -> int:
-        return sum(i.tokens for i in self.items) + sum(s.tokens for s in self.story)
-
-    @property
-    def sent(self) -> set[str]:
-        """Ids of the units whose text is in the material as sent."""
-        return ({i.unit for i in self.items if i.unit} | {s.unit for s in self.story}
-                | {e.unit for e in self.examples})
-
-    def counts(self) -> dict[str, int]:
-        out: dict[str, int] = {}
-        for i in self.items:
-            out[i.kind] = out.get(i.kind, 0) + 1
-        if self.story:
-            out["story"] = len(self.story)
-        return out
-
-    def render(self, gen: Generator, sep: str) -> str:
-        """The material block as the generator sees it: one section per kind, one item
-        per line group, each prefixed with its form page in brackets."""
-        blocks: list[str] = []
-        for kind in KINDS:
-            rows = [i for i in self.items if i.kind == kind]
-            if not rows:
-                continue
-            body = []
-            for i in rows:
-                head = f"[{i.form_page}] " + (f"{i.title}{sep}" if i.title else "")
-                body.append(head + i.text)
-            blocks.append(f"## {gen.label_for(kind)}\n" + "\n\n".join(body))
-        if self.story:
-            body, scene = [], None
-            for s in self.story:
-                if s.scene != scene:
-                    scene = s.scene
-                    body.append(f"### {scene}")
-                if s.before:
-                    body.append(f"  {s.before}")
-                body.append(f"[{s.form_page}] {s.text}")
-            blocks.append(f"## {gen.label_for('story')}\n" + "\n".join(body))
-        return "\n\n".join(blocks)
 
 
 def _shapes(db: sqlite3.Connection) -> dict[str, str]:
@@ -229,102 +110,87 @@ def _speaker_lines(text: str, names: set[str],
             before = raw
 
 
-def _sample(lines: list[Line], budget: int) -> list[Line]:
-    """An evenly spaced sample that fits `budget`, in corpus order.
+class Source:
+    """Compiled selectors and attribution metadata for one read of a folio."""
 
-    Evenly spaced rather than the first N: a person's early scenes and late scenes are
-    often different people in all but name, and the brief should hear both.
-    """
-    total = sum(s.tokens for s in lines)
-    if total <= budget:
-        return lines
-    mean = total / len(lines)
-    k = max(1, int(budget / mean))
-    while k > 0:
-        step = len(lines) / k
-        picked = [lines[int(i * step)] for i in range(k)]
-        if sum(s.tokens for s in picked) <= budget:
-            return picked
-        k -= 1
-    return []
+    def __init__(self, db: sqlite3.Connection, gen: Generator, p: Persona, count: Counter, sep: str,
+                 *, attribution_only: bool = False):
+        self.db, self.gen, self.params, self.count, self.sep = db, gen, p, count, sep
+        self.attribution_only = attribution_only
+        self.rules = _Rules(gen)
+        self.shapes = _shapes(db)
+        row = db.execute("SELECT value FROM manifest WHERE key='scoped_speakers'").fetchone()
+        self.scoped = json.loads(row[0]) if row else {}
 
-
-def _van_der_corput(n: int) -> float:
-    """The n-th term of the base-2 low-discrepancy sequence (0.5, 0.25, 0.75, 0.125, ...):
-    any prefix of it is spread evenly over [0, 1), so a pick order built from it stays
-    spread however many lines are finally taken."""
-    x, denom = 0.0, 1.0
-    n += 1
-    while n:
-        denom *= 2
-        x += (n & 1) / denom
-        n >>= 1
-    return x
+    def read(self, subject: str) -> Material:
+        if subject != HOST:
+            return _person(self, subject)
+        if self.gen.host is None:
+            raise ValueError("No assistant source configured")
+        return _host(self, self.gen.host)
 
 
-def select_examples(cands: list[Example], scenes: list[str], rank: dict[str, int],
-                    p: Persona, drops: list[re.Pattern[str]]) -> list[Example]:
-    """About `persona.example_lines` of the person's own lines, chosen without the model.
+class _Speech:
+    """One pass over attributed dialogue, shared by roster and assistant selectors."""
 
-    Candidates are in corpus order, `scenes[i]` being the title of the unit of `cands[i]`.
-    Lines that are too short (an interjection) or too long, or that the generator's line
-    drops match (a prompt rather than speech), are out; so is a second line from one
-    scene or trigger, since those are near-duplicates. The rest are grouped by form, then
-    kind, and taken round-robin, each group in an evenly spread order, until the count or
-    `persona.example_tokens` is reached. A line that does not fit the budget is skipped.
-    """
-    longest = p.example_tokens // 4
-    groups: dict[tuple[int, str], list[Example]] = {}
-    seen: set[tuple[str, str, str]] = set()
-    for ex, scene in zip(cands, scenes, strict=True):
-        if not p.example_min_tokens <= ex.tokens <= longest:
-            continue
-        if any(rx.fullmatch(ex.text) for rx in drops):
-            continue
-        key = (ex.form_page, ex.kind, scene)
-        if key in seen:
-            continue
-        seen.add(key)
-        groups.setdefault((rank.get(ex.form_page, len(rank)), ex.kind), []).append(ex)
-    order = sorted(groups, key=lambda g: (g[0], g[1] != "voice"))
-    picked: list[Example] = []
-    used: dict[tuple[int, str], set[int]] = {g: set() for g in order}
-    budget = p.example_tokens
-    step = 0
-    while len(picked) < p.example_lines and step < 64:
-        for g in order:
-            rows = groups[g]
-            idx = int(_van_der_corput(step) * len(rows))
-            if idx in used[g] or len(picked) >= p.example_lines:
+    def __init__(self, source: Source, primary: str, rank: dict[str, int], *, examples: bool = True):
+        self.source, self.primary, self.rank = source, primary, rank
+        self.attributed: set[str] = set()
+        self.story: list[Line] = []
+        self.candidates: list[Example] = []
+        self.scenes: list[str] = []
+        self.seen: set[tuple[str, str]] = set()
+        self.examples = examples
+
+    def add_example(self, uid: str, form: str, kind: str, scene: str, text: str) -> None:
+        if self.examples and not self.source.attribution_only:
+            quote = " ".join(text.split())
+            self.candidates.append(Example(form, kind, quote, self.source.count(quote), uid))
+            self.scenes.append(scene)
+
+    def dialogue(self, uid: str, scene: str, text: str, names: set[str]) -> None:
+        for speaker, words, before in _speaker_lines(text, names, self.source.sep):
+            if not self.examples and any(rx.fullmatch(words) for rx in self.source.rules.drops):
                 continue
-            used[g].add(idx)
-            if rows[idx].tokens <= budget:
-                picked.append(rows[idx])
-                budget -= rows[idx].tokens
-        step += 1
-    pos = {id(ex): i for i, ex in enumerate(cands)}
-    return sorted(picked, key=lambda e: (rank.get(e.form_page, len(rank)), e.kind != "voice",
-                                         pos[id(e)]))
+            self.attributed.add(uid)
+            form = speaker if speaker in self.rank else self.primary
+            key = (form, words)
+            if key in self.seen:
+                continue
+            self.seen.add(key)
+            tokens = self.source.count(before + words)
+            self.story.append(Line(form, scene, words, tokens, before, uid))
+            self.add_example(uid, form, "story", scene, words)
 
-
-def _budget(mat: Material, items: list[Item], story: list[Line], p: Persona) -> None:
-    story_budget = min(p.story_tokens, sum(s.tokens for s in story))
-    mat.story_found = len(story)
-    mat.story = _sample(story, story_budget) if story else []
-    if len(mat.story) < len(story):
-        mat.dropped["story"] = len(story) - len(mat.story)
-    room = p.material_tokens - sum(s.tokens for s in mat.story)
-    order = {k: i for i, k in enumerate(KINDS)}
-    for item in sorted(items, key=lambda i: order[i.kind]):  # stable: form order kept
-        if item.tokens <= room:
-            mat.items.append(item)
-            room -= item.tokens
-        else:
-            mat.dropped[item.kind] = mat.dropped.get(item.kind, 0) + 1
+    def references(self, subject: str) -> list[Example]:
+        gen, params = self.source.gen, self.source.params
+        correction = gen.corrections.get(subject)
+        if gen.identity_fields and correction and correction.lines:
+            # Editors can select a verbatim excerpt, with the same size and listener limits.
+            picked = []
+            remaining = params.example_tokens
+            for text in correction.lines:
+                match = next((ex for ex in self.candidates if text and text in ex.text), None)
+                if not match:
+                    raise ValueError(f"{subject}: example has no attributed source")
+                if any(term in text for term in gen.listener_terms):
+                    continue
+                size = self.source.count(text)
+                if size <= remaining and len(picked) < params.example_lines:
+                    picked.append(Example(match.form_page, match.kind, text, size, match.unit))
+                    remaining -= size
+            return picked
+        return select_examples(self.candidates, self.scenes, self.rank, params,
+                               self.source.rules.drops, exclude=gen.listener_terms)
 
 
 def for_person(db: sqlite3.Connection, person_id: str, gen: Generator, p: Persona,
                count: Counter, sep: str) -> Material:
+    return _person(Source(db, gen, p, count, sep), person_id)
+
+
+def _person(src: Source, person_id: str) -> Material:
+    db, rules, shapes = src.db, src.rules, src.shapes
     row = db.execute("SELECT display, primary_page, forms FROM persons WHERE person_id=?",
                      (person_id,)).fetchone()
     if row is None:
@@ -335,17 +201,8 @@ def for_person(db: sqlite3.Connection, person_id: str, gen: Generator, p: Person
     names = {person_id, display, *forms} | {
         a for (a,) in db.execute(
             "SELECT alias FROM aliases WHERE target=? AND kind<>'disambig'", (person_id,))}
-    shapes = _shapes(db)
-    row = db.execute("SELECT value FROM manifest WHERE key='scoped_speakers'").fetchone()
-    scoped = json.loads(row[0]) if row else {}
-    rules = _Rules(gen)
-
+    speech = _Speech(src, primary, rank)
     items: list[Item] = []
-    story: list[Line] = []
-    cands: list[Example] = []
-    scenes: list[str] = []
-    seen: set[str] = set()
-    attributed: set[str] = set()
     units = db.execute(
         "SELECT c.id, c.template, c.page, c.title, c.text, c.span_of FROM unit_persons u "
         "JOIN chunks c ON c.id = u.chunk_id WHERE u.person_id=? ORDER BY c.ord", (person_id,))
@@ -353,20 +210,9 @@ def for_person(db: sqlite3.Connection, person_id: str, gen: Generator, p: Person
         shape = shapes.get(template, template)
         if shape == "dialogue":
             speakers = names
-            if local := scoped.get(span_of):
+            if local := src.scoped.get(span_of):
                 speakers = (names - local.keys()) | {k for k, owner in local.items() if owner == person_id}
-            for speaker, words, before in _speaker_lines(text, speakers, sep):
-                attributed.add(uid)
-                words = rules.clean(words)
-                if not words or words in seen:
-                    continue
-                seen.add(words)
-                form = speaker if speaker in rank else primary
-                tokens = count(before + words)
-                story.append(Line(form, title or page, words, tokens, before, uid))
-                cands.append(Example(form, "story", " ".join(words.split()),
-                                     count(words) if before else tokens, uid))
-                scenes.append(title or page)
+            speech.dialogue(uid, title or page, text, speakers)
             continue
         kind = rules.kind(_kind(shape, span_of), title)
         if kind is None:
@@ -376,11 +222,12 @@ def for_person(db: sqlite3.Connection, person_id: str, gen: Generator, p: Person
             continue
         form = span_of.partition("#")[0] if kind in ("voice", "char_ref") and span_of else page
         shown = "" if kind == "card" else (title or "")
-        attributed.add(uid)
-        items.append(Item(kind, form, shown, body, count(shown + body), uid))
+        speech.attributed.add(uid)
+        items.append(Item(kind, form, shown, body, src.count(shown + body), uid))
         if kind == "voice":
-            cands.append(Example(form, "voice", " ".join(body.split()), count(body), uid))
-            scenes.append(title or "")
+            speech.add_example(uid, form, "voice", title or "", body)
+    if src.attribution_only:
+        return Material(person_id, display, forms, items, speech.story, attributed=speech.attributed)
     # Within a kind, alternate between forms (canonical first) so a budget cut leaves every
     # form some voice, not the first page's whole list: the brief must hear how they differ.
     nth: dict[tuple[str, str], int] = {}
@@ -391,35 +238,29 @@ def for_person(db: sqlite3.Connection, person_id: str, gen: Generator, p: Person
         keyed.append(((k, rank.get(i.form_page, len(rank))), i))
     items = [i for _, i in sorted(keyed, key=lambda t: t[0])]
 
-    mat = Material(subject=person_id, display=display, forms=forms, attributed=attributed)
-    _budget(mat, items, story, p)
-    mat.examples = select_examples(cands, scenes, rank, p, rules.drops)
+    mat = Material(subject=person_id, display=display, forms=forms, attributed=speech.attributed)
+    budget(mat, items, speech.story, src.params, src.gen, src.count, src.sep)
+    mat.examples = speech.references(person_id)
     return mat
 
 
 def for_host(db: sqlite3.Connection, src: HostSource, gen: Generator, p: Persona,
              count: Counter, sep: str) -> Material:
-    """The host is not a roster person, so its material is found by name: its lines in
-    dialogue units, and units whose title (or last breadcrumb segment) names it."""
-    shapes = _shapes(db)
+    return _host(Source(db, gen, p, count, sep), src)
+
+
+def _host(source: Source, src: HostSource) -> Material:
+    """Only exact speaker aliases and titles selected by the adapter are evidence."""
+    db, rules, shapes = source.db, source.rules, source.shapes
+    gen, count, sep = source.gen, source.count, source.sep
     dialogue = [t for t, s in shapes.items() if s == "dialogue"]
     names = set(src.names)
-    rules = _Rules(gen)
     display = src.names[0] if src.names else HOST
     brief = None
     if gen.assistant_brief:
         display = json.loads(gen.assistant_brief)["host.name"]
-        size = count(gen.assistant_brief)
-        if size > p.material_tokens:
-            raise ValueError("Assistant brief exceeds persona.material_tokens")
-        brief = Item("card", display, "", gen.assistant_brief, size)
-        remaining = p.material_tokens - size
-        p = replace(p, material_tokens=remaining, story_tokens=min(p.story_tokens, remaining))
-    story: list[Line] = []
-    cands: list[Example] = []
-    scenes: list[str] = []
-    seen: set[str] = set()
-    attributed: set[str] = set()
+        brief = Item("card", display, "", gen.assistant_brief, count(gen.assistant_brief))
+    speech = _Speech(source, display, {display: 0}, examples=brief is None)
     if dialogue and names:
         marks = ",".join("?" * len(dialogue))
         likes = " OR ".join("instr(text, ?) > 0" for _ in names)
@@ -427,36 +268,28 @@ def for_host(db: sqlite3.Connection, src: HostSource, gen: Generator, p: Persona
             f"SELECT id, title, page, text FROM chunks WHERE template IN ({marks}) "
             f"AND ({likes}) ORDER BY ord", [*dialogue, *(f"{n}{sep}" for n in names)],
         ):
-            for _speaker, words, before in _speaker_lines(text, names, sep):
-                attributed.add(uid)
-                words = rules.clean(words)
-                if words and words not in seen:
-                    seen.add(words)
-                    # Tagged with the host, like a person's lines with their form: the
-                    # scene is already the group heading.
-                    tokens = count(before + words)
-                    story.append(Line(display, title or page, words, tokens, before, uid))
-                    cands.append(Example(display, "story", " ".join(words.split()),
-                                         count(words) if before else tokens, uid))
-                    scenes.append(title or page)
+            speech.dialogue(uid, title or page, text, names)
     items: list[Item] = []
+    # Restrict projections to matching titles. A full scan must not load every body into Python.
+    clauses = " OR ".join("(title=? OR substr(title, -length(?))=?)" for _ in src.titles)
+    args = [value for title in src.titles for value in (title, " › " + title, " › " + title)]
     candidates = db.execute(
-        "SELECT id, template, page, title, text, span_of FROM chunks ORDER BY ord"
+        "SELECT id, template, page, title, text, span_of FROM chunks WHERE " + clauses + " ORDER BY ord",
+        args,
     ) if src.titles else ()
     for uid, template, page, title, text, span_of in candidates:
-        if not title or not any(title == t or title.endswith(f" › {t}") for t in src.titles):
-            continue
         kind = rules.kind(_kind(shapes.get(template, template), span_of), title)
         if kind is None:
             continue
         body = rules.body(text)
         if body:
-            attributed.add(uid)
+            speech.attributed.add(uid)
             items.append(Item(kind, page, title, body, count(title + body), uid))
-    mat = Material(subject=HOST, display=display, forms=list(src.names), attributed=attributed)
-    _budget(mat, items, story, p)
-    if brief:
-        mat.items.insert(0, brief)
-    else:
-        mat.examples = select_examples(cands, scenes, {display: 0}, p, rules.drops)
+    mat = Material(subject=HOST, display=display, forms=list(src.names), attributed=speech.attributed)
+    if source.attribution_only:
+        mat.items, mat.story = ([brief] if brief else []) + items, speech.story
+        return mat
+    budget(mat, items, speech.story, source.params, gen, count, sep, brief)
+    if not brief:
+        mat.examples = speech.references(HOST)
     return mat

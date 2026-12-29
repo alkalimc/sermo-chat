@@ -8,6 +8,7 @@ from the `[persona]` table of an optional `settings.toml`; missing keys keep the
 
 from __future__ import annotations
 
+import math
 import tomllib
 from dataclasses import dataclass, fields, replace
 from pathlib import Path
@@ -28,11 +29,8 @@ class Persona:
     material_tokens: int = 5000
     #: Share of `material_tokens` reserved for the sample of story lines, in tokens.
     story_tokens: int = 1500
-    #: The same two budgets when the persona model is billed per request, whatever the
-    #: size of the call (`billing = "request"` in the endpoints file): one call carries
-    #: far more of a person's material than a sample. Still bounded: a request-billed proxy
-    #: may cap the request in bytes (the local Gemini one takes 128,000). A request runs
-    #: about 10 kB plus 5 bytes per counted token, so 10000 lands near 60 kB: half the cap.
+    #: Defaults for request billing on endpoints with a small or unknown window.
+    #: An explicit cap also takes precedence over automatic long-context sizing.
     request_material_tokens: int = 10000
     request_story_tokens: int = 5000
     #: Own lines of a person kept as tone references: how many, the budget for all of
@@ -52,6 +50,13 @@ class Persona:
     #: about them, and a generator can only invent a voice. 0 turns the rule off.
     min_own_units: int = 1
 
+    def for_speech(self, available: int) -> Persona:
+        """Sparse evidence cannot support the same number of distinct observations."""
+        lo, hi = self.tone_rules
+        if available >= lo:
+            return self
+        return replace(self, tone_rules=(1, max(1, available)))
+
     def prompt_values(self) -> dict[str, int]:
         """The budgets a generator prompt may state, by placeholder name. `prompt_chars`
         is a character bound the model can count while writing; it is the token bound in
@@ -68,15 +73,47 @@ class Persona:
                        story_tokens=self.request_story_tokens)
 
     @classmethod
-    def load(cls, path: Path | None) -> Persona:
-        if path is None or not path.exists():
-            return cls()
-        given = tomllib.loads(path.read_text(encoding="utf-8")).get("persona")
+    def load(cls, path: Path | None, *, per_request: bool = False,
+             context_window: int | None = None) -> Persona:
+        given = {}
+        if path is not None and path.exists():
+            given = tomllib.loads(path.read_text(encoding="utf-8")).get("persona", {})
         if not isinstance(given, dict):
-            return cls()
+            raise ValueError("persona must be a table")
         known = {f.name for f in fields(cls)}
         values = {k: v for k, v in given.items() if k in known}
         if "tone_rules" in values:
-            lo, hi = values["tone_rules"]
-            values["tone_rules"] = (int(lo), int(hi))
-        return replace(cls(), **values)
+            bounds = values["tone_rules"]
+            if (not isinstance(bounds, list) or len(bounds) != 2 or
+                    not all(type(n) is int for n in bounds) or not 1 <= bounds[0] <= bounds[1]):
+                raise ValueError("persona.tone_rules must be two ordered positive integers")
+            values["tone_rules"] = tuple(bounds)
+        for name, value in values.items():
+            if name == "tone_rules":
+                continue
+            if name == "rate_limit_wait_s":
+                if type(value) not in (int, float) or value < 0 or not math.isfinite(value):
+                    raise ValueError("persona.rate_limit_wait_s must be finite and nonnegative")
+                continue
+            minimum = 0 if name in ("story_tokens", "request_story_tokens", "min_own_units",
+                                    "example_lines", "example_tokens", "example_min_tokens") else 1
+            if type(value) is not int or value < minimum:
+                raise ValueError(f"persona.{name} must be an integer >= {minimum}")
+        params = replace(cls(), **values).billed(per_request)
+        if not context_window:
+            return params
+        # The model window includes instructions, reasoning and the answer. Keep
+        # old cost defaults on small endpoints and honour explicit material caps.
+        reserve = max(4096, context_window // 5, 3 * params.prompt_tokens)
+        capacity = context_window - reserve
+        if capacity <= 0:
+            raise ValueError("Context window leaves no room for persona evidence")
+        prefix = "request_" if per_request else ""
+        material, story = params.material_tokens, params.story_tokens
+        if context_window >= 65536:
+            if prefix + "material_tokens" not in values:
+                material = min(capacity, 72000)
+            if prefix + "story_tokens" not in values:
+                story = material
+        material = min(material, capacity)
+        return replace(params, material_tokens=material, story_tokens=min(story, material))
