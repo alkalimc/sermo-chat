@@ -166,6 +166,11 @@ pub struct State {
     pub names: Arc<Names>,
     pub panel: Panel,
     pub menu: Option<Menu>,
+    pub settings: Option<super::settings::Sheet>,
+    pub protected: bool,
+    pub minutes: u32,
+    pub interval: Option<u32>,
+    pub lock_now: bool,
     pub suggestions: Option<Suggestions>,
     pub theme: Theme,
     pub busy: bool,
@@ -178,6 +183,7 @@ pub struct State {
     pub limit: usize,
     pub page: usize,
     pub quit: bool,
+    confirmation: Editor,
     draft: Draft,
     drafts: HashMap<Option<ChannelId>, Draft>,
     completions: Completions,
@@ -193,6 +199,11 @@ impl State {
             theme,
             panel: Panel::default(),
             menu: None,
+            settings: None,
+            protected: false,
+            minutes: 0,
+            interval: None,
+            lock_now: false,
             suggestions: None,
             busy: false,
             stream: String::new(),
@@ -204,6 +215,7 @@ impl State {
             limit: 0,
             page: 1,
             quit: false,
+            confirmation: Editor::default(),
             draft: Draft::default(),
             drafts: HashMap::new(),
             back: None,
@@ -218,7 +230,11 @@ impl State {
     }
 
     pub fn editor(&self) -> &Editor {
-        &self.draft.edit
+        if self.panel.question.is_some() {
+            &self.confirmation
+        } else {
+            &self.draft.edit
+        }
     }
 
     pub fn has_draft(&self, row: &Row) -> bool {
@@ -226,7 +242,7 @@ impl State {
             return false;
         };
         if Some(id) == self.panel.current.as_ref() {
-            return !self.editor().text.is_empty();
+            return !self.draft.edit.text.is_empty();
         }
         self.drafts
             .get(&Some(id.clone()))
@@ -364,7 +380,9 @@ impl State {
     pub fn paste(&mut self, text: &str) {
         self.suggestions = None;
         let text = clean(&text.replace("\r\n", "\n").replace('\r', "\n"));
-        if let Some(menu) = &mut self.menu {
+        if let Some(sheet) = &mut self.settings {
+            sheet.paste(&text.replace('\n', " "));
+        } else if let Some(menu) = &mut self.menu {
             menu.query.insert(&text.replace('\n', " "));
             menu.changed();
         } else if self.panel.question.is_none() {
@@ -376,7 +394,7 @@ impl State {
         match event.kind {
             MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
                 let up = event.kind == MouseEventKind::ScrollUp;
-                if self.menu.is_some() || self.suggestions.is_some() {
+                if self.settings.is_some() || self.menu.is_some() || self.suggestions.is_some() {
                     return self.key(if up { K::Up } else { K::Down }.into());
                 }
                 self.scroll(up, 3);
@@ -393,11 +411,18 @@ impl State {
                 match tap {
                     Tap::Shortcut(key) => return self.key(*key),
                     Tap::Open(action) => return Some(action.clone()),
+                    Tap::Select(i) if self.settings.is_some() => {
+                        self.settings.as_mut()?.index = *i;
+                        return self.key(K::Enter.into());
+                    }
                     Tap::Select(i) => {
                         self.menu.as_mut()?.index = *i;
                         return self.key(K::Enter.into());
                     }
-                    Tap::Close => self.menu = None,
+                    Tap::Close => {
+                        self.menu = None;
+                        self.settings = None;
+                    }
                     Tap::Ignore => {}
                 }
             }
@@ -423,9 +448,20 @@ impl State {
     }
 
     pub fn shortcuts(&self) -> String {
-        self.label("tui.shortcuts",
+        let keys = self.label("tui.shortcuts",
             "Ctrl B   Chats and saves     Ctrl P   People\nCtrl F   Search the library or messages (Tab to switch)\nCtrl R   Reply or save a recent message\nCtrl K   Quick actions\nCtrl T   Theme (System → Light → Dark)\nEnter    New line or run a slash command\nCtrl S   Send (also Alt Enter)    Tab   Complete\n↑ ↓      Recall drafts        PgUp / PgDn   Scroll\nEsc      Back     Ctrl C   Cancel     Ctrl D   Exit",
-            "Ctrl B   会话与存档       Ctrl P   人物名册\nCtrl F   搜索资料库或聊天消息，Tab 切换范围\nCtrl R   引用回复或收藏最近的消息\nCtrl K   快捷操作\nCtrl T   主题（跟随系统 → 浅色 → 深色）\nEnter    换行或执行斜杠命令\nCtrl S   发送，也可用 Alt Enter     Tab 补全\n↑ ↓      输入历史         PgUp / PgDn 翻页\nEsc 返回     Ctrl C 取消     Ctrl D 退出")
+            "Ctrl B   会话与存档       Ctrl P   人物名册\nCtrl F   搜索资料库或聊天消息，Tab 切换范围\nCtrl R   引用回复或收藏最近的消息\nCtrl K   快捷操作\nCtrl T   主题（跟随系统 → 浅色 → 深色）\nEnter    换行或执行斜杠命令\nCtrl S   发送，也可用 Alt Enter     Tab 补全\n↑ ↓      输入历史         PgUp / PgDn 翻页\nEsc 返回     Ctrl C 取消     Ctrl D 退出");
+        let mut help = format!(
+            "{keys}\nF4       {}",
+            self.label("menu.settings", "Settings", "设置")
+        );
+        if self.protected {
+            help.push_str(&format!(
+                "\nCtrl L   {}",
+                self.label("lock.now", "Lock Sermo", "锁定 Sermo")
+            ));
+        }
+        help
     }
 
     pub fn key(&mut self, key: KeyEvent) -> Option<Action> {
@@ -436,8 +472,34 @@ impl State {
             self.quit = true;
             return None;
         }
-        if ctrl && key.code == K::Char('t') {
+        if ctrl && key.code == K::Char('l') && self.protected {
+            self.lock_now = true;
+            return None;
+        }
+        if ctrl && key.code == K::Char('t') && self.settings.is_none() {
             self.theme.cycle();
+            return None;
+        }
+        // A confirmation owns a separate, short-lived editor. It must never
+        // submit or discard the conversation's draft, quote or recall history.
+        if modal {
+            match key.code {
+                K::Esc | K::Char('c') if ctrl || key.code == K::Esc => {
+                    return Some(Action::Input(String::new()));
+                }
+                K::Enter | K::Char('s') if ctrl || key.code == K::Enter => {
+                    return Some(Action::Input(std::mem::take(&mut self.confirmation).text));
+                }
+                K::PageUp | K::PageDown => self.scroll(key.code == K::PageUp, self.page),
+                _ => self.confirmation.key(key),
+            }
+            return None;
+        }
+        if self.settings.is_some() {
+            return self.settings_key(key);
+        }
+        if !picker && (key.code == K::F(4) || (ctrl && key.code == K::Char(','))) {
+            self.open_settings();
             return None;
         }
         if let Some(s) = &mut self.suggestions {
@@ -462,20 +524,18 @@ impl State {
                 _ => self.suggestions = None,
             }
         }
-        if !modal {
-            match key.code {
-                K::F(2) => return self.open(Mode::Chats),
-                K::Char('b') if ctrl => return self.open(Mode::Chats),
-                K::F(3) if !picker => return self.open(Mode::People),
-                K::Char('p') if ctrl && !picker => return self.open(Mode::People),
-                K::Char('k') if ctrl && !picker => return self.open(Mode::Actions),
-                K::Char('f') if ctrl && !picker => return self.open(Mode::Library),
-                K::Char('r') if ctrl && self.panel.current.is_some() => {
-                    return self.open(Mode::Recent);
-                }
-                K::F(1) if !picker => return Some(Action::Input("/help".into())),
-                _ => {}
+        match key.code {
+            K::F(2) => return self.open(Mode::Chats),
+            K::Char('b') if ctrl => return self.open(Mode::Chats),
+            K::F(3) if !picker => return self.open(Mode::People),
+            K::Char('p') if ctrl && !picker => return self.open(Mode::People),
+            K::Char('k') if ctrl && !picker => return self.open(Mode::Actions),
+            K::Char('f') if ctrl && !picker => return self.open(Mode::Library),
+            K::Char('r') if ctrl && self.panel.current.is_some() => {
+                return self.open(Mode::Recent);
             }
+            K::F(1) if !picker => return Some(Action::Input("/help".into())),
+            _ => {}
         }
         if let Some(menu) = &mut self.menu {
             match key.code {
@@ -525,19 +585,17 @@ impl State {
         // and slash commands retain their normal grammar.
         let lookup = self.panel.library
             && !self.panel.favorites
-            && !modal
             && !picker
             && !self.editor().text.trim_start().starts_with('/');
         let submit = ctrl && key.code == K::Char('s')
             || key.code == K::Enter
-                && (modal
-                    || lookup
+                && (lookup
                     || picker
                     || key.modifiers.intersects(Mod::ALT | Mod::CONTROL)
                     || is_command_line(&self.editor().text));
         if submit {
             let line = std::mem::take(&mut self.draft.edit).text;
-            if !modal && !picker {
+            if !picker {
                 self.draft.remember(&line);
             }
             if lookup {
@@ -549,8 +607,7 @@ impl State {
                     messages: false,
                 });
             }
-            if !modal
-                && !picker
+            if !picker
                 && !line.trim().is_empty()
                 && !line.trim_start().starts_with('/')
                 && let Some((id, _)) = self.draft.reply.take()
@@ -560,10 +617,6 @@ impl State {
             return Some(Action::Input(line));
         }
         match key.code {
-            K::Esc | K::Char('c') if modal && (ctrl || key.code == K::Esc) => {
-                self.draft.edit = Editor::default();
-                return Some(Action::Input(String::new()));
-            }
             K::Esc => {
                 if self.result.is_empty() {
                     self.draft.reply = None;
@@ -579,8 +632,8 @@ impl State {
                 self.draft.recall = None;
             }
             K::PageUp | K::PageDown => self.scroll(key.code == K::PageUp, self.page),
-            K::Tab if !modal && !picker => self.complete(),
-            K::Up | K::Down if !modal && !picker => self.draft.recall(key.code == K::Up),
+            K::Tab if !picker => self.complete(),
+            K::Up | K::Down if !picker => self.draft.recall(key.code == K::Up),
             K::Enter => self.draft.edit.insert("\n"),
             K::Char('j') if ctrl && !modal && !picker => self.draft.edit.insert("\n"),
             _ => self.draft.edit.key(key),
@@ -598,6 +651,7 @@ impl State {
         self.busy = false;
         self.stream.clear();
         if self.panel.epoch != panel.epoch || self.panel.picking != panel.picking {
+            self.settings = None;
             self.drafts.clear();
             self.draft = Draft::default();
             self.menu = None;
@@ -609,9 +663,7 @@ impl State {
                 std::mem::replace(&mut self.draft, next),
             );
         }
-        if panel.question.is_some() {
-            self.draft.edit = Editor::default();
-        }
+        self.confirmation = Editor::default();
         if self.draft.reply.as_ref().is_some_and(|(id, _)| {
             panel.library && !panel.favorites || !panel.history.iter().any(|m| m.id == *id)
         }) {

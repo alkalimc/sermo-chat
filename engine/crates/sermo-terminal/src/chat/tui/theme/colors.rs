@@ -1,0 +1,78 @@
+// Generated from styles/tokens.css by cargo test -p sermo --test bindings.
+use super::Tones;
+
+pub(super) const CLASSIC: Tones = Tones {
+    ink: 0x1a2229,
+    bg: 0xd4ebce,
+    panel: 0xffffff,
+    field: 0xf0f5ef,
+    muted: 0x566570,
+    accent: 0x0b6f66,
+    accent_fill: 0x0b7a6f,
+    accent_ink: 0xffffff,
+    own: 0xe6ffda,
+    other: 0xffffff,
+    stamp_own: 0x2f4a43,
+    danger: 0xa3261b,
+    warn: 0x8a4b00,
+    band: 0xe6eee5,
+};
+pub(super) const DAY: Tones = Tones {
+    ink: 0x1a2229,
+    bg: 0xcee9fd,
+    panel: 0xffffff,
+    field: 0xf2f5f7,
+    muted: 0x566570,
+    accent: 0x0b6f66,
+    accent_fill: 0x0b7a6f,
+    accent_ink: 0xffffff,
+    own: 0xd9f3ff,
+    other: 0xffffff,
+    stamp_own: 0x2f4a43,
+    danger: 0xa3261b,
+    warn: 0x8a4b00,
+    band: 0xedf1f4,
+};
+pub(super) const NIGHT: Tones = Tones {
+    ink: 0xf2f4f5,
+    bg: 0x18191d,
+    panel: 0x282d31,
+    field: 0x3c434b,
+    muted: 0xadb5bf,
+    accent: 0x3ee2cc,
+    accent_fill: 0x00796b,
+    accent_ink: 0xffffff,
+    own: 0x17524c,
+    other: 0x2d3439,
+    stamp_own: 0xcfe7e3,
+    danger: 0xff8f82,
+    warn: 0xf0b36a,
+    band: 0x2d363e,
+};
+pub(super) const TINTED: Tones = Tones {
+    ink: 0xecf5ff,
+    bg: 0x0e1621,
+    panel: 0x17212b,
+    field: 0x26384b,
+    muted: 0xa8bfd3,
+    accent: 0x3ee2cc,
+    accent_fill: 0x00796b,
+    accent_ink: 0xffffff,
+    own: 0x2b5278,
+    other: 0x202f40,
+    stamp_own: 0xcfe7e3,
+    danger: 0xff8f82,
+    warn: 0xf0b36a,
+    band: 0x101923,
+};
+
+pub(super) const ACCENTS: &[(&str, u32, u32, u32)] = &[
+    ("amber", 0xffd597, 0x814600, 0x8b4e0c),
+    ("blue", 0x95d8ff, 0x165c95, 0x22587e),
+    ("gold", 0xe3c06e, 0x845e0a, 0x845e0a),
+    ("green", 0x89db99, 0x2a6d37, 0x2a6d37),
+    ("red", 0xffaead, 0xa93836, 0xa93836),
+    ("rose", 0xffb6ca, 0x9c365c, 0xa03961),
+    ("slate", 0xb9c5db, 0x4a6279, 0x4a6279),
+    ("violet", 0xcfbcff, 0x6640a1, 0x69479f),
+];

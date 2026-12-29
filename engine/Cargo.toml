@@ -70,6 +70,7 @@ objc2-app-kit = { version = "=0.3.2", default-features = false }
 objc2-foundation = { version = "=0.3.2", default-features = false }
 rfd = { version = "=0.18.0", default-features = false }
 block2 = "=0.6.2"
+objc2-local-authentication = { version = "=0.3.2", default-features = false }
 objc2-user-notifications = { version = "=0.3.2", default-features = false }
 windows = "=0.62.2"
 tauri-winrt-notification = "=0.9.0"
@@ -144,7 +145,7 @@ folio = ["rusqlite", "serde", "serde_json", "thiserror"]
 index = ["folio", "jieba-rs", "rusqlite", "serde", "serde_json", "thiserror"]
 eval = ["index", "serde", "serde_json", "thiserror"]
 retrieval-cli = ["anyhow", "clap", "eval", "folio", "index", "serde_json", "windows-sys"]
-api = ["async-trait", "schemars", "serde", "serde_json", "specta", "thiserror", "toml", "url"]
+api = ["async-trait", "schemars", "serde", "serde_json", "specta", "thiserror", "toml", "url", "zeroize"]
 config-file = ["serde", "tempfile", "toml", "toml_edit"]
 diagnostics = ["config-file", "serde", "serde_json"]
 releases = ["semver"]
@@ -164,7 +165,7 @@ agent-bridge = ["agent", "api", "async-trait", "index", "model", "plugin-api", "
 runtime = ["agent-bridge", "api", "application", "model-service", "plugin"]
 sermo-terminal = ["anyhow", "api", "application", "clap", "media", "ratatui", "retrieval-cli", "rpassword", "runtime", "rustyline", "serde_json", "tokio", "unicode-segmentation", "unicode-width"]
 sermo-migrate = ["anyhow", "clap", "folio", "media", "projection", "rpassword", "rusqlite", "save-store", "serde_json", "sha2", "world"]
-sermo = ["anyhow", "api", "application", "block2", "clap", "image", "media", "objc2", "objc2-app-kit", "objc2-foundation", "objc2-user-notifications", "rfd", "runtime", "serde", "serde_json", "sermo-terminal", "specta", "specta-typescript", "tauri", "tauri-build", "tauri-plugin-dialog", "tauri-plugin-notification", "tauri-specta", "tauri-winrt-notification", "tempfile", "tokio", "windows", "windows-sys", "zeroize"]
+sermo = ["anyhow", "api", "application", "block2", "clap", "image", "media", "objc2", "objc2-app-kit", "objc2-foundation", "objc2-local-authentication", "objc2-user-notifications", "rfd", "runtime", "serde", "serde_json", "sermo-terminal", "specta", "specta-typescript", "tauri", "tauri-build", "tauri-plugin-dialog", "tauri-plugin-notification", "tauri-specta", "tauri-winrt-notification", "tempfile", "tokio", "windows", "windows-sys"]
 
 # Only dependencies added exclusively for tests. Features may also be enabled
 # on a production edge by a test. Keep the portable crates independent.
@@ -178,7 +179,7 @@ eval = ["anyhow"]
 world = ["proptest"]
 model = ["futures", "serde_json", "tokio"]
 save-store = ["rusqlite"]
-application = ["plugin", "rusqlite"]
+application = ["plugin", "rusqlite", "tempfile"]
 agent = ["agent", "async-trait", "image", "llm", "model-service", "plugin"]
 agent-bridge = ["folio", "llm"]
 runtime = ["folio", "llm", "model", "tempfile", "tokio"]

@@ -1,6 +1,9 @@
 //! A machine-local appearance preference, independent of the active save.
 //! System detection never reads stdin or sends a query to the terminal. Its
 //! only input from the terminal is the background hint inherited at launch.
+mod colors;
+use application::{Engine, home::Home};
+use serde_json::Value;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -21,18 +24,6 @@ pub enum Choice {
 }
 
 impl Choice {
-    fn load(dir: &Path) -> Self {
-        match application::home::Home::new(dir)
-            .theme()
-            .as_deref()
-            .unwrap_or("system")
-        {
-            "light" => Self::Light,
-            "dark" => Self::Dark,
-            _ => Self::System,
-        }
-    }
-
     fn save(self, dir: &Path) -> io::Result<()> {
         let value = match self {
             Self::System => "system",
@@ -43,10 +34,56 @@ impl Choice {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct Tones {
+    pub ink: u32,
+    pub bg: u32,
+    pub panel: u32,
+    pub field: u32,
+    pub muted: u32,
+    pub accent: u32,
+    pub accent_fill: u32,
+    pub accent_ink: u32,
+    pub own: u32,
+    pub other: u32,
+    pub stamp_own: u32,
+    pub danger: u32,
+    pub warn: u32,
+    pub band: u32,
+}
+
+impl Tones {
+    fn from_settings(prefs: &Value, light: bool) -> Self {
+        let (mut tones, key) = if light {
+            match prefs["lightPreset"].as_str() {
+                Some("day") => (colors::DAY, "dayAccent"),
+                _ => (colors::CLASSIC, "classicAccent"),
+            }
+        } else {
+            match prefs["darkPreset"].as_str() {
+                Some("tinted") => (colors::TINTED, "tintedAccent"),
+                _ => (colors::NIGHT, "nightAccent"),
+            }
+        };
+        let accent = prefs[key].as_str().or_else(|| prefs["accent"].as_str());
+        if let Some(&(_, dark, day, fill)) = colors::ACCENTS
+            .iter()
+            .find(|(name, ..)| Some(*name) == accent)
+        {
+            tones.accent = if light { day } else { dark };
+            tones.accent_fill = fill;
+        }
+        tones
+    }
+}
+
 /// Shared by setup, the main screen and the non-echoing password reader.
 #[derive(Clone)]
 pub struct Theme {
     pub color: bool,
+    pub compact: bool,
+    light_tones: Tones,
+    dark_tones: Tones,
     config: Option<PathBuf>,
     choice: Arc<Mutex<Choice>>,
     system_light: Arc<AtomicBool>,
@@ -68,14 +105,48 @@ impl Theme {
     }
 
     pub fn new(config: Option<PathBuf>, color: bool, light: bool) -> Self {
-        let choice = config.as_deref().map(Choice::load).unwrap_or_default();
+        let device = config
+            .as_deref()
+            .and_then(|dir| Engine::presentation(&Home::new(dir)).ok())
+            .unwrap_or_default();
+        let choice = match device["theme"].as_str() {
+            Some("dark") => Choice::Dark,
+            Some("light") => Choice::Light,
+            _ => Choice::System,
+        };
+        let prefs = &device["appearance"];
         Self {
             config,
             color,
+            compact: prefs["compact"] == true,
+            light_tones: Tones::from_settings(prefs, true),
+            dark_tones: Tones::from_settings(prefs, false),
             choice: Arc::new(Mutex::new(choice)),
             system_light: Arc::new(AtomicBool::new(light)),
             watcher: None,
         }
+    }
+
+    pub(super) fn tones(&self) -> Tones {
+        if self.light() {
+            self.light_tones
+        } else {
+            self.dark_tones
+        }
+    }
+
+    pub fn toggle_compact(&mut self) -> bool {
+        if let Some(dir) = &self.config
+            && Engine::patch_appearance(
+                &Home::new(dir),
+                &serde_json::json!({ "compact": !self.compact }),
+            )
+            .is_err()
+        {
+            return false;
+        }
+        self.compact = !self.compact;
+        true
     }
 
     pub fn choice(&self) -> Choice {
@@ -102,6 +173,13 @@ impl Theme {
             Choice::Light => Choice::Dark,
             Choice::Dark => Choice::System,
         };
+        self.set(next);
+    }
+
+    pub fn set(&self, next: Choice) {
+        if !self.color || self.choice() == next {
+            return;
+        }
         *self
             .choice
             .lock()

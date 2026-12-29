@@ -216,6 +216,8 @@ async fn navigation_and_completion_never_answer_a_confirmation() {
     ui.key(K::Up.into());
     assert!(ui.menu.is_none() && ui.editor().text.is_empty());
     assert_eq!(ui.key(K::Esc.into()), Some(Action::Input(String::new())));
+    ui.finish(Panel::default(), Outcome::Done, String::new(), None);
+    assert_eq!(ui.editor().text, "/talk");
 }
 
 #[tokio::test]
@@ -443,7 +445,7 @@ async fn both_palettes_cover_all_surfaces_and_no_color_defers_to_the_terminal() 
         let mut ui = screen(&mut r);
         ui.theme = Theme::new(None, true, light);
         let bg = if light {
-            Color::Rgb(229, 235, 239)
+            Color::Rgb(212, 235, 206)
         } else {
             Color::Rgb(24, 25, 29)
         };
@@ -817,7 +819,7 @@ def play(case):
             expect(b"Theme")
             time.sleep(.8)  # At least one idle poll without a change.
             light.touch()
-            expect(b"48;2;229;235;239", True)
+            expect(b"48;2;212;235;206", True)
             send(b"\x1b[200~/help\x1b[201~\r")
             expect(b"Chatsandsaves")
             resize(96, 28)

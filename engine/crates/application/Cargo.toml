@@ -36,6 +36,7 @@ md-5.workspace = true
 tokio = { workspace = true, features = ["rt", "sync", "time"] }
 
 [dev-dependencies]
+tempfile.workspace = true
 rusqlite.workspace = true
 plugin.workspace = true
 folio = { workspace = true, features = ["fixture"] }

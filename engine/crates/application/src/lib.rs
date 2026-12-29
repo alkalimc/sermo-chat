@@ -6,6 +6,7 @@ pub mod corpus;
 mod display;
 pub mod engine;
 pub mod params;
+pub mod screen;
 pub mod tracking;
 
 pub use engine::{Engine, Ports};

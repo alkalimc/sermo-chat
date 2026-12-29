@@ -101,7 +101,7 @@ Run `sermo config` to locate your settings. `sermo config --init` creates an ann
 | A Sermo home | Theme, language, shortcuts, send key, appearance, screenshot preferences, model profiles, billing method, proxy, diagnostics, update checks, plugin permissions, notification previews, tray icon and badge, macOS quit warning, desktop lock, background operation, spelling and calibration settings |
 | The operating system | Passwords, API keys and delivery permission for native notifications |
 
-If the current save has a password, **⌘L** on macOS or **Ctrl+L** elsewhere locks the desktop window. Unlock with that same save password. **Settings → Privacy** controls the idle interval (`auto_lock_minutes`, default 15, zero disables idle locking). With the window locked, background replies still run and new notifications hide names, pictures and message text. The running process still has access to the open database. Log out to close the save and forget cached passwords, or quit to stop the process. This window lock does not lock a separate terminal session.
+If the current save has a password, **⌘L** on macOS or **Ctrl+L** elsewhere locks the desktop window. Unlock with that same save password. Open **Settings → Privacy and security → Password → Auto-lock** to set the local idle interval (`auto_lock_minutes`, default 15 minutes). Choose 1 or 5 minutes, 1 or 5 hours, or enter a duration between 0:01 and 23:59. **Never** disables the timer while keeping manual locking available. On a compatible Mac, enable Touch ID after opening the save with its password. This permission ends with the current protected session. With the window locked, background replies still run and new notifications hide names, pictures and message text. The running process still has access to the open database. Log out to close the save and forget cached passwords, or quit to stop the process. Each full-screen client tracks its own activity. The desktop and terminal share the saved interval at launch. Plain line input and pipes have no screen lock.
 
 On Unix, Sermo creates private data directories with owner-only permissions and removes group and other access bits from the default `~/.sermo` directory on startup. Existing custom roots and symbolic link targets keep their permissions. Keep these locations private, including media caches and uploads outside the encrypted save.
 
@@ -244,6 +244,7 @@ When both input and output are terminals, `chat` opens a full-screen messenger. 
 | --- | --- |
 | **Ctrl+B** / **F2** · **Ctrl+P** / **F3** | Filter chats or people. **Alt+Enter** on a person opens their profile. |
 | **Ctrl+F** | Search the corpus. **Tab** switches between passages and saved conversations. **Enter** searches, then opens the selected hit. |
+| **F4** · **Ctrl+L** | Search settings or lock a password-protected session. Unlock with the save password. Esc at the unlock prompt exits terminal chat. |
 | **Ctrl+K** · **F1** | Filter quick actions or read the shortcuts and slash commands. |
 | **Ctrl+R** | Select a recent message. **Enter** starts a quoted reply. **Ctrl+S** in this list saves the selected message to Favorites. |
 | **Enter** · **Ctrl+S** | In a chat or Favorites, **Enter** inserts a newline or runs a slash command. **Ctrl+S** or **Alt+Enter** sends. In library mode, type a query and press **Enter** to search locally. |

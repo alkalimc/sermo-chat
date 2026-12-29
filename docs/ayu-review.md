@@ -14,7 +14,7 @@ The macOS comparison covered AyuGram’s drawer, account editor, settings menus,
 | Shared content | Open photos, files and links inside the side panel. Select an item to locate the original message, including messages outside the initial history page. Load local photo thumbnails on demand. |
 | Chat controls | Four chat palettes with nine accents remembered separately for each, large standalone emoji, a hover reply button and double-click reply. A text selection keeps the native copy action. Enter sends by default. Chat settings can switch to Cmd or Ctrl with Enter. |
 | Left drawer | Profile, new group, people, saved messages, archived chats, settings, night mode and away state fit the local model. Calls, broadcast channels, server read receipts and ghost mode depend on Telegram services. |
-| Account, privacy and notifications | The identity row, account entry and overflow action open the same editor. Keep per-chat mute, notification routing and optional idle locking with the existing save password. Place the lock inside the empty search field. |
+| Account, privacy and notifications | The identity row, account entry and overflow action open the same editor. Keep per-chat mute, notification routing and optional idle locking with the existing save password. Place the lock inside the empty search field. Put the idle duration and optional session Touch ID inside Password. |
 | Appearance, chat and animation | Keep theme, text size, reduced motion and compact rows. Retain stable header and portrait positions across chat changes. Only the pin rotates. |
 | Folders and filters | Archive, search, pins and roster states cover the common local cases. Keep one roster comparator and exclude disabled members outside the roster. |
 | Advanced and downloads | Network settings, cache, spelling, tray icon, badge, background operation and an optional macOS quit warning. Attachments are selected explicitly. |
@@ -22,3 +22,9 @@ The macOS comparison covered AyuGram’s drawer, account editor, settings menus,
 | AyuGram preferences | Adopt compact menus, capture and useful diagnostics. Reports can be inspected and disabled. Avoid enabling automatic uploads or reproducing account-specific modification switches. |
 | Help, premium, stars, gifts and business | Keep project diagnostics and help local. Exclude paid Telegram services. Use usage and intensity for local request control. |
 | Sermo-specific settings | Preload saves in settings and show the forms together with the list. Sort by last write descending, then natural name. Retain corpus selection, save management, endpoint and model roles, tool protocol, add-ons, usage, quiet hours and memory. An incoming follow-up belongs to a character and its save. |
+
+## Auto-lock
+
+At 1280 × 771 logical content pixels the desktop passcode panel starts 32 px below the top, measures 431 × 464 with the two information bands, and uses a centered 282 × 330 duration dialog. Shorter windows scroll within the panel. The terminal renders the same actions in character cells with inline editing, keyboard navigation, and mouse targets. The terminal omits the macOS sensor.
+
+AyuGram offers four durations and a custom clock. Sermo retains the existing Never option, the 15-minute initial setting, and a warning about unrecoverable saves. A custom duration requires Enter or OK so closing an unfinished edit leaves the previous preference intact.

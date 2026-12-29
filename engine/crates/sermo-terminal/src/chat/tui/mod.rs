@@ -1,6 +1,7 @@
 //! A single owner for the alternate screen, keyboard and password prompt.
 //! Stream updates arrive through Show while the same session future runs.
 mod editor;
+mod settings;
 pub(super) mod state;
 pub(super) mod theme;
 pub(super) mod view;
@@ -26,6 +27,8 @@ use super::{
     Interrupt, Session, Show, Style, Term,
     session::panel::{Action, Outcome},
 };
+use api::screen::GuardRequest as Request;
+use application::screen::ScreenGuard;
 use state::State;
 use theme::Theme;
 
@@ -102,7 +105,27 @@ impl Drop for Guard {
 /// A system appearance change is a redraw, never a synthetic keystroke.
 /// In manual or monochrome mode there is no polling while idle.
 fn read(theme: &Theme, light: bool) -> io::Result<Option<Event>> {
-    while theme.watching() && !event::poll(Duration::from_millis(250))? {
+    read_until(theme, light, None)
+}
+
+fn read_until(
+    theme: &Theme,
+    light: bool,
+    guard: Option<&ScreenGuard>,
+) -> io::Result<Option<Event>> {
+    loop {
+        let interval = match (theme.watching(), guard.and_then(ScreenGuard::remaining)) {
+            (_, Some(d)) if d.is_zero() => return Ok(None),
+            (true, deadline) => deadline
+                .unwrap_or(Duration::MAX)
+                .min(Duration::from_millis(250)),
+            (false, Some(d)) => d.min(Duration::from_secs(1)),
+            (false, None) => break,
+        };
+        if event::poll(interval)? {
+            break;
+        }
+
         if light != theme.light() {
             return Ok(None);
         }
@@ -126,7 +149,7 @@ fn secret(screen: &Mutex<Terminal<impl Backend>>, prompt: &str, theme: &Theme) -
         match event {
             Event::Key(key) if key.kind != KeyEventKind::Release => match key.code {
                 KeyCode::Esc => return None,
-                KeyCode::Enter => return (!password.is_empty()).then_some(password),
+                KeyCode::Enter if !password.is_empty() => return Some(password),
                 KeyCode::Backspace => {
                     password.pop();
                 }
@@ -185,6 +208,50 @@ fn update(screen: &Mutex<DefaultTerminal>, ui: &mut State) -> io::Result<()> {
     Ok(())
 }
 
+fn interaction(event: &Event) -> bool {
+    matches!(event, Event::Key(k) if k.kind!=KeyEventKind::Release)
+        || matches!(
+            event,
+            Event::Paste(_)
+                | Event::Mouse(event::MouseEvent {
+                    kind: MouseEventKind::Down(_)
+                        | MouseEventKind::ScrollUp
+                        | MouseEventKind::ScrollDown,
+                    ..
+                })
+        )
+}
+
+fn unlock(
+    session: &Session,
+    screen: &Mutex<DefaultTerminal>,
+    guard: &mut ScreenGuard,
+    ui: &State,
+) -> bool {
+    let title = ui.label("unlock.title", "Enter your password", "请输入密码");
+    let exit = ui.label("tui.exit", "Exit", "退出");
+    let title = format!("{title}   ·   Esc {exit}");
+    let mut prompt = title.clone();
+    loop {
+        let Some(password) = secret(screen, &prompt, &ui.theme) else {
+            return false;
+        };
+        let error = match session.verify_screen(guard, password) {
+            Ok(()) => return true,
+            Err(e) if e == "wrong" => {
+                ui.label("error.wrong_password", "Wrong password.", "密码不对。")
+            }
+            Err(e) if e == "wait" => ui.label("lock.wait", "Try again later.", "请稍后重试。"),
+            _ => ui.label(
+                "lock.failed",
+                "Cannot verify the save.",
+                "暂时无法验证存档。",
+            ),
+        };
+        prompt = format!("{error}\n{title}");
+    }
+}
+
 pub async fn run(
     mut session: Session,
     output: Output,
@@ -210,8 +277,27 @@ pub async fn run(
         secret(&prompts, prompt, &prompt_theme)
     }));
     let mut ui = State::new(corpus, names, completions, theme);
+    let mut guard = session.screen_guard();
+    session.bind_screen(&mut guard)?;
     let mut next = Some(Action::Start(person));
     while !ui.quit {
+        if let Some(minutes) = ui.interval.take() {
+            let saved = guard.run(Request::Idle { minutes }, None).is_ok();
+            ui.saved_interval(minutes, saved);
+        }
+        guard
+            .run(
+                if std::mem::take(&mut ui.lock_now) {
+                    Request::Lock
+                } else {
+                    Request::Status
+                },
+                None,
+            )
+            .expect("status cannot fail");
+        if guard.is_locked() && !unlock(&session, &screen, &mut guard, &ui) {
+            break;
+        }
         if let Some(action) = next.take() {
             ui.busy = true;
             ui.offset = 0;
@@ -241,8 +327,28 @@ pub async fn run(
                             let delta = output.live.take();
                             redraw |= !delta.is_empty() || light != ui.theme.light();
                             ui.stream.push_str(&editor::clean(&delta));
+                            let was_locked = guard.is_locked();
+                            let _=guard.run(Request::Status,None);
                             while event::poll(Duration::ZERO)? {
-                                redraw |= busy_event(&mut ui, event::read()?, composing, &interrupt);
+                                let input=event::read()?;
+                                if matches!(input,Event::Key(k) if control(k,'l')) {
+                                    let _=guard.run(Request::Lock,None);
+                                }
+                                if interaction(&input) { let _=guard.run(Request::Activity,None); }
+                                if guard.is_locked() {
+                                    if matches!(input,Event::Key(k) if control(k,'c') || control(k,'d')) {interrupt.hit();}
+                                    redraw |= matches!(input,Event::Resize(..));
+                                    continue;
+                                }
+                                redraw |= busy_event(&mut ui, input, composing, &interrupt);
+                            }
+                            if guard.is_locked() {
+                                if !was_locked || redraw {
+                                    screen.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+                                        .draw(|f| view::password(f,&ui.label("tui.locked","Locked  ·  Ctrl C to cancel the active task","已锁定  ·  Ctrl C 取消当前任务"), &ui.theme))?;
+                                    redraw=false;
+                                }
+                                continue;
                             }
                             if redraw {
                                 light = ui.theme.light();
@@ -256,6 +362,7 @@ pub async fn run(
             if matches!(outcome, Outcome::Quit) || ui.quit {
                 break;
             }
+            session.bind_screen(&mut guard)?;
             let panel = session.panel().await;
             output.live.take();
             let mut text = output.command.take();
@@ -266,13 +373,23 @@ pub async fn run(
                 text = format!("{}\n\n{}", ui.shortcuts(), text);
             }
             ui.finish(panel, outcome, text, session.take_prefill());
+            continue;
         }
+        let status = guard.status();
+        ui.protected = status.enabled;
+        ui.minutes = status.minutes;
         let light = ui.theme.light();
         update(&screen, &mut ui)?;
         // In a collapsed window, only exit and resize are safe. In particular
         // an invisible draft or confirmation must not be submitted.
         let collapsed = ui.collapsed;
-        while let Some(event) = read(&ui.theme, light)? {
+        while let Some(event) = read_until(&ui.theme, light, Some(&guard))? {
+            if interaction(&event) {
+                let _ = guard.run(Request::Activity, None);
+                if guard.is_locked() {
+                    break;
+                }
+            }
             match event {
                 Event::Resize(..) => break,
                 Event::Key(key) if collapsed && control(key, 'd') => return Ok(()),

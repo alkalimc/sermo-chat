@@ -1,5 +1,6 @@
 //! Cell-based layout. The frame is rebuilt on input, resize or a stream
 //! update. Neither background tasks nor the editor write to the terminal.
+mod settings;
 use ratatui::{
     Frame,
     layout::{Position, Rect},
@@ -31,6 +32,8 @@ struct Palette {
     other: Style,
     stamp_own: Style,
     warn: Style,
+    danger: Style,
+    band: Style,
 }
 
 fn bold(s: Style) -> Style {
@@ -39,36 +42,33 @@ fn bold(s: Style) -> Style {
 
 impl Palette {
     fn new(theme: &Theme) -> Self {
-        let light = theme.light();
-        let color = theme.color;
-        // Desktop surface and text pairs from the host's theme.
-        let rgb = |n: u32| Color::Rgb((n >> 16) as u8, (n >> 8) as u8, n as u8);
-        let tone = |dark, day| {
-            if color {
-                rgb(if light { day } else { dark })
+        let c = theme.tones();
+        let tone = |n: u32| {
+            if theme.color {
+                Color::Rgb((n >> 16) as u8, (n >> 8) as u8, n as u8)
             } else {
                 Color::Reset
             }
         };
-        let ink = Style::default().fg(tone(0xf2f4f5, 0x1a2229));
-        let other = ink.bg(tone(0x2d3439, 0xffffff));
+        let fg = |n| Style::default().fg(tone(n));
+        let ink = fg(c.ink);
         Self {
-            base: ink.bg(tone(0x18191d, 0xe5ebef)),
-            panel: ink.bg(tone(0x282d31, 0xffffff)),
-            field: ink.bg(tone(0x3c434b, 0xf2f5f7)),
-            muted: Style::default().fg(tone(0xadb5bf, 0x566570)),
-            accent: bold(Style::default().fg(tone(0x3ee2cc, 0x0b6f66))),
-            selected: if color {
-                Style::default()
-                    .fg(rgb(0xffffff))
-                    .bg(tone(0x00796b, 0x0b7a6f))
+            base: ink.bg(tone(c.bg)),
+            panel: ink.bg(tone(c.panel)),
+            field: ink.bg(tone(c.field)),
+            muted: fg(c.muted),
+            accent: bold(fg(c.accent)),
+            selected: if theme.color {
+                fg(c.accent_ink).bg(tone(c.accent_fill))
             } else {
                 ink.add_modifier(Modifier::REVERSED)
             },
-            own: ink.bg(tone(0x17524c, 0xd4f0e5)),
-            other,
-            stamp_own: Style::default().fg(tone(0xcfe7e3, 0x2f4a43)),
-            warn: bold(Style::default().fg(tone(0xf0b36a, 0xa3261b))),
+            own: ink.bg(tone(c.own)),
+            other: ink.bg(tone(c.other)),
+            stamp_own: fg(c.stamp_own),
+            warn: bold(fg(c.warn)),
+            danger: fg(c.danger),
+            band: ink.bg(tone(c.band)),
         }
     }
 }
@@ -231,21 +231,33 @@ fn welcome(f: &mut Frame, r: Rect, a: &mut State, p: &Palette) {
     };
     center(f, r, top + 2, &title, bold(p.base));
     let x = r.x + r.width.saturating_sub(22) / 2;
-    for (i, (key, text)) in [
-        ("Ctrl B", a.label("nav.chats", "Chats", "会话")),
-        ("Ctrl P", a.label("nav.roster", "People", "人物")),
-        ("Ctrl F", a.label("nav.library", "Library", "资料库")),
+    for (i, (key, text, tap)) in [
+        ("Ctrl B", a.label("nav.chats", "Chats", "会话"), ctrl('b')),
+        ("Ctrl P", a.label("nav.roster", "People", "人物"), ctrl('p')),
+        (
+            "Ctrl F",
+            a.label("nav.library", "Library", "资料库"),
+            ctrl('f'),
+        ),
         (
             "Ctrl K",
             a.label("tui.actions", "Quick actions", "快捷操作"),
+            ctrl('k'),
+        ),
+        (
+            "F4",
+            a.label("menu.settings", "Settings", "设置"),
+            Tap::Shortcut(KeyCode::F(4).into()),
         ),
     ]
     .into_iter()
     .enumerate()
     {
         let y = top + 4 + i as u16;
-        a.targets
-            .push((Rect::new(x, r.y + y, 22, 1), ctrl(['b', 'p', 'f', 'k'][i])));
+        if y >= r.height {
+            break;
+        }
+        a.targets.push((Rect::new(x, r.y + y, 22, 1), tap));
         put(f, Rect::new(x, r.y, 7, r.height), y, key, p.accent);
         put(
             f,
@@ -339,7 +351,12 @@ fn rows(
     index: Option<usize>,
 ) -> Vec<(Rect, Tap)> {
     let mut targets = Vec::new();
-    let stride = if r.height >= 10 { 2 } else { 1 };
+    let chats = !a.panel.picking && a.menu.as_ref().is_none_or(|menu| menu.mode == Mode::Chats);
+    let stride = if r.height >= 10 && !(chats && a.theme.compact) {
+        2
+    } else {
+        1
+    };
     let count = (r.height / stride) as usize;
     let start = index
         .unwrap_or(0)
@@ -444,8 +461,6 @@ fn menu(f: &mut Frame, a: &mut State, p: &Palette) {
     a.targets.clear();
     a.targets.push((area, Tap::Close));
     a.targets.push((r, Tap::Ignore));
-    // Obscure the old timeline behind the selector, even in monochrome.
-    fill(f, area, p.base);
     fill(f, r, p.panel);
     let title = match m.mode {
         Mode::Chats if a.panel.picking => a.label("settings.page.saves", "Saves", "存档"),
@@ -576,6 +591,14 @@ pub fn draw(f: &mut Frame, a: &mut State) {
         put(f, screen, 0, "Sermo · 28×9 · Ctrl D", p.accent);
         return;
     }
+    if a.settings.is_some() && !a.busy {
+        settings::draw(f, a, &p);
+        return;
+    }
+    if a.menu.is_some() && !a.busy {
+        menu(f, a, &p);
+        return;
+    }
     let side = if w >= 80 { (w / 4).clamp(25, 36) } else { 0 };
     let head = Rect::new(0, 0, w, 1);
     fill(f, head, p.panel);
@@ -594,6 +617,10 @@ pub fn draw(f: &mut Frame, a: &mut State) {
     .join("  ·  ");
     let status = clipped(&status, (w - 15) as usize);
     let left = w - status.width() as u16 - 2;
+    if a.protected {
+        put(f, Rect::new(10, 0, 2, 1), 0, "^L", p.accent);
+        a.targets.push((Rect::new(9, 0, 4, 1), ctrl('l')));
+    }
     if left > 22 {
         put(f, Rect::new(14, 0, left - 16, 1), 0, &a.corpus, p.muted);
     }
@@ -722,6 +749,11 @@ pub fn draw(f: &mut Frame, a: &mut State) {
                 a.label("tui.help.short", "Help", "帮助"),
                 Tap::Shortcut(KeyCode::F(1).into()),
             ),
+            (
+                "F4",
+                a.label("menu.settings", "Settings", "设置"),
+                Tap::Shortcut(KeyCode::F(4).into()),
+            ),
             ("^B", a.label("nav.chats", "Chats", "会话"), ctrl('b')),
             (
                 "^S",
@@ -783,7 +815,6 @@ pub fn draw(f: &mut Frame, a: &mut State) {
                 put(f, inset(r, 2), 0, &c.display, bg);
             }
         }
-        menu(f, a, &p);
     }
 }
 

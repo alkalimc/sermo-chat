@@ -105,7 +105,7 @@ def check_layers(policy, test_support=None):
         if name != "sermo":
             require(
                 not any(
-                    d.startswith("tauri")
+                    d.startswith(("tauri", "objc2"))
                     or d in {"specta-typescript", "mac-notification-sys"}
                     for d in deps
                 ),

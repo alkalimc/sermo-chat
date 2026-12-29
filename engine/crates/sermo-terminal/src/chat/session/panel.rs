@@ -75,6 +75,34 @@ pub enum Outcome {
 }
 
 impl Session {
+    pub(in crate::chat) fn screen_guard(&self) -> application::screen::ScreenGuard {
+        application::screen::ScreenGuard::load(self.engine.home().root())
+    }
+
+    pub(in crate::chat) fn bind_screen(
+        &self,
+        guard: &mut application::screen::ScreenGuard,
+    ) -> anyhow::Result<()> {
+        let target = self
+            .engine
+            .protected_session()
+            .map_err(|_| anyhow::anyhow!("Cannot check the selected save"))?;
+        guard.reconcile(application::screen::Selection::Committed, Some(target));
+        Ok(())
+    }
+
+    pub(in crate::chat) fn verify_screen(
+        &self,
+        guard: &mut application::screen::ScreenGuard,
+        password: String,
+    ) -> Result<(), String> {
+        let req = api::screen::GuardRequest::Unlock { password };
+        let generation = guard.challenge(&req)?;
+        let result =
+            application::screen::ScreenGuard::verify(&self.engine, &req, generation, || false)?;
+        guard.run(req, Some(result))
+    }
+
     pub fn screen_setup(&mut self, secret: Secret) -> (Arc<Names>, Completions) {
         self.secret = secret;
         self.show.follow(None);

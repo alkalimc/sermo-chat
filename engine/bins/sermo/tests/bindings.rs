@@ -1,5 +1,7 @@
 //! Check the checked-in bindings without changing the UI checkout.
 
+#[path = "bindings/palette.rs"]
+mod palette;
 use std::fs;
 use std::path::PathBuf;
 
@@ -7,6 +9,35 @@ use std::path::PathBuf;
 fn export_bindings() {
     let path = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("run with cargo test"))
         .join("../../../frontend/ui/src/api/gen.ts");
+    use api::interface::*;
+    let css = path.parent().unwrap().join("../styles/tokens.css");
+    let colors = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../crates/sermo-terminal/src/chat/tui/theme/colors.rs");
+    let generated = palette::render(&fs::read_to_string(css).unwrap());
+    if std::env::var("SERMO_UPDATE_BINDINGS").as_deref() == Ok("1") {
+        fs::write(&colors, &generated).unwrap();
+    }
+    assert_eq!(
+        fs::read_to_string(colors).unwrap(),
+        generated,
+        "regenerate the terminal colors"
+    );
+    let interface = path.parent().unwrap().join("../lib/interface.ts");
+    let contract = format!(
+        "// Generated from api::interface by cargo test -p sermo --test bindings.\nexport const settings = {} as const;\nexport const intervals = {:?} as const;\nexport const customMinutes = {};\nexport const maxMinutes = {};\n",
+        serde_json::to_string(SETTINGS).unwrap(),
+        INTERVALS,
+        CUSTOM_MINUTES,
+        MAX_MINUTES
+    );
+    if std::env::var("SERMO_UPDATE_BINDINGS").as_deref() == Ok("1") {
+        fs::write(&interface, &contract).unwrap();
+    }
+    assert_eq!(
+        fs::read_to_string(interface).unwrap(),
+        contract,
+        "regenerate the shared client settings"
+    );
     let shortcuts = path.parent().unwrap().join("../lib/shortcuts.json");
     let defaults = include_str!("../../../crates/application/src/engine/shortcuts.json");
     if std::env::var("SERMO_UPDATE_BINDINGS").as_deref() == Ok("1") {

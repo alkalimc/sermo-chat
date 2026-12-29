@@ -200,6 +200,11 @@ pub fn check_settings(home: &Home) -> ApiResult<()> {
 impl Engine {
     /// Only the allowlisted presentation preferences, even before a save opens.
     pub fn device_preferences(home: &Home) -> ApiResult<String> {
+        Ok(Self::presentation(home)?.to_string())
+    }
+
+    /// The same validated projection for native clients without a JSON round trip.
+    pub fn presentation(home: &Home) -> ApiResult<Value> {
         let mut obj = serde_json::Map::new();
         let file = config_file::read(home.root()).map_err(io)?;
         for key in DESKTOP {
@@ -210,7 +215,17 @@ impl Engine {
                 }
             }
         }
-        Ok(Value::Object(obj).to_string())
+        Ok(Value::Object(obj))
+    }
+
+    /// Patch only the requested fields. Keep preferences owned by other versions.
+    pub fn patch_appearance(home: &Home, fields: &Value) -> ApiResult<()> {
+        if !valid("appearance", fields) {
+            return Err(ApiError::Invalid {
+                field: "appearance".into(),
+            });
+        }
+        config_file::update_group(home.root(), "appearance", fields).map_err(io)
     }
     pub(super) fn update_device(&self, key: &str, raw: &str) -> ApiResult<()> {
         let invalid = || ApiError::Invalid {

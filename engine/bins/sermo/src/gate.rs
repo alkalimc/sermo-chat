@@ -1,175 +1,30 @@
 //! A desktop session may be covered while its encrypted save stays open for
 //! background work. There is exactly one credential, owned by the save.
-use serde::{Deserialize, Serialize};
+use api::screen::{GuardRequest, GuardState};
+use application::screen::{ScreenGuard, Selection};
 use std::{
-    path::{Path, PathBuf},
+    path::Path,
     sync::Mutex,
-    time::{Duration, Instant, SystemTime},
+    time::{Duration, SystemTime},
 };
 use tauri::{AppHandle, Emitter, Manager};
 
-#[derive(Deserialize, specta::Type)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum GuardRequest {
-    Status,
-    Activity,
-    Lock,
-    Unlock { password: String },
-    Idle { minutes: u32 },
-}
-
-impl Drop for GuardRequest {
-    fn drop(&mut self) {
-        if let Self::Unlock { password } = self {
-            zeroize::Zeroize::zeroize(password);
-        }
+#[cfg(target_os = "macos")]
+mod biometry;
+#[cfg(not(target_os = "macos"))]
+mod biometry {
+    pub fn available() -> bool {
+        false
     }
-}
-
-#[derive(Clone, PartialEq, Serialize, specta::Type)]
-pub struct GuardState {
-    pub enabled: bool,
-    pub locked: bool,
-    pub minutes: u32,
-    pub save: Option<String>,
-}
-
-struct State {
-    root: PathBuf,
-    target: Option<(String, String)>,
-    minutes: u32,
-    locked: bool,
-    pending_commit: bool,
-    last: Instant,
-    wall: SystemTime,
-    failures: u32,
-    retry_at: Instant,
-}
-impl State {
-    fn load(root: &Path) -> Self {
-        let minutes = application::home::Home::new(root)
-            .auto_lock_minutes()
-            .filter(|&n| valid_interval(n))
-            .unwrap_or(15);
-        Self {
-            root: root.to_owned(),
-            minutes,
-            target: None,
-            locked: false,
-            pending_commit: false,
-            last: Instant::now(),
-            wall: SystemTime::now(),
-            failures: 0,
-            retry_at: Instant::now(),
-        }
+    pub fn authenticate() -> bool {
+        false
     }
-    fn status(&self) -> GuardState {
-        GuardState {
-            enabled: self.target.is_some(),
-            locked: self.locked,
-            minutes: self.minutes,
-            save: self
-                .target
-                .as_ref()
-                .filter(|_| self.locked)
-                .map(|t| t.1.clone()),
-        }
-    }
-    fn select(&mut self, target: Option<(String, String)>) {
-        if self.target != target {
-            // Preserve an idle/manual lock across a committed switch to
-            // another encrypted selection. Only its new key may unlock it.
-            self.locked &= target.is_some();
-            self.target = target;
-            self.failures = 0;
-            self.retry_at = Instant::now();
-            self.touch();
-        }
-    }
-    fn reconcile(&mut self, sync: Selection, selected: Option<Option<(String, String)>>) {
-        // Another switch may hold the engine lease just after a commit.
-        // Keep its authority to rebind a locked session until we get a definite answer.
-        self.pending_commit |= sync == Selection::Committed;
-        if let Some(target) = selected {
-            if !self.locked || self.pending_commit {
-                self.select(target);
-            }
-            self.pending_commit = false;
-        }
-    }
-    fn touch(&mut self) {
-        self.last = Instant::now();
-        self.wall = SystemTime::now();
-    }
-    fn expire(&mut self) {
-        let timeout = Duration::from_secs(u64::from(self.minutes) * 60);
-        if self.target.is_some()
-            && !timeout.is_zero()
-            && (self.last.elapsed() >= timeout
-                || self.wall.elapsed().is_ok_and(|elapsed| elapsed >= timeout))
-        {
-            self.locked = true;
-        }
-    }
-    fn run(
-        &mut self,
-        request: GuardRequest,
-        verified: Option<(String, bool)>,
-    ) -> Result<(), String> {
-        self.expire();
-        match request {
-            GuardRequest::Status => (),
-            GuardRequest::Activity if !self.locked => self.touch(),
-            GuardRequest::Activity => (),
-            GuardRequest::Lock => self.locked = self.target.is_some(),
-            GuardRequest::Unlock { .. } => {
-                let (generation, ok) = verified.ok_or("locked")?;
-                if !self.locked || self.target.as_ref().is_none_or(|t| t.0 != generation) {
-                    return Err("locked".into());
-                }
-                if !ok {
-                    self.failures = self.failures.saturating_add(1);
-                    if self.failures >= 5 {
-                        self.retry_at = Instant::now()
-                            + Duration::from_secs(5u64 << (self.failures - 5).min(4));
-                    }
-                    return Err("wrong".into());
-                }
-                self.failures = 0;
-                self.touch();
-                self.locked = false;
-            }
-            GuardRequest::Idle { minutes } => {
-                if self.locked || self.target.is_none() || !valid_interval(minutes) {
-                    return Err("invalid".into());
-                }
-                application::home::Home::new(&self.root)
-                    .set_auto_lock_minutes(minutes)
-                    .map_err(|_| "io")?;
-                self.minutes = minutes;
-                self.touch();
-            }
-        }
-        Ok(())
-    }
-}
-
-fn valid_interval(n: u32) -> bool {
-    matches!(n, 0 | 1 | 5 | 15 | 30 | 60 | 300)
 }
 
 struct Gate {
-    state: Mutex<State>,
+    state: Mutex<ScreenGuard>,
     verifying: Mutex<()>,
     selecting: Mutex<()>,
-}
-
-#[derive(Clone, Copy, PartialEq)]
-enum Selection {
-    Keep,
-    Refresh,
-    Retry,
-    Committed,
 }
 
 pub fn refresh(app: &AppHandle, committed: bool) {
@@ -186,25 +41,21 @@ fn request(app: &AppHandle, req: GuardRequest, sync: Selection) -> Result<GuardS
     // SQLCipher verification can take time. Never hold the gate or a UI
     // thread while opening the read-only connection.
     let _serial;
-    let verified = if let GuardRequest::Unlock { password } = &req {
+    let verified = if matches!(
+        req,
+        GuardRequest::Biometric
+            | GuardRequest::TouchId { enabled: true }
+            | GuardRequest::Unlock { .. }
+    ) {
         _serial = gate.verifying.try_lock().map_err(|_| "wait")?;
-        let generation = {
-            let state = gate.state.lock().map_err(|_| "io")?;
-            if !state.locked {
-                return Err("locked".into());
-            }
-            if Instant::now() < state.retry_at {
-                return Err("wait".into());
-            }
-            state.target.as_ref().ok_or("locked")?.0.clone()
-        };
+        let generation = gate.state.lock().map_err(|_| "io")?.challenge(&req)?;
         let engine = crate::shell::active_engine(app).ok_or("io")?;
-        let ok = match engine.verify_session(&generation, password) {
-            Ok(()) => true,
-            Err(api::ApiError::WrongPassword) => false,
-            Err(_) => return Err("io".into()),
-        };
-        Some((generation, ok))
+        Some(ScreenGuard::verify(
+            &engine,
+            &req,
+            generation,
+            biometry::authenticate,
+        )?)
     } else {
         None
     };
@@ -213,7 +64,7 @@ fn request(app: &AppHandle, req: GuardRequest, sync: Selection) -> Result<GuardS
         .then(|| gate.selecting.lock().map_err(|_| "io"))
         .transpose()?;
     let query = _selection.is_some()
-        && (sync != Selection::Retry || gate.state.lock().map_err(|_| "io")?.pending_commit);
+        && (sync != Selection::Retry || gate.state.lock().map_err(|_| "io")?.pending_commit());
     let selected = query
         .then(|| crate::shell::active_engine(app))
         .flatten()
@@ -224,7 +75,7 @@ fn request(app: &AppHandle, req: GuardRequest, sync: Selection) -> Result<GuardS
     state.reconcile(sync, selected);
     let answer = state.run(req, verified);
     let status = state.status();
-    let state_dir = (before.locked != status.locked).then(|| state.root.clone());
+    let state_dir = (before.locked != status.locked).then(|| state.root().to_owned());
     if before != status {
         // Emit in lock order, including interval and configuration changes.
         let _ = app.emit("screen-guard-changed", &status);
@@ -309,7 +160,7 @@ pub fn claim_window(root: &Path) -> std::io::Result<Option<std::fs::File>> {
 pub fn install(app: &AppHandle, root: &Path) {
     let reopen = root.join(REOPEN);
     app.manage(Gate {
-        state: Mutex::new(State::load(root)),
+        state: Mutex::new(ScreenGuard::with_sensor(root, biometry::available)),
         verifying: Mutex::new(()),
         selecting: Mutex::new(()),
     });
@@ -329,7 +180,6 @@ pub fn install(app: &AppHandle, root: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use GuardRequest::*;
     #[test]
     fn second_window_wakes_the_first_for_this_home() {
         let dir = tempfile::tempdir().unwrap();
@@ -339,79 +189,5 @@ mod tests {
         assert!(claim_window(&dir.path().join("other")).unwrap().is_some());
         drop(lease);
         assert!(claim_window(dir.path()).unwrap().is_some());
-    }
-
-    #[test]
-    fn busy_after_commit_retries_even_without_frontend_activity() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut s = State::load(dir.path());
-        s.reconcile(Selection::Committed, None);
-        s.reconcile(Selection::Refresh, None);
-        assert!(s.pending_commit);
-        s.reconcile(Selection::Retry, Some(Some(("first".into(), "one".into()))));
-        assert!(s.status().enabled && !s.pending_commit);
-        s.run(Lock, None).unwrap();
-        s.reconcile(Selection::Committed, None);
-        s.reconcile(Selection::Retry, None);
-        assert!(s.pending_commit && s.locked);
-        s.reconcile(
-            Selection::Retry,
-            Some(Some(("second".into(), "two".into()))),
-        );
-        assert_eq!(s.status().save.as_deref(), Some("two"));
-        assert!(!s.pending_commit);
-        s.reconcile(Selection::Refresh, Some(None));
-        assert!(s.locked);
-        s.reconcile(Selection::Committed, Some(None));
-        assert!(!s.locked && !s.status().enabled);
-    }
-
-    #[test]
-    fn committed_selection_rebinds_an_in_flight_lock() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut state = State::load(dir.path());
-        state.select(Some(("old".into(), "old save".into())));
-        state.run(Lock, None).unwrap();
-        state.select(Some(("new".into(), "new save".into())));
-        assert!(state.status().locked);
-        assert_eq!(state.status().save.as_deref(), Some("new save"));
-        let unlock = || Unlock {
-            password: String::new(),
-        };
-        assert!(state.run(unlock(), Some(("old".into(), true))).is_err());
-        state.run(unlock(), Some(("new".into(), true))).unwrap();
-        state.run(Lock, None).unwrap();
-        state.select(None);
-        assert!(!state.status().locked && !state.status().enabled);
-    }
-
-    #[test]
-    fn only_a_protected_session_locks_and_only_the_same_session_can_unlock() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut s = State::load(dir.path());
-        s.run(Lock, None).unwrap();
-        assert!(!s.status().locked && !s.status().enabled);
-        s.select(Some(("session".into(), "sample".into())));
-        s.run(Idle { minutes: 1 }, None).unwrap();
-        let raw = std::fs::read_to_string(dir.path().join("settings.toml")).unwrap();
-        assert_eq!(raw.trim(), "auto_lock_minutes = 1");
-        s.wall -= Duration::from_secs(61);
-        s.run(Activity, None).unwrap();
-        assert!(s.status().locked);
-        assert!(s.run(Idle { minutes: 0 }, None).is_err());
-        let unlock = || Unlock {
-            password: String::new(),
-        };
-        assert!(s.run(unlock(), Some(("session".into(), false))).is_err());
-        assert!(s.run(unlock(), Some(("old".into(), true))).is_err());
-        assert!(s.status().locked);
-        s.run(unlock(), Some(("session".into(), true))).unwrap();
-        assert!(!s.status().locked);
-        s.run(Idle { minutes: 0 }, None).unwrap();
-        s.wall -= Duration::from_secs(36000);
-        s.run(Status, None).unwrap();
-        assert!(!s.status().locked);
-        s.select(None);
-        assert!(!s.status().enabled);
     }
 }
