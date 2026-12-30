@@ -233,7 +233,13 @@ The field registry lives in [content.json](../engine/crates/api/src/content.json
 | Source | `locale`, `gender.facet`, `gender.female`, `gender.male`, `host.alias` | Describe the original source, facet values and aliases |
 | World | `host.address`, `host.greeting`, `host.manner`, `world.meeting` | Supply voice, address and setting to the built-in model templates |
 
-A game family supplies a factual first-person biography in `user.summary`. A game with several playable identities can add `user.summary.<id>` entries. Match the stable player portrait key to enable automatic selection. IDs have 1–48 letters, numbers, underscores or hyphens. A translation such as `i18n.en.user.summary.pilot` needs an inherited or local `user.summary.pilot`. A layer may translate an inherited identity before the family merges it. Forge validates the merged declaration.
+A game family supplies a factual third-person biography in `user.summary`. A game with several playable identities can add `user.summary.<id>` entries. Match the stable player portrait key to enable automatic selection. IDs have 1–48 letters, numbers, underscores or hyphens. A translation such as `i18n.en.user.summary.pilot` needs an inherited or local `user.summary.pilot`. A layer may translate an inherited identity before the family merges it. Forge validates the merged declaration.
+
+Describe the player from another participant's perspective. Use stable facts about identity, affiliations, duties and relevant history. Keep shared facts in the base profile and distinguish each playable identity in its own complete entry. A preset must leave the player's personality, feelings, current listener and relationship to that listener open.
+
+The current presets are authored in the packs. For future model-assisted presets, reuse Forge's evidence collection and review workflow for characters and assistants. Produce a separate third-person profile for each identity from attributable sources. Review the claims, point of view, length and consistency across translations before publishing the existing fields. No endpoint is needed at runtime.
+
+A private session presents the speaker's persona, then the listener and their relationship, then the listener's profile. The client labels a preset as background and attributes a custom introduction to its author. A shared room may include a profile without assigning a listener.
 
 The save keeps the identity ID and an optional user override. Selecting another portrait updates the inherited biography while preserving custom text. An override needs at least four letters or numbers and at most 200 Unicode code points after trimming. The editor offers correction or a return to the preset. Missing presets in older folios leave the field optional. The model reads the source biography independently of the interface language.
 

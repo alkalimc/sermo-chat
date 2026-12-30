@@ -37,10 +37,6 @@ pub fn speech_only(ctx: &Ctx<'_>) -> String {
 
 fn speech_parts(ctx: &Ctx<'_>, rules: &str) -> Vec<String> {
     let mut parts = vec![ctx.fill(rules, &[])];
-    // The user's words go in as written, so the line is filled, never substituted into.
-    if let Some(about) = ctx.wording.biography(ctx.names) {
-        parts.push(ctx.fill("harness.about", &[("about", about)]));
-    }
     parts.push(ctx.fill(
         if rules == "harness.rules.host" {
             "harness.output.host"
@@ -50,6 +46,29 @@ fn speech_parts(ctx: &Ctx<'_>, rules: &str) -> Vec<String> {
         &[("open", ctx.scene.0), ("close", ctx.scene.1)],
     ));
     parts
+}
+
+/// The player's profile follows the speaker's persona and current address.
+/// A room can introduce the player without choosing whom everyone replies to.
+pub fn player_context(ctx: &Ctx<'_>, address: Option<String>) -> Option<String> {
+    let Some(about) = ctx.wording.biography(ctx.names) else {
+        return address;
+    };
+    // User text is a value. Never apply placeholder substitution to it.
+    let key = if ctx.names.about().is_some() {
+        "harness.about"
+    } else {
+        "harness.profile"
+    };
+    let intro = ctx.fill(key, &[("about", about)]);
+    Some(match address {
+        Some(mut text) => {
+            text.push_str("\n\n");
+            text.push_str(&intro);
+            text
+        }
+        None => intro,
+    })
 }
 
 /// Block A: the global static text, identical for every person of this user. A group's
@@ -138,13 +157,16 @@ pub fn block_a_host(
     let mut parts = vec![
         block_a_with(ctx, "harness.rules.host", false, false),
         host_heading(ctx, host_name),
-        crate::relationship::host_listener(ctx),
     ];
     for layer in [&layers.in_world, &layers.meta] {
         if !layer.trim().is_empty() {
             parts.push(ctx.names.sub(layer.trim()).into_owned());
         }
     }
+    parts.extend(player_context(
+        ctx,
+        Some(crate::relationship::host_listener(ctx)),
+    ));
     parts.push(ctx.fill("harness.host.manner", &[]));
     parts.push(guide(ctx, frontend));
     parts.join("\n\n")
@@ -232,10 +254,25 @@ pub fn block_b(ctx: &Ctx<'_>, members: &[Member<'_>]) -> String {
         .join("\n\n")
 }
 
+/// Keep the address and profile with the participants. Block C is scanned
+/// for memory references, which player text must never create or revoke.
+pub fn block_b_with_player(
+    ctx: &Ctx<'_>,
+    members: &[Member<'_>],
+    address: Option<String>,
+) -> String {
+    let mut text = block_b(ctx, members);
+    if let Some(profile) = player_context(ctx, address) {
+        if !text.is_empty() {
+            text.push_str("\n\n");
+        }
+        text.push_str(&profile);
+    }
+    text
+}
+
 /// What block C opens with.
 pub struct Opening<'a> {
-    /// Only for a fixed speaker and listener. Never shared between members.
-    pub address: Option<&'a str>,
     pub topic: Option<&'a str>,
     /// Memories the readers may all see, oldest first; `shared` when several read them.
     pub memories: &'a [Fact],
@@ -317,9 +354,6 @@ pub fn memory_line(ctx: &Ctx<'_>, f: &Fact, day: Option<&str>, due: Option<&str>
 /// Block C.
 pub fn block_c(ctx: &Ctx<'_>, o: &Opening<'_>) -> String {
     let mut parts = Vec::new();
-    if let Some(address) = o.address {
-        parts.push(address.to_owned());
-    }
     if let Some(t) = o.topic.filter(|t| !t.trim().is_empty()) {
         parts.push(ctx.fill("harness.topic", &[("topic", t.trim())]));
     }
@@ -1569,8 +1603,13 @@ mod tests {
         assert!(b.contains("Archivist") && !b.contains("Captain"));
         assert_eq!(a.matches("I sail.").count(), 1);
         let sky = n.clone().with_player(Some("sky".into()));
-        let player = block_a(&Ctx { names: &sky, ..ctx }, false, false);
-        assert!(player.contains("I navigate.") && !player.contains("I sail."));
+        let flight = Ctx { names: &sky, ..ctx };
+        let player = player_context(&flight, None).unwrap();
+        assert_eq!(player, "Profile of Rhea\nI navigate.");
+        assert!(!block_a(&flight, false, false).contains("I navigate."));
+        assert!(!block_a(&flight, true, false).contains("I navigate."));
+        assert!(a.find("META").unwrap() < a.find("address them as").unwrap());
+        assert!(a.find("address them as").unwrap() < a.find("I sail.").unwrap());
         let visitor = sky.with_about(Some("An apprentice."));
         let custom = Ctx {
             names: &visitor,
@@ -1580,7 +1619,7 @@ mod tests {
             let full = block_a_host(&custom, "H", &layers, front);
             assert!(full.contains("Rhea") && !full.contains("Captain"));
             assert!(
-                full.contains("An apprentice.")
+                full.contains("Rhea says this about themselves: An apprentice.")
                     && !full.contains("I navigate.")
                     && !full.contains("I sail.")
             );
@@ -1662,18 +1701,15 @@ mod tests {
     }
 
     #[test]
-    fn the_bio_goes_in_block_a_as_typed_and_only_when_there_is_one() {
+    fn the_bio_follows_the_address_as_typed_and_only_when_there_is_one() {
         let w = Wording::new(&BTreeMap::new());
         let ctx_for = |names: &Names| {
-            block_a(
-                &Ctx {
-                    wording: &w,
-                    names,
-                    scene: ("*", "*"),
-                },
-                false,
-                false,
-            )
+            let ctx = Ctx {
+                wording: &w,
+                names,
+                scene: ("*", "*"),
+            };
+            player_context(&ctx, Some(crate::relationship::listener(&ctx))).unwrap()
         };
         let none = Names::new("<U>", Some("Rhea"), &w);
         assert!(!ctx_for(&none).contains("about themselves"));
@@ -1686,9 +1722,6 @@ mod tests {
             a.contains("Rhea says this about themselves: Calls me {user} <U>"),
             "{a}"
         );
-        // After the rules, before the output format: a stable place in the cached block.
-        let about = a.find("says this about themselves").unwrap();
-        assert!(about > a.find("is here in person").unwrap());
-        assert!(about < a.find("speech").unwrap());
+        assert!(a.starts_with("Respond to Rhea.\n\nRhea says"));
     }
 }

@@ -199,6 +199,7 @@ const DEFAULTS: &[(&str, &str)] = &[
         "harness.about",
         "{user} says this about themselves: {about}",
     ),
+    ("harness.profile", "Profile of {user}\n{about}"),
     ("harness.persona", "## {name}"),
     (
         "harness.lines",

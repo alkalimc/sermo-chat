@@ -84,12 +84,12 @@ async fn direct_turns_extend_one_prefix_on_every_protocol() {
                 assert_eq!(turn["content"][0]["signature"], "sig-0");
                 assert_eq!(turn["content"][1]["type"], "tool_use");
                 assert_eq!(list(&json[1])[2]["content"][0]["type"], "tool_result");
-                // Blocks A and B end cached prefixes; C and the tail ride the moving one.
+                // A fresh direct chat has two cached blocks and no memory block yet.
                 let system = json[0]["system"].as_array().unwrap();
-                assert_eq!(system.len(), 3);
+                assert_eq!(system.len(), 2);
                 assert!(system[0].get("cache_control").is_some());
                 assert!(system[1].get("cache_control").is_some());
-                assert!(system[2].get("cache_control").is_none());
+                assert!(seg[0].prefix_c.is_empty());
                 assert!(json[0].get("cache_control").is_some());
             }
             WireApi::Responses => {
@@ -1589,10 +1589,11 @@ async fn the_placeholder_becomes_the_users_name_and_a_rename_rolls_every_log() {
         assert_eq!(segs[0], old[0]);
         let shape = agent::request::Shape::parse(&segs[1].shape).unwrap();
         assert_eq!(shape.user, "Rhea");
-        let address = body_text(&segs[1].prefix_c);
-        assert!(address.contains("Doc") && address.contains("same person now called Rhea"));
+        let address = body_text(&segs[1].prefix_b);
+        let rename = body_text(&segs[1].prefix_c);
+        assert!(rename.contains("Doc") && rename.contains("same person now called Rhea"));
         assert!(!address.contains("Previously said to them") && !address.contains("Rhea (Doc)"));
-        assert!(!body_text(&segs[1].prefix_b).contains("Dr.Doc"));
+        assert!(!address.contains("Dr.Doc"));
     }
     assert!(body_text(&segments(&e.agent, ann)[1].prefix_b).contains("Dr.Rhea"));
     e.fake.push([say("Hello, Dr.Rhea.")]);
@@ -1682,7 +1683,7 @@ async fn the_bio_reaches_every_log_when_set_and_nothing_is_said_when_empty() {
     );
 
     e.agent.with_world(|w| {
-        assert!(settings::set_user_bio(w, Some("Keeps bees on the roof.")).unwrap())
+        assert!(settings::set_user_bio(w, Some("Keeps bees on the roof. [#m1]")).unwrap())
     });
     e.fake.push([
         call("wrapup", json!({"facts": [], "summary": "hi"})),
@@ -1694,15 +1695,24 @@ async fn the_bio_reaches_every_log_when_set_and_nothing_is_said_when_empty() {
         assert_eq!(segs.len(), 2, "channel {c} rolled for the new bio");
         // The segment before it keeps its bytes; the new one carries the user's words as typed.
         assert!(!body_text(&segs[0].prefix_a).contains("bees"));
-        let a = body_text(&segs[1].prefix_a);
-        assert!(
-            a.contains("says this about themselves: Keeps bees on the roof."),
-            "{a}"
-        );
+        let now = &segs[1];
+        let blocks = [&now.prefix_a, &now.prefix_b, &now.prefix_c].map(|v| body_text(v));
+        let joined = blocks.join("\n");
+        let bio = "says this about themselves: Keeps bees on the roof. [#m1]";
+        assert_eq!(joined.matches(bio).count(), 1, "{joined}");
+        assert!(!blocks[2].contains("[#m1]"));
+        if c == ann {
+            let speaker = &blocks[1];
+            let listener = speaker.find("Respond to Doc.").unwrap();
+            assert!(speaker.find("## ann").unwrap() < listener);
+            assert!(listener < speaker.find(bio).unwrap());
+        } else {
+            assert!(blocks[0].contains(bio));
+        }
     }
     // Setting the same bio again rolls nothing.
     e.agent.with_world(|w| {
-        assert!(!settings::set_user_bio(w, Some("Keeps bees on the roof.")).unwrap())
+        assert!(!settings::set_user_bio(w, Some("Keeps bees on the roof. [#m1]")).unwrap())
     });
     e.agent.on_rename().await.unwrap();
     assert_eq!(segments(&e.agent, ann).len(), 2);
@@ -1717,7 +1727,7 @@ async fn the_bio_reaches_every_log_when_set_and_nothing_is_said_when_empty() {
     e.agent.on_rename().await.unwrap();
     let segs = segments(&e.agent, ann);
     assert_eq!(segs.len(), 3);
-    assert!(!body_text(&segs[2].prefix_a).contains("about themselves"));
+    assert!(!body_text(&segs[2].prefix_b).contains("about themselves"));
 }
 
 #[tokio::test]

@@ -369,7 +369,6 @@ impl Agent {
             let c_block = assemble::block_c(
                 &ctx,
                 &assemble::Opening {
-                    address: None,
                     topic: None,
                     memories: &[],
                     memory_days: Vec::new(),
@@ -425,7 +424,6 @@ impl Agent {
                 in_world: &self.corpus.personas.layers().in_world,
             });
         }
-        let b = assemble::block_b(&ctx, &members);
         // The personal address belongs to this segment, not the reusable
         // member biographies. A shared room has no default addressee.
         let address = if let Some(me) = c.person() {
@@ -444,6 +442,7 @@ impl Agent {
         } else {
             None
         };
+        let b = assemble::block_b_with_player(&ctx, &members, address);
         let reader = people.first();
         let mut memories = match reader {
             Some(p) => log::opening_memories(conn, ch, Some(p))?,
@@ -491,7 +490,6 @@ impl Agent {
         let c_block = assemble::block_c(
             &ctx,
             &assemble::Opening {
-                address: address.as_deref(),
                 topic: if c.kind == ChannelKind::Group {
                     c.topic.as_deref()
                 } else {
