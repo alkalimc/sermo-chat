@@ -268,11 +268,13 @@ def prepare(ctx: Context, subject: str, lex: gates.Lexicons,
     # Rebuild deterministic fields from today's folio even when the model reply is reused.
     local = bool(ctx.gen.identity_fields) and not host
     try:
-        mat = ctx.source.read(subject) if local or ctx.gen.inline_quotes is not None else None
+        # All generators can lose attribution between builds. Keep generation,
+        # resumption and adoption on the same source path.
+        mat = ctx.source.read(subject)
     except ValueError as exc:
         return Outcome(subject, ERROR, reasons=[str(exc)])
     limits = ctx.params
-    if local and mat:
+    if local:
         if mat.speech_units is not None and mat.speech_units < limits.min_own_units:
             store.remove(ctx.db, subject, fields)
             return Outcome(subject, SKIPPED, reasons=["insufficient attributed speech before budgeting"])
@@ -285,34 +287,40 @@ def prepare(ctx: Context, subject: str, lex: gates.Lexicons,
         return gates.check(output, host=host, gen=ctx.gen, lex=lex, p=limits, count=ctx.count,
                            material=mat)
 
-    local_material = mat if local else None
     if not ctx.force:
         version = ctx.adopt or ctx.version_for(subject)
         stored = store.read(ctx.db, subject, fields)
-        if ctx.adopt and (draft := ctx.cache.load(subject, version)) is not None:
-            # Adopt the actual cached draft only after reapplying current local fields.
+        if ctx.adopt:
+            # A version migration cannot certify someone else's speech. Never
+            # restamp the folio alone, or promote an untraceable cached draft.
+            entry = ctx.cache.entry(subject)
+            if (not entry or entry.get("generator_version") != version
+                    or not isinstance(draft := entry.get("output"), dict)
+                    or entry.get("source") != stale.source_of(mat)):
+                return Outcome(subject, ERROR, reasons=["missing or changed evidence for adoption"])
             out = Outcome(subject, RESUMED if stored else RESTORED, output=draft,
                           raw_path=ctx.cache.path(subject), lines=ctx.cache.lines(subject, version))
-            return _settle(ctx, out, judge, fields, local_material=local_material)
+            return _settle(ctx, out, judge, fields, material=mat)
+        if (entry := ctx.cache.entry(subject)) and entry.get("generator_version") == version:
+            source = entry.get("source")
+            if source is not None:
+                diff = stale.compare(source, mat)
+                if diff is None or diff.changed:
+                    return Outcome(subject, ERROR, reasons=["changed evidence, check --stale before restoring"])
         if stored is not None and stored[0] == version:
             lines = store.read_lines(ctx.db, subject)
             out = Outcome(subject, RESUMED, output=stored[1], lines=lines)
-            prior = _settle(ctx, out, judge, fields, local_material=local_material)
-            if prior.status != FAILED or ctx.adopt:
+            prior = _settle(ctx, out, judge, fields, material=mat)
+            if prior.status != FAILED:
                 return prior
         cached = ctx.cache.load(subject, version)
         if cached is not None:
             lines = [] if local or (host and ctx.gen.assistant_brief) else ctx.cache.lines(subject, version)
             out = Outcome(subject, RESTORED, output=cached, raw_path=ctx.cache.path(subject), lines=lines)
-            return _settle(ctx, out, judge, fields, local_material=local_material)
+            return _settle(ctx, out, judge, fields, material=mat)
 
     if ctx.adopt:
         return Outcome(subject, ERROR, reasons=["no compatible roster reply to adopt"])
-    if mat is None:
-        try:
-            mat = ctx.source.read(subject)
-        except ValueError as exc:
-            return Outcome(subject, ERROR, reasons=[str(exc)])
     out = Outcome(subject, WRITTEN, material=mat, lines=references(mat))
     if mat.empty:
         out.status, out.reasons = EMPTY, ["no material to generate from"]
@@ -358,14 +366,14 @@ def conclude(ctx: Context, p: Pending, result: Reply | CallError) -> Outcome:
     out.output, out.attempts = result.output, result.attempts
     out.usage = result.usage + result.wasted
     assert out.material is not None
-    local = out.material if ctx.gen.identity_fields and not p.host else None
-    return _settle(ctx, out, p.judge, p.fields, local_material=local, reply=result)
+    return _settle(ctx, out, p.judge, p.fields, material=out.material, reply=result)
 
 
 def _settle(ctx: Context, out: Outcome, judge: Callable[[dict], gates.Verdict],
-            fields: tuple[str, ...], *, local_material: Material | None,
+            fields: tuple[str, ...], *, material: Material,
             reply: Reply | None = None) -> Outcome:
     assert out.output is not None
+    local_material = material if ctx.gen.identity_fields and out.subject != HOST else None
     original, lines = out.output, out.lines
     out.output, out.lines = assemble(ctx.db, ctx.gen, out.subject, original, lines,
                                      local_material, ctx.params.capability_chars)
@@ -380,13 +388,17 @@ def _settle(ctx: Context, out: Outcome, judge: Callable[[dict], gates.Verdict],
         assert out.material is not None
         out.raw_path = ctx.cache.save(out.subject, version, reply.output, reply.raw,
                                       out.usage.as_dict(), stale.source_of(out.material), lines)
+    relations = material.relations
     if out.status == RESUMED and not ctx.adopt:
-        if original == out.output and lines == out.lines:
+        if (original == out.output and lines == out.lines
+                and store.read_relations(ctx.db, out.subject) == relations):
             return out
         out.status = RESTORED
-    store.write(ctx.db, out.subject, out.output, fields, version, out.lines)
-    if ctx.adopt and out.raw_path is not None:
-        ctx.cache.restamp(out.subject, ctx.adopt, version)
+    # Like a new reply, commit the recoverable cache first. If SQLite is
+    # interrupted, the normal restore path can finish without a paid call.
+    if ctx.adopt and not ctx.cache.restamp(out.subject, ctx.adopt, version, out.lines):
+        return Outcome(out.subject, ERROR, reasons=["cached reply changed during adoption"])
+    store.write(ctx.db, out.subject, out.output, fields, version, out.lines, relations=relations)
     return out
 
 

@@ -988,6 +988,14 @@ def test_a_changed_sent_unit_makes_the_persona_stale(toy, paths, endpoints_file)
     row = res.stale.stale[0]
     assert (row.subject, row.changed, res.stale.new_only) == ("Alice", 1, [])
     assert "| Alice |" in (paths.pack_dir / "persona" / "STALE.md").read_text()
+    restored = run(toy, paths, endpoints_file, ep, only=["Alice"], lookup=key_lookup(None))
+    assert restored.report.outcomes[0].status == ERROR
+    edited = replace(GEN, system=GEN.system + "\n")
+    refused = run(toy, paths, endpoints_file, ep, only=["Alice"], gen=edited, adopt=res.stale.version,
+                  lookup=key_lookup(None))
+    assert refused.report.outcomes[0].status == ERROR and len(ep.requests) == 1
+    assert not rows(paths)
+    assert RawCache(paths.pack_dir / "persona/raw").entry("Alice")["generator_version"] == res.stale.version
 
 
 def test_only_new_units_is_the_weak_signal_listed_apart(toy, paths, endpoints_file):

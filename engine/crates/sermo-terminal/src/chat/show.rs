@@ -118,7 +118,7 @@ impl Names {
         self.corpus.as_ref()
     }
 
-    fn lookup(&self, key: &str) -> Option<String> {
+    pub(super) fn lookup(&self, key: &str) -> Option<String> {
         let words = self.wording.read().unwrap_or_else(|e| e.into_inner());
         super::text::lookup(&words, key).map(|text| {
             if text.contains("{person}") {
@@ -154,6 +154,21 @@ impl Names {
 
     pub fn user(&self) -> String {
         self.user.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    pub fn bio_warning(&self, text: &str) -> Option<String> {
+        if application::valid_bio(text) {
+            None
+        } else if text.trim().chars().count() > application::BIO_MAX {
+            Some(self.say("cli.bio.too_long", &[("max", &application::BIO_MAX)]))
+        } else {
+            Some(self.say("cli.bio.too_short", &[("min", &application::BIO_MIN)]))
+        }
+    }
+
+    pub fn player_summary(&self, id: Option<&str>) -> Option<String> {
+        let words = self.wording.read().unwrap_or_else(|e| e.into_inner());
+        api::vocabulary::player_summary(&words, id).map(str::to_owned)
     }
 
     pub fn host(&self) -> String {

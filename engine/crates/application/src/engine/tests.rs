@@ -461,6 +461,10 @@ fn localized_terms_never_change_protocol_or_application_labels() {
         ("host.alias", "   "),
         ("i18n.en.user.you", "   "),
         ("user.you", "原称呼"),
+        ("user.summary.sky", "我负责领航。"),
+        ("user.summary.sea", "我负责航海。"),
+        ("i18n.en.user.summary.sky", "I navigate."),
+        ("i18n.en.user.summary.unknown", "Forbidden"),
         ("person.noun", "成员"),
         ("i18n.en.person.noun", "Member"),
         ("i18n.zh.person.noun", "人"),
@@ -482,6 +486,15 @@ fn localized_terms_never_change_protocol_or_application_labels() {
     ] {
         let w = interface_entries(&all, language);
         assert_eq!(w["person.noun"], noun);
+        assert_eq!(
+            api::vocabulary::player_summary(&w, Some("sky")),
+            Some(if language == InterfaceLanguage::English {
+                "I navigate."
+            } else {
+                "我负责领航。"
+            })
+        );
+        assert_eq!(w["user.summary.sea"], "我负责航海。");
         assert_eq!(w["host.name"], host);
         assert!(!w.contains_key("host.alias"));
         assert_eq!(
@@ -5505,6 +5518,42 @@ actions=["conversation.interject"]
     assert!(e.permits(&call));
     world::channel::set_mode(&e.w(), group, world::Mode::Disabled).unwrap();
     assert!(!e.permits(&call));
+}
+
+#[tokio::test]
+async fn interactive_creation_publishes_only_a_finished_profile() {
+    let r = rig();
+    let e = &r.engine;
+    let before = e.settings().await.unwrap();
+    let mut profile = before.clone();
+    profile.user_name = Some("New player".into());
+    profile.player_identity = Some("choice".into());
+    profile.birthday = Some(MonthDay { month: 2, day: 29 });
+    let fresh = "story".to_owned();
+    e.check_new_save(fresh.clone()).await.unwrap();
+    let mut invalid = profile.clone();
+    invalid.bio = Some("x".into());
+    assert!(e.create_save(fresh.clone(), invalid, None).await.is_err());
+    let mut bad = png_part();
+    bad.data_base64.clear();
+    assert!(
+        e.create_save(fresh.clone(), profile.clone(), Some(bad))
+            .await
+            .is_err()
+    );
+    assert!(!e.home.save_path(&fresh).exists());
+    e.create_save(fresh.clone(), profile.clone(), Some(png_part()))
+        .await
+        .unwrap();
+    assert_eq!(e.settings().await.unwrap(), before);
+    assert!(matches!(
+        e.create_save(fresh.clone(), before, None).await,
+        Err(ApiError::Exists)
+    ));
+    e.switch_save(fresh).await.unwrap();
+    assert!(!e.app_status().await.unwrap().needs_setup);
+    assert_eq!(e.settings().await.unwrap(), profile);
+    assert!(e.user_avatar().await.unwrap().is_some());
 }
 
 #[tokio::test]

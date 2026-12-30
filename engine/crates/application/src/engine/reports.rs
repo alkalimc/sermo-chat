@@ -157,6 +157,7 @@ impl Engine {
             command,
             "app_status"
                 | "new_save"
+                | "create_save"
                 | "switch_save"
                 | "log_out"
                 | "copy_save"
@@ -296,7 +297,7 @@ impl Engine {
             "set_role" => Some(Role),
             "set_key" => Some(Key),
             "set_network" | "network" => Some(Network),
-            "new_save" => Some(NewSave),
+            "new_save" | "create_save" | "check_new_save" => Some(NewSave),
             "switch_save" => Some(SwitchSave),
             "check_save" => Some(CheckSave),
             "copy_save" => Some(CopySave),
@@ -322,7 +323,7 @@ impl Engine {
             "set_network" | "network" | "set_key" | "test_endpoint" | "fetch_models"
             | "setup_endpoint" | "endpoints" | "set_role" => Area::Endpoint,
             "storage_usage" | "clear_storage" | "export_save" | "import_save" | "new_save"
-            | "switch_save" | "delete_save" => Area::Storage,
+            | "create_save" | "check_new_save" | "switch_save" | "delete_save" => Area::Storage,
             "set_corpus" | "choose_corpus" | "search_corpus" | "read_unit" => Area::Corpus,
             "set_user_avatar"
             | "avatar"

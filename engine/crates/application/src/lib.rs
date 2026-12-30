@@ -10,7 +10,7 @@ pub mod screen;
 pub mod tracking;
 
 pub use engine::{Engine, Ports};
-pub use world::settings::BIO_MAX;
+pub use world::settings::{BIO_MAX, BIO_MIN, valid_bio};
 
 /// Run the same synthetic visibility checks as the storage test suite.
 pub mod leakcheck {

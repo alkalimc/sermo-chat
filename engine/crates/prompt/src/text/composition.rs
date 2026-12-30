@@ -1,7 +1,17 @@
 //! Resolve optional world details against the model catalog exactly once.
 //! Each interpolation handles a single field. Inserted text is never used
 //! as a template for another world field.
-use super::Wording;
+use super::{Names, Wording};
+use std::borrow::Cow;
+
+const INTRO: &[&str] = &["host.intro.app", "host.intro.terminal"];
+const NOTICES: &[&str] = &[
+    "host.quota_exhausted",
+    "host.rate_limited",
+    "host.reminder_failed",
+    "host.reminder_done",
+    "host.away_back",
+];
 
 impl Wording {
     /// Before synthesis, the adapter brief supplies the assistant's identity.
@@ -17,8 +27,32 @@ impl Wording {
         words
     }
 
+    /// A nickname alone preserves the pack's role. A new name and
+    /// biography together can describe a different identity.
+    pub(crate) fn uses_default_role(&self, names: &Names) -> bool {
+        names.about().is_none() || self.term("user.you") == Some(names.user())
+    }
+
+    // Existing packs can include the former title anywhere in their
+    // greeting or fallback brief. Choose neutral client wording for these
+    // complete templates rather than editing the pack's prose or quotations.
+    pub(super) fn template<'a>(&'a self, key: &'a str, names: &Names) -> Cow<'a, str> {
+        if !self.uses_default_role(names) {
+            if INTRO.contains(&key) {
+                return self
+                    .builtin(key)
+                    .replace("{greeting}", self.builtin("host.greeting"))
+                    .into();
+            }
+            if NOTICES.contains(&key) || matches!(key, "harness.host.manner" | "host.greeting") {
+                return self.builtin(key).into();
+            }
+        }
+        self.get(key).into()
+    }
+
     pub(super) fn compose(&mut self) {
-        for key in ["host.intro.app", "host.intro.terminal"] {
+        for &key in INTRO {
             let intro = self
                 .get(key)
                 .replace("{greeting}", self.get("host.greeting"));
@@ -31,13 +65,7 @@ impl Wording {
                 .expect("address template");
             let before = before.replace("{address}", address);
             let after = after.replace("{address}", address);
-            for key in [
-                "host.quota_exhausted",
-                "host.rate_limited",
-                "host.reminder_failed",
-                "host.reminder_done",
-                "host.away_back",
-            ] {
+            for &key in NOTICES {
                 self.entries
                     .insert(key.into(), format!("{before}{}{after}", self.get(key)));
             }

@@ -9,7 +9,7 @@ from tempfile import TemporaryDirectory
 from unicodedata import normalize
 
 from .pack import Pack, WordSource
-from .vocabulary import CONTENT, language_tag, validate_wording
+from .vocabulary import CONTENT, language_tag, profile_keys, validate_wording
 
 _DISPLAY = (*CONTENT["identity"], *CONTENT["localized"])
 
@@ -54,7 +54,7 @@ def _translation(pack: Pack, field: str, target: str, source: str) -> Term:
     # prove that the adapter intentionally approved that spelling.
     if same_language and original:
         return Term(field, original, "source", pack.word_sources.get(field, WordSource(pack.name)), source)
-    keep = original and field in CONTENT["identity"]
+    keep = original and (field in CONTENT["identity"] or field == "user.summary" or field.startswith("user.summary."))
     return Term(field, original if keep else "", "missing", None, "source" if keep else "client")
 
 
@@ -64,7 +64,8 @@ def audit(pack: Pack, languages: Iterable[str] = ()) -> dict[str, tuple[Term, ..
     tags = {language_tag(tag) for tag in languages}
     tags.update(key.split(".")[1] for key in pack.wording if key.startswith("i18n."))
     source = language_tag(pack.wording.get("locale", "en"))
-    return {tag: tuple(_translation(pack, key, tag, source) for key in _DISPLAY)
+    fields = (*_DISPLAY, *profile_keys(pack.wording))
+    return {tag: tuple(_translation(pack, key, tag, source) for key in fields)
             for tag in sorted(tags)}
 
 
@@ -90,7 +91,7 @@ def write_report(pack: Pack, directory: Path, languages: Iterable[str] = ()) -> 
     """Write a deterministic maintainer report and return the number of review items."""
     translations = audit(pack, languages)
     source = []
-    for group in CONTENT.values():
+    for group in (*CONTENT.values(), profile_keys(pack.wording)):
         for field in group:
             if field not in pack.wording:
                 continue

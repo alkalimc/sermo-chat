@@ -13,9 +13,12 @@ pub const MUTED: &str = "channels.muted";
 pub const PINNED: &str = "channels.pinned";
 pub const USER_NAME: &str = "user.name";
 pub const USER_BIRTHDAY: &str = "user.birthday";
+pub const PLAYER_IDENTITY: &str = "user.identity";
 pub const USER_BIO: &str = "user.bio";
 /// The user has been through the first-run questions on this save (answered or skipped).
 pub const USER_INTRODUCED: &str = "user.introduced";
+/// At least a short role, ignoring punctuation and whitespace.
+pub const BIO_MIN: usize = 4;
 /// Longest personal bio, in characters.
 pub const BIO_MAX: usize = 200;
 pub const INTENSITY: &str = "intensity";
@@ -26,6 +29,7 @@ const NOTIFICATIONS: &str = "notifications";
 /// Only profile data travels with the world.
 pub struct Preferences {
     pub user_name: Option<String>,
+    pub player_identity: Option<String>,
     pub birthday: Option<MonthDay>,
     pub bio: Option<String>,
 }
@@ -41,6 +45,7 @@ impl Preferences {
         crate::snapshot(conn, |db| {
             Ok(Self {
                 user_name: user_name(db)?,
+                player_identity: player_identity(db)?,
                 birthday: user_birthday(db)?,
                 bio: user_bio(db)?,
             })
@@ -53,9 +58,28 @@ impl Preferences {
     }
 
     pub fn save_with_avatar(&self, conn: &Connection, avatar: AvatarChange<'_>) -> Result<bool> {
+        self.save_profile(conn, avatar, None)
+    }
+
+    /// The former default address is supplied by the caller's corpus.
+    /// Remember it in the same transaction as a rename, so old summaries
+    /// can still identify the user after reopening a save.
+    pub fn save_profile(
+        &self,
+        conn: &Connection,
+        avatar: AvatarChange<'_>,
+        default: Option<&str>,
+    ) -> Result<bool> {
         crate::atomic(conn, |db| {
-            let renamed = set_user_name(db, self.user_name.as_deref())?;
+            let renamed = rename(db, self.user_name.as_deref(), default)?;
             let rebio = set_user_bio(db, self.bio.as_deref())?;
+            let switched = player_identity(db)? != self.player_identity;
+            if switched {
+                match &self.player_identity {
+                    Some(id) => set(db, PLAYER_IDENTITY, id)?,
+                    None => unset(db, PLAYER_IDENTITY)?,
+                }
+            }
             match &self.birthday {
                 Some(d) => set(db, USER_BIRTHDAY, d)?,
                 None => unset(db, USER_BIRTHDAY)?,
@@ -64,7 +88,7 @@ impl Preferences {
             if let AvatarChange::Replace(image) = avatar {
                 set_user_avatar(db, image)?;
             }
-            Ok(renamed || rebio)
+            Ok(renamed || rebio || (switched && user_bio(db)?.is_none()))
         })
     }
 }
@@ -82,6 +106,7 @@ pub(crate) fn is_known(key: &str) -> bool {
             MUTED,
             USER_BIRTHDAY,
             USER_BIO,
+            PLAYER_IDENTITY,
             USER_INTRODUCED,
             INTENSITY,
             QUIET_HOURS,
@@ -131,24 +156,35 @@ pub fn user_name(conn: &Connection) -> Result<Option<String>> {
 /// rename means every channel must roll over its segment, since sent bytes are never
 /// rewritten and the name reaches the model only through new ones.
 pub fn set_user_name(conn: &Connection, name: Option<&str>) -> Result<bool> {
+    crate::atomic(conn, |db| rename(db, name, None))
+}
+
+fn rename(db: &Connection, name: Option<&str>, default: Option<&str>) -> Result<bool> {
     let name = name.map(str::trim).filter(|n| !n.is_empty());
-    crate::atomic(conn, |db| {
-        let old = user_name(db)?;
-        if old.as_deref() == name {
-            return Ok(false);
+    let default = default.map(str::trim).filter(|n| !n.is_empty());
+    let old = user_name(db)?;
+    if old.as_deref() == name {
+        return Ok(false);
+    }
+    let mut previous = previous_names(db)?;
+    // First-run setup is not a change of identity. A default title
+    // can have been used only after a conversation has actually begun.
+    let old = match old {
+        None if default.is_some() && crate::message::last_user_message_at(db)?.is_some() => {
+            default.map(str::to_owned)
         }
-        let mut previous = previous_names(db)?;
-        if let Some(old) = old {
-            previous.insert(0, old);
-        }
-        previous.retain(|n| Some(n.as_str()) != name);
-        set(db, USER_ALIASES, &previous)?;
-        match name {
-            Some(n) => set(db, USER_NAME, n)?,
-            None => unset(db, USER_NAME)?,
-        }
-        Ok(true)
-    })
+        name => name,
+    };
+    previous.retain(|n| Some(n.as_str()) != name.or(default) && Some(n) != old.as_ref());
+    if let Some(old) = old.filter(|n| Some(n.as_str()) != name.or(default)) {
+        previous.insert(0, old);
+    }
+    set(db, USER_ALIASES, &previous)?;
+    match name {
+        Some(n) => set(db, USER_NAME, n)?,
+        None => unset(db, USER_NAME)?,
+    }
+    Ok(true)
 }
 
 /// Resolve a name change without rewriting quotations, messages or other people's names.
@@ -156,18 +192,36 @@ pub fn previous_names(conn: &Connection) -> Result<Vec<String>> {
     Ok(get(conn, USER_ALIASES)?.unwrap_or_default())
 }
 
+pub fn player_identity(conn: &Connection) -> Result<Option<String>> {
+    get(conn, PLAYER_IDENTITY)
+}
+
+pub fn valid_bio(text: &str) -> bool {
+    let text = text.trim();
+    text.chars().take(BIO_MAX + 1).count() <= BIO_MAX
+        && text
+            .chars()
+            .filter(|c| c.is_alphanumeric())
+            .take(BIO_MIN)
+            .count()
+            == BIO_MIN
+}
+
 pub fn user_bio(conn: &Connection) -> Result<Option<String>> {
-    Ok(get::<Option<String>>(conn, USER_BIO)?.flatten())
+    // Older, shorter bios remain on disk until the next profile edit.
+    Ok(get::<Option<String>>(conn, USER_BIO)?
+        .flatten()
+        .filter(|text| valid_bio(text)))
 }
 
 /// Set (or with `None` / blank, clear) the personal bio. Returns whether it changed, which
 /// like a rename means the channels' logs must roll over: it sits in the cached prefix.
 pub fn set_user_bio(conn: &Connection, bio: Option<&str>) -> Result<bool> {
     let bio = bio.map(str::trim).filter(|b| !b.is_empty());
-    if bio.is_some_and(|b| b.chars().count() > BIO_MAX) {
-        return Err(Error::Invalid("the bio is too long".into()));
+    if bio.is_some_and(|b| !valid_bio(b)) {
+        return Err(Error::Invalid("invalid biography length".into()));
     }
-    if user_bio(conn)?.as_deref() == bio {
+    if get::<Option<String>>(conn, USER_BIO)?.flatten().as_deref() == bio {
         return Ok(false);
     }
     match bio {
@@ -308,6 +362,9 @@ mod tests {
         assert!(set_user_bio(&w, Some("  likes tea ")).unwrap());
         assert_eq!(user_bio(&w).unwrap().as_deref(), Some("likes tea"));
         assert!(!set_user_bio(&w, Some("likes tea")).unwrap());
+        assert!(!valid_bio("... 空  白 。"));
+        assert!(valid_bio("见习医师"));
+        assert!(set_user_bio(&w, Some("短")).is_err());
         let long = "x".repeat(BIO_MAX + 1);
         assert!(set_user_bio(&w, Some(&long)).is_err());
         assert!(

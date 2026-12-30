@@ -38,6 +38,7 @@ FIELDS = {slot: name for name, slot in SLOTS.items()}
 #: Not a generated field: the person's own lines, picked from the material (see
 #: `material.select_examples`) and stored with the subject's other rows, one per line.
 LINES = "lines"
+RELATIONS = "relations.v1"
 
 
 def tone_body(rules: list[str]) -> str:
@@ -78,17 +79,41 @@ def read_lines(db: sqlite3.Connection, subject: str) -> list[str]:
     return [ln for ln in row[0].split("\n") if ln] if row else []
 
 
+def _has_extras(db: sqlite3.Connection) -> bool:
+    return db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='prompt_extras'").fetchone() is not None
+
+
+def read_relations(db: sqlite3.Connection, subject: str) -> str:
+    if not _has_extras(db):
+        return ""
+    row = db.execute("SELECT body FROM prompt_extras WHERE subject=? AND slot=?", (subject, RELATIONS)).fetchone()
+    return row[0] if row else ""
+
+
+def _relations(db: sqlite3.Connection, subject: str, body: str) -> None:
+    # The v2 prompts table has a closed slot vocabulary. Keep legacy clients
+    # and folios usable, and update the optional index in the same transaction.
+    if body:
+        db.execute("CREATE TABLE IF NOT EXISTS prompt_extras (subject TEXT NOT NULL, "
+                   "slot TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY(subject, slot)) WITHOUT ROWID")
+        db.execute("INSERT OR REPLACE INTO prompt_extras(subject,slot,body) VALUES(?,?,?)", (subject, RELATIONS, body))
+    elif _has_extras(db):
+        db.execute("DELETE FROM prompt_extras WHERE subject=? AND slot=?", (subject, RELATIONS))
+
+
 def write(db: sqlite3.Connection, subject: str, output: dict[str, Any],
-          fields: tuple[str, ...], version: str, lines: list[str] | None = None) -> None:
+          fields: tuple[str, ...], version: str, lines: list[str] | None = None,
+          *, relations: str = "") -> None:
     rows = to_rows(output, fields)
     if lines:
         rows.append((LINES, "\n".join(lines)))
-    slots = [slot for slot, _ in rows] + ([] if lines else [LINES])
+    slots = [SLOTS[name] for name in fields] + [LINES]
     if fields == HOST_FIELDS:
         # A legacy assistant may also have unused roster slots. Replace the
         # known generated slots together, preserving coldstart and extensions.
         slots = [*SLOTS.values(), LINES]
     with db:
+        _relations(db, subject, relations)
         db.execute(f"DELETE FROM prompts WHERE subject=? AND slot IN ({','.join('?' * len(slots))})",
                    (subject, *slots))
         db.executemany(
@@ -108,6 +133,7 @@ def remove(db: sqlite3.Connection, subject: str, fields: tuple[str, ...]) -> Non
     not as an older persona."""
     slots = [SLOTS[name] for name in fields] + [LINES]
     with db:
+        _relations(db, subject, "")
         db.execute(f"DELETE FROM prompts WHERE subject=? AND slot IN ({','.join('?' * len(slots))})",
                    (subject, *slots))
 
@@ -152,14 +178,14 @@ class RawCache:
             return None
         return entry if isinstance(entry, dict) and entry.get("subject") == subject else None
 
-    def restamp(self, subject: str, old: str, new: str) -> bool:
-        """Give a stored reply of version `old` the version `new`, keeping everything else."""
+    def restamp(self, subject: str, old: str, new: str, lines: list[str]) -> bool:
+        """Migrate the validated reply and refresh its deterministic examples."""
         entry = self.entry(subject)
         if entry is None or entry.get("generator_version") != old:
             return False
         path = self.path(subject)
         tmp = path.with_suffix(".tmp")
-        tmp.write_text(json.dumps({**entry, "generator_version": new},
+        tmp.write_text(json.dumps({**entry, "generator_version": new, "lines": lines},
                                   ensure_ascii=False, indent=2), encoding="utf-8")
         tmp.replace(path)
         return True

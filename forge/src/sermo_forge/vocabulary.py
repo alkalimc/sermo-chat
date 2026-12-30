@@ -22,15 +22,29 @@ def language_tag(value):
     raise ValueError("Invalid language tag")
 
 
-def validate_wording(words):
+_PROFILE = re.compile(r"user\.summary\.([\w-]{1,48})")
+
+
+def profile_keys(words):
+    return sorted(key for key in words if _PROFILE.fullmatch(key))
+
+
+def validate_wording(words, *, complete=True):
     for key, value in words.items():
         if not isinstance(key, str) or not isinstance(value, str) or not value.strip():
             raise ValueError(f"Invalid corpus wording: {key}")
         field = key
         if key.startswith("i18n."):
             _, tag, field = key.split(".", 2)
-            if tag != language_tag(tag) or field not in _TRANSLATABLE:
+            if tag != language_tag(tag) or field not in _TRANSLATABLE and not _PROFILE.fullmatch(field):
                 raise ValueError(f"Unsupported localized field: {key}")
+        if _PROFILE.fullmatch(field):
+            if complete and field not in words:
+                raise ValueError(f"Undeclared player identity: {key}")
+            field = "user.summary"
+        if field == "user.summary" and (len(value) > 200 or sum(c.isalnum() for c in value) < 4
+                                        or any(ord(c) < 32 or 127 <= ord(c) <= 159 for c in value)):
+            raise ValueError(f"Invalid player biography: {key}")
         if field not in _FIELDS:
             raise ValueError(f"Unsupported corpus wording: {key}")
         if field == "locale":
@@ -42,7 +56,8 @@ def validate_wording(words):
             raise ValueError(f"Invalid template slots: {key}")
 
 
-def vocabulary(words: Mapping[str, str], translations: Mapping[str, Mapping[str, str]] | None = None):
+def vocabulary(words: Mapping[str, str], translations: Mapping[str, Mapping[str, str]] | None = None,
+               *, partial=False):
     """Flatten optional localized terms, preserving source terms independently of the interface."""
     combined = dict(words)
     for tag, terms in (translations or {}).items():
@@ -51,7 +66,7 @@ def vocabulary(words: Mapping[str, str], translations: Mapping[str, Mapping[str,
             if key in combined:
                 raise ValueError(f"Duplicate localized field: {key}")
             combined[key] = value
-    validate_wording(combined)
+    validate_wording(combined, complete=not partial)
     # The adapter family owns inflection and address conventions. A leaf
     # can be processed before its parent's source locale has been merged.
     return combined

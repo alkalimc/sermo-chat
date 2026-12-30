@@ -596,6 +596,7 @@ impl Engine {
         let values = world::settings::Preferences::read(&self.w()).map_err(world_err)?;
         Ok(Settings {
             user_name: values.user_name,
+            player_identity: values.player_identity,
             birthday: values.birthday.map(|d| MonthDay {
                 month: d.month,
                 day: d.day,
@@ -605,35 +606,52 @@ impl Engine {
     }
 }
 
+fn profile_preferences(s: Settings) -> ApiResult<world::settings::Preferences> {
+    let invalid = |field: &str| ApiError::Invalid {
+        field: field.into(),
+    };
+    let birthday = match s.birthday {
+        Some(d) => Some(
+            world::MonthDay::parse(&format!("{:02}-{:02}", d.month, d.day))
+                .ok_or_else(|| invalid("birthday"))?,
+        ),
+        None => None,
+    };
+    if s.bio
+        .as_ref()
+        .is_some_and(|b| !b.trim().is_empty() && !world::settings::valid_bio(b))
+    {
+        return Err(invalid("bio"));
+    }
+    if let Some(id) = s.player_identity.as_deref()
+        && !api::vocabulary::valid_player_id(id)
+    {
+        return Err(invalid("player_identity"));
+    }
+    Ok(world::settings::Preferences {
+        user_name: s.user_name,
+        player_identity: s.player_identity,
+        birthday,
+        bio: s.bio,
+    })
+}
+
 impl ActiveSave<'_> {
     async fn update_settings_impl(
         &self,
         s: Settings,
         avatar: world::settings::AvatarChange<'_>,
     ) -> ApiResult<()> {
-        let invalid = |field: &str| ApiError::Invalid {
-            field: field.into(),
-        };
-        let birthday = match s.birthday {
-            Some(d) => Some(
-                world::MonthDay::parse(&format!("{:02}-{:02}", d.month, d.day))
-                    .ok_or_else(|| invalid("birthday"))?,
-            ),
-            None => None,
-        };
-        if s.bio
-            .as_ref()
-            .is_some_and(|b| b.trim().chars().count() > world::settings::BIO_MAX)
-        {
-            return Err(invalid("bio"));
-        }
-        let renamed = world::settings::Preferences {
-            user_name: s.user_name,
-            birthday,
-            bio: s.bio,
-        }
-        .save_with_avatar(&self.w(), avatar)
-        .map_err(world_err)?;
+        let renamed = profile_preferences(s)?
+            .save_profile(
+                &self.w(),
+                avatar,
+                self.corpus
+                    .as_ref()
+                    .and_then(|c| c.conversation.wording.get(display::USER_YOU))
+                    .map(String::as_str),
+            )
+            .map_err(world_err)?;
         if renamed {
             // Segments are never rewritten, so a new name reaches the model by rolling over.
             self.ports.agent.on_rename().await?;
@@ -1049,6 +1067,29 @@ impl Api for Engine {
     }
     async fn new_save(&self, name: String) -> ApiResult<()> {
         crate::saves::create(&self.home, &name)
+    }
+    async fn check_new_save(&self, name: String) -> ApiResult<()> {
+        crate::saves::check_new(&self.home, &name)
+    }
+    async fn create_save(
+        &self,
+        name: String,
+        settings: Settings,
+        image: Option<ImagePart>,
+    ) -> ApiResult<()> {
+        let profile = profile_preferences(settings)?;
+        let photo = uploads::portrait(image.as_ref())?;
+        let avatar = world::settings::AvatarChange::Replace(
+            photo
+                .as_ref()
+                .map(|(mime, bytes)| (*mime, bytes.as_slice())),
+        );
+        crate::saves::create_with(&self.home, &name, |world| {
+            profile
+                .save_profile(world, avatar, None)
+                .map(drop)
+                .map_err(world_err)
+        })
     }
     async fn check_save(&self, name: String) -> ApiResult<SaveCheck> {
         self.check_save_impl(&name)

@@ -291,7 +291,7 @@ impl Default for Trust {
             g1: 0.5,
             g2: 4.0,
             h: 15.0,
-            bands: [60, 100, 150],
+            bands: [50, 100, 150],
         }
     }
 }

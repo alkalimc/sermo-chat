@@ -9,7 +9,6 @@ use std::collections::HashSet;
 use folio::Unit;
 use index::{Hit, Item, Level, SearchResponse, Source};
 use world::fact::Fact;
-use world::trust::Tone;
 use world::{FactKind, Outcome, Owner};
 
 use crate::Frontend;
@@ -39,7 +38,7 @@ pub fn speech_only(ctx: &Ctx<'_>) -> String {
 fn speech_parts(ctx: &Ctx<'_>, rules: &str) -> Vec<String> {
     let mut parts = vec![ctx.fill(rules, &[])];
     // The user's words go in as written, so the line is filled, never substituted into.
-    if let Some(about) = ctx.names.about() {
+    if let Some(about) = ctx.wording.biography(ctx.names) {
         parts.push(ctx.fill("harness.about", &[("about", about)]));
     }
     parts.push(ctx.fill(
@@ -139,6 +138,7 @@ pub fn block_a_host(
     let mut parts = vec![
         block_a_with(ctx, "harness.rules.host", false, false),
         host_heading(ctx, host_name),
+        crate::relationship::host_listener(ctx),
     ];
     for layer in [&layers.in_world, &layers.meta] {
         if !layer.trim().is_empty() {
@@ -158,9 +158,6 @@ fn host_heading(ctx: &Ctx<'_>, name: &str) -> String {
     let mut lines = vec![heading(ctx, name)];
     if let Some(role) = ctx.wording.term("host.role") {
         lines.push(role.to_owned());
-    }
-    if let Some(address) = ctx.wording.term("host.address") {
-        lines.push(ctx.fill("harness.host.address", &[("address", address)]));
     }
     lines.join("\n")
 }
@@ -237,8 +234,8 @@ pub fn block_b(ctx: &Ctx<'_>, members: &[Member<'_>]) -> String {
 
 /// What block C opens with.
 pub struct Opening<'a> {
-    /// Each person's tone band with the user.
-    pub tones: Vec<(&'a str, Tone)>,
+    /// Only for a fixed speaker and listener. Never shared between members.
+    pub address: Option<&'a str>,
     pub topic: Option<&'a str>,
     /// Memories the readers may all see, oldest first; `shared` when several read them.
     pub memories: &'a [Fact],
@@ -320,11 +317,8 @@ pub fn memory_line(ctx: &Ctx<'_>, f: &Fact, day: Option<&str>, due: Option<&str>
 /// Block C.
 pub fn block_c(ctx: &Ctx<'_>, o: &Opening<'_>) -> String {
     let mut parts = Vec::new();
-    for (name, tone) in &o.tones {
-        parts.push(ctx.fill(
-            &format!("harness.tone.{}", tone.as_str()),
-            &[("name", name)],
-        ));
+    if let Some(address) = o.address {
+        parts.push(address.to_owned());
     }
     if let Some(t) = o.topic.filter(|t| !t.trim().is_empty()) {
         parts.push(ctx.fill("harness.topic", &[("topic", t.trim())]));
@@ -1538,6 +1532,9 @@ mod tests {
             ("host.manner".into(), "BRIEF".into()),
             ("host.role".into(), "Archivist".into()),
             ("host.address".into(), "Captain".into()),
+            ("host.greeting".into(), "Welcome, Captain.".into()),
+            ("user.summary".into(), "I sail.".into()),
+            ("user.summary.sky".into(), "I navigate.".into()),
         ]);
         let mut layers = HostLayers {
             in_world: String::new(),
@@ -1568,11 +1565,31 @@ mod tests {
             },
         );
         assert!(b.contains("IN Rhea") && !b.contains("META"));
-        for block in [a, b] {
+        assert!(a.contains("Archivist") && a.contains("Rhea, address them as “Captain”"));
+        assert!(b.contains("Archivist") && !b.contains("Captain"));
+        assert_eq!(a.matches("I sail.").count(), 1);
+        let sky = n.clone().with_player(Some("sky".into()));
+        let player = block_a(&Ctx { names: &sky, ..ctx }, false, false);
+        assert!(player.contains("I navigate.") && !player.contains("I sail."));
+        let visitor = sky.with_about(Some("An apprentice."));
+        let custom = Ctx {
+            names: &visitor,
+            ..ctx
+        };
+        for front in [Frontend::App, Frontend::Terminal] {
+            let full = block_a_host(&custom, "H", &layers, front);
+            assert!(full.contains("Rhea") && !full.contains("Captain"));
             assert!(
-                block.contains("Archivist") && block.contains("Rhea, address them as “Captain”")
+                full.contains("An apprentice.")
+                    && !full.contains("I navigate.")
+                    && !full.contains("I sail.")
             );
         }
+        assert!(
+            !custom
+                .fill("host.away_back", &[("items", "tea")])
+                .contains("Captain")
+        );
         let voice = Persona {
             identity: "Scout".into(),
             system: "SYS".into(),

@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from .generator import Generator
 
 #: Fill order: what says most about how a person speaks and who they are comes first.
-KINDS = ("card", "voice", "dossier", "quote", "char_ref", "lore")
+KINDS = ("card", "voice", "letter", "dossier", "quote", "char_ref", "lore")
 Counter = Callable[[str], int]
 
 
@@ -85,6 +85,11 @@ class Material:
     omitted: dict[str, list[str]] = field(default_factory=dict)
     #: Count before budgeting. Losing the last voice differs from clipping a long line.
     speech_units: int | None = None
+    #: Excerpt ranges matter when aliases change inside a surviving shared unit.
+    signed: dict[str, list[str]] = field(default_factory=dict)
+
+    #: JSON pointers to past exchanges. Never sent to the synthesis model.
+    relations: str = ""
 
     @property
     def empty(self) -> bool:

@@ -85,6 +85,11 @@ def test_catalogs_cover_application_and_project_only_content():
                         "zh-CN": {"host.name": "管理员"}, "en": {"host.name": "Librarian"}})
     assert terms["i18n.zh-cn.host.name"] == "管理员" and "host.name" not in terms
     assert terms["i18n.zh.person.noun"] == "成员" and "person.noun" not in terms
+    variant = vocabulary({}, {"en": {"user.summary.pilot": "I navigate."}}, partial=True)
+    with pytest.raises(ValueError, match="Undeclared player identity"):
+        pack_options({"wording": variant})
+    assert pack_options({"wording": {"user.summary.pilot": "我负责领航。", **variant}})["wording"] == {
+        "user.summary.pilot": "我负责领航。", **variant}
     assert vocabulary(terms) == terms
     assert pack_options({"wording": terms})["version"] == __version__
     assert pack_options({"version": "2.0.0"}) == {"version": "2.0.0"}

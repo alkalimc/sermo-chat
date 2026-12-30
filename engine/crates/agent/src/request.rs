@@ -335,6 +335,7 @@ pub struct Shape {
     pub user: String,
     /// The user's bio as this segment's bytes carry it (empty: none).
     pub about: String,
+    pub player: Option<String>,
 }
 
 /// A segment's `shape` column: the shape with the tool list as a digest.
@@ -354,6 +355,8 @@ pub struct StoredShape {
     /// Absent in segments written before bios existed: none.
     #[serde(default)]
     pub about: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub player: Option<String>,
 }
 
 impl Shape {
@@ -366,6 +369,7 @@ impl Shape {
             tools: digest(&serde_json::to_vec(&self.tools).expect("tools serialise")),
             user: self.user.clone(),
             about: self.about.clone(),
+            player: self.player.clone(),
         }
     }
 
@@ -383,7 +387,9 @@ impl Shape {
 impl StoredShape {
     /// Whether the segment's bytes already say who the user is, as `names` has it now.
     pub fn knows(&self, names: &crate::text::Names) -> bool {
-        self.user == names.user() && self.about == names.about().unwrap_or_default()
+        self.user == names.user()
+            && self.about == names.about().unwrap_or_default()
+            && self.player.as_deref() == names.player()
     }
 }
 
@@ -485,6 +491,7 @@ mod tests {
             tools: api::tools::shared_tools(&Default::default()),
             user: "u".into(),
             about: String::new(),
+            player: None,
         }
     }
 

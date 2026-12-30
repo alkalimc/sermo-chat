@@ -381,12 +381,18 @@ pub async fn first_run(engine: &Engine, names: &Names, ask: &mut dyn Ask) {
             None => ask.say(&names.text("cli.birthday.invalid")),
         }
     }
+    if settings.bio.is_none()
+        && let Some(bio) = names.player_summary(settings.player_identity.as_deref())
+    {
+        ask.say(&names.say("cli.bio.show", &[("bio", &bio)]));
+    }
     if let Some(bio) = ask
         .line(&names.say("cli.first.bio", &[("max", &application::BIO_MAX)]))
         .filter(|b| !b.is_empty())
     {
-        if bio.chars().count() > application::BIO_MAX {
-            ask.say(&names.say("cli.bio.too_long", &[("max", &application::BIO_MAX)]));
+        if let Some(warning) = names.bio_warning(&bio) {
+            ask.say(&warning);
+            settings.bio = None;
         } else {
             settings.bio = Some(bio);
         }
@@ -450,7 +456,19 @@ pub(super) async fn avatar_step(engine: &Engine, names: &Names, ask: &mut dyn As
             data_base64: media::base64_encode(&bytes),
         }
     };
-    match engine.set_user_avatar(Some(image)).await {
+    let result = if let Some(id) =
+        selected.filter(|id| names.lookup(&format!("user.summary.{id}")).is_some())
+    {
+        let mut settings = match engine.settings().await {
+            Ok(s) => s,
+            Err(e) => return ask.say(&names.api_error(&e)),
+        };
+        settings.player_identity = Some(id.clone());
+        engine.update_user_profile(settings, Some(image)).await
+    } else {
+        engine.set_user_avatar(Some(image)).await
+    };
+    match result {
         Ok(_) => {}
         Err(ApiError::Invalid { .. }) => ask.say(&names.text("cli.first.avatar.invalid")),
         Err(e) => ask.say(&names.api_error(&e)),

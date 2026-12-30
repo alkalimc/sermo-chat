@@ -380,11 +380,12 @@ impl Agent {
         r: tools::RequestJoin,
         names: &Names,
     ) -> Result<Outcome> {
-        let offer = self.offerable(&self.db())?;
-        let here = channel::get(&self.db(), turn.channel)?.persons();
-        if !turn.prompted() {
+        // A replacement can commit exactly one reply, never a second speaker.
+        if turn.replaying || !turn.prompted() {
             return Ok(Err(self.refuse(names, "harness.error.unavailable", "")));
         }
+        let offer = self.offerable(&self.db())?;
+        let here = channel::get(&self.db(), turn.channel)?.persons();
         let candidate = match (&r.person, &r.topic) {
             (Some(p), _) => Some(p.clone()).filter(|p| offer.contains(p)),
             (None, Some(topic)) => {

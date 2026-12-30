@@ -22,10 +22,12 @@ import sqlite3
 from collections.abc import Iterable
 from dataclasses import replace
 
+from . import bylines
 from .evidence import Counter, Example, Item, Line, Material
 from .evidence import KINDS as KINDS, estimate_tokens as estimate_tokens
 from .generator import Generator, HostSource
 from .params import Persona
+from .relations import Contacts
 from .sampling import budget, select_examples
 
 HOST = "host"
@@ -45,12 +47,17 @@ def speech_units(db: sqlite3.Connection, gen: Generator | None = None,
     shapes = _shapes(db)
     templates = [t for (t,) in db.execute("SELECT DISTINCT template FROM chunks")
                  if shapes.get(t, t) in SPEECH_SHAPES]
+    counts: dict[str, int] = {}
+    if gen and gen.evidence:
+        signed = bylines.index(db, shapes, gen.evidence.signed)
+        counts = {person: len({q.unit for q in items if q.spoken}) for person, items in signed.items()}
     if not templates:
-        return {}
+        return counts
     marks = ",".join("?" * len(templates))
-    counts = dict(db.execute(
+    for person, count in db.execute(
         "SELECT u.person_id, COUNT(*) FROM unit_persons u JOIN chunks c ON c.id = u.chunk_id "
-        f"WHERE c.template IN ({marks}) GROUP BY u.person_id", templates))
+        f"WHERE c.template IN ({marks}) GROUP BY u.person_id", templates):
+        counts[person] = counts.get(person, 0) + count
     # Only the few affected people need a full attribution pass. Keep the
     # fast count for everyone else and never count a rejected label twice.
     if gen and gen.excluded_speakers and sep:
@@ -81,6 +88,14 @@ class _Rules:
     def __init__(self, gen: Generator) -> None:
         self.kinds = [(src, re.compile(rx), dst) for src, rx, dst in gen.title_kinds]
         self.drops = [re.compile(rx) for rx in gen.line_drops]
+        self.host_drops = [*self.drops, *map(re.compile, gen.host_line_drops)]
+        self.background = gen.evidence
+        self.skip_titles = tuple(map(re.compile, gen.evidence.skip_titles)) if gen.evidence else ()
+        self.skip_lines = tuple(map(re.compile, gen.evidence.skip_lines)) if gen.evidence else ()
+        self.features = tuple(map(re.compile, gen.example_features))
+        self.address = re.compile(gen.example_address) if gen.example_address else None
+        if self.address and not self.address.groups:
+            raise ValueError("An example address must capture its addressee")
         self.example_titles = tuple(map(re.compile, gen.example_titles))
         self.example_drops = tuple(map(re.compile, gen.example_drops))
 
@@ -92,19 +107,29 @@ class _Rules:
                 return None if dst == "drop" else dst
         return kind
 
+    def background_text(self, kind: str, title: str, text: str) -> str:
+        """Filter only background narration, never change attributed words."""
+        if not self.background or kind in ("card", "voice"):
+            return text
+        if kind not in self.background.background or any(r.fullmatch(title) for r in self.skip_titles):
+            return ""
+        return "\n".join(line for line in text.splitlines()
+                         if not any(rx.fullmatch(line.strip()) for rx in self.skip_lines)).strip()
+
     @staticmethod
     def clean(text: str) -> str:
         # Verbatim, placeholder included: the user's name is substituted only when the
         # runtime assembles a session.
         return text.strip()
 
-    def body(self, text: str) -> str:
+    def body(self, text: str, *, host: bool = False) -> str:
         """A unit body without the lines the generator drops (a stat row on an identity
         card, a provenance note), otherwise verbatim."""
-        if not self.drops:
+        drops = self.host_drops if host else self.drops
+        if not drops:
             return self.clean(text)
         kept = [ln for ln in text.splitlines()
-                if not any(rx.fullmatch(ln.strip()) for rx in self.drops)]
+                if not any(rx.fullmatch(ln.strip()) for rx in drops)]
         return self.clean("\n".join(kept))
 
 
@@ -134,6 +159,10 @@ class Source:
         self.attribution_only = attribution_only
         self.rules = _Rules(gen)
         self.shapes = _shapes(db)
+        self.roster = {n for row in db.execute("SELECT person_id,display FROM persons") for n in row
+                       if len(n) > 1} if self.rules.address and not attribution_only else set()
+        self.contacts = Contacts(db, gen.addressing) if gen.addressing and not attribution_only else None
+        self.signed = bylines.index(db, self.shapes, gen.evidence.signed) if gen.evidence else {}
         row = db.execute("SELECT value FROM manifest WHERE key='scoped_speakers'").fetchone()
         self.scoped = json.loads(row[0]) if row else {}
         # Preserve distinct member voices when several local labels share a
@@ -169,6 +198,9 @@ class _Speech:
     def add_example(self, uid: str, form: str, kind: str, scene: str, text: str) -> None:
         if self.examples and not self.source.attribution_only:
             quote = " ".join(text.split())
+            address = self.source.rules.address
+            if address and any(not m[1] or m[1] in self.source.roster for m in address.finditer(quote)):
+                return
             if any(rx.fullmatch(quote) for rx in self.source.rules.example_drops):
                 return
             self.candidates.append(Example(form, kind, quote, self.source.count(quote), uid))
@@ -183,7 +215,7 @@ class _Speech:
                     self.omitted[uid] = sorted(present)
                 names = names.difference(overlap)
         for speaker, words, before in _speaker_lines(text, names, self.source.sep):
-            if not self.examples and any(rx.fullmatch(words) for rx in self.source.rules.drops):
+            if not self.examples and any(rx.fullmatch(words) for rx in self.source.rules.host_drops):
                 continue
             self.attributed.add(uid)
             form = speaker if speaker in self.rank else self.primary
@@ -216,7 +248,8 @@ class _Speech:
             return picked
         drops = self.source.rules.drops
         picked = select_examples(self.candidates, self.scenes, self.rank, params,
-                                 drops, exclude=gen.listener_terms, prefer=self.source.rules.example_titles)
+                                 drops, exclude=gen.listener_terms, prefer=self.source.rules.example_titles,
+                                 features=self.source.rules.features)
         if picked or not gen.example_ends or not params.example_lines:
             return picked
         # A single attributed line may open with an address. Keep whole sentences
@@ -259,6 +292,15 @@ def _person(src: Source, person_id: str) -> Material:
     rank = {page: i for i, page in enumerate(forms)}
     speech = _Speech(src, primary, rank)
     items: list[Item] = []
+    for quote in src.signed.get(person_id, ()):
+        title = src.sep.join((quote.page, quote.title))
+        kind = "voice" if quote.spoken else "letter"
+        items.append(Item(kind, primary, title, quote.words, src.count(title + quote.words), quote.unit))
+        if quote.spoken:
+            speech.add_example(quote.unit, primary, "voice", title, quote.words)
+        speech.attributed.add(quote.unit)
+    signed = speech.attributed.copy()
+    spoken = {i.unit for i in items if i.kind == "voice"}
     units = db.execute(
         "SELECT c.id, c.template, c.page, c.title, c.text, c.span_of FROM unit_persons u "
         "JOIN chunks c ON c.id = u.chunk_id WHERE u.person_id=? ORDER BY c.ord", (person_id,))
@@ -269,11 +311,13 @@ def _person(src: Source, person_id: str) -> Material:
             if local := src.scoped.get(span_of):
                 speakers = (names - local.keys()) | {k for k, owner in local.items() if owner == person_id}
             speech.dialogue(uid, title or page, text, speakers, span_of)
+            if uid in speech.attributed:
+                spoken.add(uid)
             continue
         kind = rules.kind(_kind(shape, span_of), title)
-        if kind is None:
+        if kind is None or uid in signed:
             continue
-        body = rules.body(text)
+        body = rules.background_text(kind, title or "", rules.body(text))
         if not body:
             continue
         form = span_of.partition("#")[0] if kind in ("voice", "char_ref") and span_of else page
@@ -281,13 +325,17 @@ def _person(src: Source, person_id: str) -> Material:
         speech.attributed.add(uid)
         items.append(Item(kind, form, shown, body, src.count(shown + body), uid))
         if kind == "voice":
+            spoken.add(uid)
             speech.add_example(uid, form, "voice", title or "", body)
     mat = Material(person_id, display, forms, attributed=speech.attributed, omitted=speech.omitted,
-                   speech_units=len(speech.attributed) - sum(i.kind != "voice" for i in items))
+                   speech_units=len(spoken))
+    for quote in src.signed.get(person_id, ()):
+        start, end = quote.span
+        mat.signed.setdefault(quote.unit, []).append(f"{start}:{end}")
     if src.attribution_only:
         mat.items, mat.story = items, speech.story
         return mat
-    if src.gen.identity_fields and len(speech.story) < src.params.tone_rules[0]:
+    if not src.gen.evidence and src.gen.identity_fields and len(speech.story) < src.params.tone_rules[0]:
         # A handful of first-person lines can be swamped by unattributed dialogue
         # from a dossier. Keep narration, but do not borrow another person's voice.
         available = Material(person_id, display, forms, items, speech.story).speech_count
@@ -305,6 +353,10 @@ def _person(src: Source, person_id: str) -> Material:
         keyed.append(((k, rank.get(i.form_page, len(rank))), i))
     items = [i for _, i in sorted(keyed, key=lambda t: t[0])]
 
+    if src.contacts:
+        mat.relations = src.contacts.collect(
+            person_id, items, speech.story, src.signed.get(person_id, ()),
+            members=tuple(src.groups.get(person_id, ())), sep=src.sep)
     budget(mat, items, speech.story, src.params, src.gen, src.count, src.sep)
     mat.examples = speech.references(person_id)
     return mat
@@ -347,7 +399,7 @@ def _host(source: Source, src: HostSource) -> Material:
         kind = rules.kind(_kind(shapes.get(template, template), span_of), title)
         if kind is None:
             continue
-        body = rules.body(text)
+        body = rules.body(text, host=True)
         if body:
             speech.attributed.add(uid)
             items.append(Item(kind, page, title, body, count(title + body), uid))

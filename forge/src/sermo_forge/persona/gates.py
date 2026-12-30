@@ -131,7 +131,8 @@ def _check_quotes(output: dict, gen: Generator, lex: Lexicons, material: Materia
     # Two variants together must recur independently. A pair of once-only replies
     # in the same sentence is easily mistaken for a script.
     for slot, q, grouped in fragments:
-        examples = (line for line in material.speech() if q in line) if material else iter(())
+        examples = (line for line in material.speech() if q in line
+                    and not any(re.fullmatch(rx, line) for rx in gen.example_drops)) if material else iter(())
         first = next(examples, None)
         if (not q.strip() or any(t in q for t in gen.listener_terms)
                 or not first or (grouped and not any(line != first for line in examples))):

@@ -329,6 +329,10 @@ commands! {
     fn saves() -> Vec<SaveInfo> = Ok(Vec::new());
     /// An empty save. `Exists` when the name is taken (ignoring case).
     fn new_save(name: String) -> ();
+    /// Read-only name validation for interactive setup. Does not reserve the name.
+    fn check_new_save(name: String) -> ();
+    /// Publish the complete new save after setup. Never changes the open save.
+    fn create_save(name: String, settings: Settings, image: Option<ImagePart>) -> ();
     /// What opening save `name` would change: the versions it was last opened with next to
     /// the running ones. Reads the file and writes nothing, so a front end can warn first;
     /// `changes` is empty when they agree. An encrypted save not yet unlocked is `Locked`.

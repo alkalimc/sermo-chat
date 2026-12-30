@@ -198,7 +198,15 @@ impl<A: Deref<Target = Agent>> Pending<A> {
         };
         let linked = agent.lock_introductions(&m, false)?;
         // An opening carries the seed it was delivered for; its words answer no one.
-        let answers = seeds.is_empty() && before.as_ref().is_some_and(|b| b.author == Actor::User);
+        let group_source = (m.author == Actor::Host && !host)
+            .then_some(m.attachment.as_ref())
+            .flatten()
+            .and_then(|v| v.get("group_source")?.as_i64())
+            .filter(|id| *id < m.id.0)
+            .map(MessageId);
+        let answers = group_source.is_none()
+            && seeds.is_empty()
+            && before.as_ref().is_some_and(|b| b.author == Actor::User);
         let shape = match (m.author == Actor::Host, kind, answers) {
             (true, _, _) => Shape::Host,
             (_, ChannelKind::Group, true) => Shape::Group,
@@ -230,7 +238,15 @@ impl<A: Deref<Target = Agent>> Pending<A> {
         let prepare = || -> Result<Taken> {
             if shape == Shape::Host && !host {
                 let names = agent.segment_names(seg)?;
-                turn.private_instructions = Some(agent.host_group_instructions(ch, &names));
+                turn.group_source = group_source;
+                let from_user = turn.question.is_some()
+                    || group_source.is_some_and(|id| {
+                        message::get(&agent.db(), id).is_ok_and(|source| {
+                            source.channel == ch && crate::flows::original_user(&source)
+                        })
+                    });
+                turn.private_instructions =
+                    Some(agent.host_group_instructions(ch, &names, from_user));
             }
             if turn.authorized {
                 turn.note_source = question.clone();
@@ -302,7 +318,9 @@ impl<A: Deref<Target = Agent>> Pending<A> {
                     }
                 })?;
                 if let Actor::Person(p) = &taken.reply.original().author {
-                    agent.replied(self.turn.channel, p)?;
+                    // The original exchange was already credited. Replacing
+                    // its text consumes the session budget only.
+                    world::session::replied(&agent.db(), self.turn.channel, p, agent.now().ms)?;
                 }
                 agent.history_changed(affected);
                 Ok(())

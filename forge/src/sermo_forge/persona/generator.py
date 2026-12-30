@@ -18,7 +18,7 @@ import hashlib
 import json
 import re
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from typing import Any
 
 from ..pack import Pack, pack_component
@@ -77,6 +77,53 @@ class InlineQuotes:
 
     fragments: int
     characters: int
+
+
+@dataclass(frozen=True)
+class SignedText:
+    """A signed quotation or message outside the normal speech tables.
+
+    Exactly one selector names the speaker. A passage must capture verbatim
+    words. An optional owner capture further restricts the attributed person.
+    Without a passage, a signed title or header attributes the whole message.
+    """
+
+    shape: str
+    title: str
+    header: str = ""
+    passage: str = ""
+    reject: str = ""
+    # Written testimony may illuminate word choice without being a sample of speech.
+    spoken: bool = True
+
+
+@dataclass(frozen=True)
+class PersonEvidence:
+    """Optional source conventions specific to roster material, independent of assistants."""
+
+    signed: tuple[SignedText, ...] = ()
+    written_label: str = "Letters"
+    # Only these ancillary sections are unambiguous background in this source.
+    background: tuple[str, ...] = ("dossier", "quote", "char_ref", "lore")
+    skip_titles: tuple[str, ...] = ()
+    skip_lines: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class Addressing:
+    """Local relationship cues. Patterns must capture the vocative as 'name'.
+    For a player title the language may allow additional positions in a line.
+    """
+
+    address: str
+    user: tuple[str, ...] = ()
+    suffixes: tuple[str, ...] = ()
+    about: tuple[str, ...] = ()
+    exclude: str = ""
+    skip_headers: tuple[str, ...] = ()
+    user_address: str = ""
+    sentence_break: str = ""
+    prefer: str = ""
 
 
 @dataclass(frozen=True)
@@ -145,6 +192,16 @@ class Generator:
     #: A labelled device can carry another speaker. Key by scene, never by global alias.
     excluded_speakers: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
 
+    evidence: PersonEvidence | None = None
+    #: Optional, local selection only. Patterns with support across several
+    #: scenes can replace redundant references of the same kind and form.
+    example_features: tuple[str, ...] = ()
+    #: Capture the direct address as group 1. Resolve against the roster.
+    example_address: str = ""
+    #: Additional source filters specific to the assistant's register.
+    host_line_drops: tuple[str, ...] = ()
+    addressing: Addressing | None = None
+
     def reviewer(self, host: bool) -> str:
         return self.host_review if host else self.review
 
@@ -158,6 +215,8 @@ class Generator:
         return list(fix.lines) if fix and fix.lines else lines
 
     def label_for(self, kind: str) -> str:
+        if self.evidence and kind == "letter":
+            return self.evidence.written_label
         return self.labels.get(kind) or DEFAULT_LABELS.get(kind, kind)
 
     def fields(self, host: bool) -> tuple[str, ...]:
@@ -202,9 +261,14 @@ class Generator:
         reviews = (self.reviewer(assistant),) if managed else (self.review, self.host_review)
         if any(reviews):
             prompts += reviews
+        drops = self.line_drops + (self.host_line_drops if assistant and managed else ())
         spec = (CODE_VERSION, prompts, self.schema(assistant or not managed), dict(self.labels),
-                self.title_kinds, self.line_drops, placeholder, model, reasoning or "",
+                self.title_kinds, drops, placeholder, model, reasoning or "",
                 limits, params.material_tokens, params.story_tokens)
+        if not managed and self.host_line_drops:
+            spec += (self.host_line_drops,)
+        if self.evidence and not (assistant and managed):
+            spec += (asdict(self.evidence),)
         data = json.dumps(spec, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
         return f"{self.label}-{hashlib.sha256(data.encode()).hexdigest()[:12]}"
 
@@ -323,4 +387,8 @@ def load(pack: Pack) -> Generator:
     gen = DEFAULT if mod is None else getattr(mod, "GENERATOR", None)
     if not isinstance(gen, Generator):
         raise TypeError(f"{mod.__name__} defines no module-level GENERATOR: Generator")
+    if policy := gen.addressing:
+        role = pack.wording.get("user.you")
+        if role and role not in policy.user:
+            gen = replace(gen, addressing=replace(policy, user=(*policy.user, role)))
     return bind(pack, gen)

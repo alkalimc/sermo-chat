@@ -576,6 +576,17 @@ pub fn corpus_with_metadata(
             span: None,
         });
     }
+    // Optional address material can only be resolved for the selected pair.
+    b.conn()
+        .execute_batch(
+            r#"
+        CREATE TABLE prompt_extras(subject TEXT, slot TEXT, body TEXT, PRIMARY KEY(subject,slot));
+        INSERT INTO prompt_extras VALUES
+          ('ann','relations.v1','{"v":1,"user":[["address","u2",0,12],["address","u3",0,11]]}'),
+          ('bo','relations.v1','{"v":2,"user":[["address","u4",0,14]]}');
+    "#,
+        )
+        .unwrap();
     let prompt = |subject: &str, slot: &str, body: &str| {
         b.conn()
             .execute(

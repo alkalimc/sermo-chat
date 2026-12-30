@@ -128,6 +128,13 @@ impl Drop for Visit<'_> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SpeakingOrder {
+    Free,
+    Fixed,
+    BeforeHost,
+}
+
 struct GroupRoute {
     members: Vec<PersonId>,
     targets: Vec<Actor>,
@@ -558,16 +565,7 @@ impl Agent {
             Some(quote) => format!("{quote}\n{}", posted.text),
             None => posted.text.clone(),
         };
-        let names = self.segment_names(seg)?;
-        let listener = self.corpus.wording.fill(
-            "harness.listener",
-            &names,
-            &[("role", self.corpus.wording.get("user.you"))],
-        );
         let mut parts: Vec<&str> = vec![&words, &tag];
-        if original_user(&posted.original) {
-            parts.push(&listener);
-        }
         parts.extend(lines.iter().map(String::as_str));
         parts.extend(plugin_lines.iter().map(String::as_str));
         parts.push(&context);
@@ -659,7 +657,11 @@ impl Agent {
         )?);
         self.user_entry(&turn, seg, posted, &lines).await?;
         self.drive(&mut turn, Some(&posted.text)).await?;
-        self.replied(posted.original.channel, person)?;
+        self.replied(
+            posted.original.channel,
+            person,
+            original_user(&posted.original),
+        )?;
         Ok(turn
             .say
             .take()
@@ -703,6 +705,11 @@ impl Agent {
         if turn.question.is_some()
             && let Some(me) = turn.speaker.person()
         {
+            if turn.shape == Shape::Group {
+                lines.push(prompt::relationship::listener(
+                    &self.ctx(&self.segment_names(seg)?),
+                ));
+            }
             let plans = world::commitments::owned(&self.db(), turn.channel, me)?;
             if !plans.is_empty() {
                 let summaries: Vec<_> = plans
@@ -881,11 +888,11 @@ impl Agent {
     }
 
     /// He replied: the session spends a reply and trust grows by a shared turn.
-    pub(crate) fn replied(&self, ch: ChannelId, person: &PersonId) -> Result<()> {
+    fn replied(&self, ch: ChannelId, person: &PersonId, with_user: bool) -> Result<()> {
         let now = self.now();
         let conn = self.db();
         world::atomic(&conn, |conn| {
-            world::trust::shared_turn(conn, ch, person, &self.config.world.trust)?;
+            world::trust::record_turn(conn, ch, person, with_user, &self.config.world.trust)?;
             session::replied(conn, ch, person, now.ms)?;
             Ok(())
         })?;
@@ -906,6 +913,7 @@ impl Agent {
                 visit.turn.channel,
                 joined,
                 visit.turn.shape,
+                visit.turn.question.is_some(),
                 visit
                     .turn
                     .question
@@ -925,6 +933,7 @@ impl Agent {
         ch: ChannelId,
         joined: &session::Joined,
         shape: Shape,
+        from_user: bool,
         question: &str,
     ) -> Result<()> {
         let seg = self.current_segment(ch)?;
@@ -948,11 +957,15 @@ impl Agent {
             .fill("harness.joined", &names, &[("name", &name)]);
         let mut turn = Turn::new(ch, Actor::Person(joined.person.clone()), shape);
         let context = self.context_line(seg, None)?;
-        turn.guest_context = Some((section, assemble::entry(&[&line, question, &context])));
+        let binding = prompt::relationship::participant(&self.ctx(&names), &name, from_user);
+        turn.guest_context = Some((
+            format!("{section}\n\n{binding}"),
+            assemble::entry(&[&line, question, &context]),
+        ));
         self.append_user(seg, &line, None)?;
         self.run(&mut turn, 1).await?;
         if turn.message.is_some() {
-            self.replied(ch, &joined.person)?;
+            self.replied(ch, &joined.person, from_user)?;
         }
         Ok(())
     }
@@ -1209,53 +1222,66 @@ impl Agent {
                 // Only the first speaker writes the user's entry to the shared log.
                 let (before, after) = named.split_at(at);
                 if !before.is_empty() {
-                    self.group_people_turn(posted, &members, before, true)
+                    self.group_people_turn(posted, &members, before, SpeakingOrder::BeforeHost)
                         .await?;
                     if !self.unprompted_allowed()? {
                         return Ok(());
                     }
                 }
-                self.host_group_turn(posted.original.channel, before.is_empty().then_some(posted))
-                    .await?;
+                self.host_group_turn(posted, before.is_empty()).await?;
                 if !after.is_empty() {
                     let mut spoken = before.to_vec();
                     self.round(
                         posted.original.channel,
                         &mut spoken,
                         after.iter().cloned().map(|p| (p, Actor::User)).collect(),
-                        &[],
+                        Some(&[]),
                     )
                     .await?;
                 }
                 return Ok(());
             }
             if host_first {
-                return self
-                    .host_group_turn(posted.original.channel, Some(posted))
-                    .await;
+                return self.host_group_turn(posted, true).await;
             }
         }
-        self.group_people_turn(posted, &members, &named, fixed)
+        let order = if fixed {
+            SpeakingOrder::Fixed
+        } else {
+            SpeakingOrder::Free
+        };
+        self.group_people_turn(posted, &members, &named, order)
             .await?;
         if host.is_some() {
-            self.host_group_turn(posted.original.channel, None).await?;
+            self.host_group_turn(posted, false).await?;
         }
         Ok(())
     }
 
-    pub(crate) fn host_group_instructions(&self, ch: ChannelId, names: &Names) -> String {
+    pub(crate) fn host_group_instructions(
+        &self,
+        ch: ChannelId,
+        names: &Names,
+        from_user: bool,
+    ) -> String {
         let w = &self.corpus.wording;
         assemble::entry(&[
+            &if from_user {
+                prompt::relationship::host_listener(&self.ctx(names))
+            } else {
+                String::new()
+            },
             &w.fill("harness.host.manner", names, &[]),
             &w.fill("harness.host.group", names, &[("id", &ch.0.to_string())]),
             &assemble::guide(&self.ctx(names), self.config.frontend),
         ])
     }
 
-    /// The host speaks in a group it is a member of, on the group's shared log but with its
-    /// own model, tools and manner. `posted` is the user's message it answers (the entry
-    /// that carries it); without one it speaks after the people have.
-    async fn host_group_turn(&self, ch: ChannelId, posted: Option<&Posted>) -> Result<()> {
+    /// The source determines the addressee regardless of mention order.
+    /// Only the first speaker writes the question or takes tool authority.
+    async fn host_group_turn(&self, source: &Posted, first: bool) -> Result<()> {
+        let ch = source.original.channel;
+        let posted = first.then_some(source);
         let seg = self.ensure_segment(ch, posted.map(Posted::message)).await?;
         let names = self.segment_names(seg)?;
         let host_name = self.corpus.host_name.clone();
@@ -1270,11 +1296,14 @@ impl Agent {
         };
         let mut lines = vec![w.fill(key, &names, &[("name", &host_name)])];
         let mut turn = Turn::new(ch, Actor::Host, Shape::Host);
-        turn.private_instructions = Some(self.host_group_instructions(ch, &names));
         if let Some(p) = posted {
             turn.authorized = original_user(&p.original);
             turn.question = turn.authorized.then(|| p.original.clone());
+        } else {
+            turn.group_source = Some(source.message());
         }
+        turn.private_instructions =
+            Some(self.host_group_instructions(ch, &names, original_user(&source.original)));
         match posted {
             Some(p) => self.user_entry(&turn, seg, p, &lines).await?,
             None => {
@@ -1295,8 +1324,10 @@ impl Agent {
         posted: &Posted,
         members: &[PersonId],
         mentioned: &[PersonId],
-        fixed: bool,
+        order: SpeakingOrder,
     ) -> Result<()> {
+        let fixed = order != SpeakingOrder::Free;
+        let host_pending = order == SpeakingOrder::BeforeHost;
         if members.is_empty() {
             return Ok(());
         }
@@ -1360,7 +1391,11 @@ impl Agent {
         lines.extend(self.posted_material(seg, &mut turn, posted, &name)?);
         self.user_entry(&turn, seg, posted, &lines).await?;
         self.drive(&mut turn, Some(&posted.text)).await?;
-        self.replied(posted.original.channel, &addressed)?;
+        self.replied(
+            posted.original.channel,
+            &addressed,
+            original_user(&posted.original),
+        )?;
 
         // The round: the first speakers the address call chose, then whoever each reply
         // hands the turn to. It ends on an empty queue or the cap, and the user's next
@@ -1373,9 +1408,16 @@ impl Agent {
             .cloned()
             .map(|p| (p, Actor::User))
             .collect();
-        self.round(posted.original.channel, &mut spoken, queue, &handed)
-            .await?;
-        if spoken.len() > 1 || turn.speech_only() {
+        // A hand-off must not preempt the next explicit mention, or
+        // let a member speak on both sides of the assistant's turn.
+        self.round(
+            posted.original.channel,
+            &mut spoken,
+            queue,
+            (!host_pending).then_some(handed.as_slice()),
+        )
+        .await?;
+        if host_pending || spoken.len() > 1 || turn.speech_only() {
             return Ok(());
         }
 
@@ -1420,17 +1462,18 @@ impl Agent {
 
     /// Let the queued members answer in turn, each reply's hand-off line appending its
     /// named members after those already waiting. `spoken` holds everyone who replied to
-    /// this user message so far: nobody speaks twice, and its length against
+    /// this user message so far. None disables hand-offs until the host speaks.
+    /// Nobody speaks twice, and its length against
     /// `group.collective_max` bounds the round. Each extra reply passes the quota band.
     async fn round(
         &self,
         ch: ChannelId,
         spoken: &mut Vec<PersonId>,
         mut queue: VecDeque<(PersonId, Actor)>,
-        first_hand_off: &[String],
+        first_hand_off: Option<&[String]>,
     ) -> Result<()> {
         let cap = self.config.agent.group.collective_max as usize;
-        let mut handed = self.hand_off_targets(ch, first_hand_off, spoken)?;
+        let mut handed = self.hand_off_targets(ch, first_hand_off.unwrap_or_default(), spoken)?;
         loop {
             // A collective request is addressed to each speaker. An explicit
             // hand-off keeps its actual initiator even when others speak first.
@@ -1458,7 +1501,11 @@ impl Agent {
                 .interject(ch, &next, "harness.chorus", &listener)
                 .await?;
             spoken.push(next);
-            handed = self.hand_off_targets(ch, &names, spoken)?;
+            handed = if first_hand_off.is_some() {
+                self.hand_off_targets(ch, &names, spoken)?
+            } else {
+                Vec::new()
+            };
         }
         Ok(())
     }
@@ -1560,14 +1607,8 @@ impl Agent {
         let name = self.display(person.as_str())?;
         let mut turn = Turn::new(ch, Actor::Person(person.clone()), Shape::Interject);
         let mut lines = vec![self.corpus.wording.fill(key, &names, &[("name", &name)])];
-        // No implicit lookup on the last reply: it may belong to a different
-        // member. Shared evidence for the initiating turn is already in the log.
         match listener {
-            Actor::User => lines.push(self.corpus.wording.fill(
-                "harness.listener",
-                &names,
-                &[("role", self.corpus.wording.get("user.you"))],
-            )),
+            Actor::User => lines.push(prompt::relationship::listener(&self.ctx(&names))),
             other => {
                 let who = match other.person() {
                     Some(p) => self.display(p.as_str())?,
@@ -1587,7 +1628,7 @@ impl Agent {
             None,
         )?;
         self.run(&mut turn, 1).await?;
-        self.replied(ch, person)?;
+        self.replied(ch, person, listener == &Actor::User)?;
         Ok(std::mem::take(&mut turn.hand_off))
     }
 
@@ -1674,7 +1715,7 @@ impl Agent {
             group,
             &mut spoken,
             queue.into_iter().map(|p| (p, from.clone())).collect(),
-            &[],
+            Some(&[]),
         )
         .await?;
         Ok(Some(id))

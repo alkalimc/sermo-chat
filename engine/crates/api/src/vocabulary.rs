@@ -11,7 +11,15 @@ static FIELDS: LazyLock<BTreeMap<String, Vec<String>>> =
 // A blank entry in an older pack must not hide a parent translation or
 // a built-in default. Preserve whitespace in nonempty templates.
 fn entry<'a>(words: &'a Words, key: &str) -> Option<&'a String> {
-    words.get(key).filter(|value| !value.trim().is_empty())
+    let field = key
+        .strip_prefix("i18n.")
+        .and_then(|rest| rest.split_once('.'))
+        .map_or(key, |(_, field)| field);
+    words.get(key).filter(|value| {
+        !value.trim().is_empty()
+            && (!(field == PLAYER_SUMMARY || field.starts_with(PLAYER_PREFIX))
+                || (value.chars().take(201).count() <= 200 && !value.chars().any(char::is_control)))
+    })
 }
 
 pub fn language(tag: &str) -> &str {
@@ -24,10 +32,36 @@ pub fn chinese(words: &Words) -> bool {
         .is_some_and(|tag| language(tag).eq_ignore_ascii_case("zh"))
 }
 
+pub const PLAYER_SUMMARY: &str = "user.summary";
+const PLAYER_PREFIX: &str = "user.summary.";
+
+/// A variant is a source declaration, never a key invented by a translation.
+fn profiles(words: &Words) -> impl Iterator<Item = &String> {
+    words
+        .keys()
+        .filter(|k| k.strip_prefix(PLAYER_PREFIX).is_some_and(valid_player_id))
+}
+
+pub fn valid_player_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.chars().take(49).count() <= 48
+        && id
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_'))
+}
+
+pub fn player_summary<'a>(words: &'a Words, id: Option<&str>) -> Option<&'a str> {
+    id.filter(|id| valid_player_id(id))
+        .and_then(|id| entry(words, &format!("{PLAYER_PREFIX}{id}")))
+        .or_else(|| entry(words, PLAYER_SUMMARY))
+        .map(String::as_str)
+}
+
 pub fn content(words: &Words) -> Words {
     FIELDS
         .values()
         .flatten()
+        .chain(profiles(words))
         .filter_map(|key| entry(words, key).map(|value| (key.clone(), value.clone())))
         .collect()
 }
@@ -48,7 +82,8 @@ pub fn interface(words: &Words, choice: InterfaceLanguage) -> Words {
         result.insert("locale".into(), "zh-CN-u-hc-h23".into());
     }
     for family in ["identity", "localized"] {
-        for field in &FIELDS[family] {
+        let variants = profiles(words).filter(|_| family == "localized");
+        for field in FIELDS[family].iter().chain(variants) {
             let mut tag = target;
             loop {
                 if let Some(value) = entry(words, &format!("i18n.{tag}.{field}")) {
@@ -58,7 +93,10 @@ pub fn interface(words: &Words, choice: InterfaceLanguage) -> Words {
                 if let Some((parent, _)) = tag.rsplit_once('-') {
                     tag = parent;
                 } else {
-                    if (family == "identity" || language(&source) == language(target))
+                    if (family == "identity"
+                        || field == PLAYER_SUMMARY
+                        || field.starts_with(PLAYER_PREFIX)
+                        || language(&source) == language(target))
                         && let Some(value) = entry(words, field)
                     {
                         result.insert(field.clone(), value.clone());

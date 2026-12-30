@@ -302,12 +302,29 @@ fn publish_new(
 
 /// An empty save.
 pub fn create(home: &Home, name: &str) -> ApiResult<()> {
+    create_with(home, name, |_| Ok(()))
+}
+
+/// Read-only early feedback. Never reserves a name or creates a database.
+pub fn check_new(home: &Home, name: &str) -> ApiResult<()> {
     check_name(name)?;
     if taken(home, name) {
         return Err(ApiError::Exists);
     }
+    Ok(())
+}
+
+/// Close the staged database before publication. Failed initialisation leaves
+/// neither a selectable save nor a window in which a blank one can be opened.
+pub fn create_with(
+    home: &Home,
+    name: &str,
+    init: impl FnOnce(&world::World) -> ApiResult<()>,
+) -> ApiResult<()> {
+    check_new(home, name)?;
     publish_new(home, name, |part| {
-        world::World::open(part).map(drop).map_err(world_err)
+        let world = world::World::open(part).map_err(world_err)?;
+        init(&world)
     })
 }
 

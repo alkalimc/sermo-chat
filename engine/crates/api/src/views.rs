@@ -986,6 +986,9 @@ pub struct QuietHours {
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
 pub struct Settings {
     pub user_name: Option<String>,
+    /// Stable pack key for a player profile. A personal bio takes precedence.
+    #[serde(default)]
+    pub player_identity: Option<String>,
     pub birthday: Option<MonthDay>,
     /// A few lines the user writes about themselves; characters are told them. At most
     /// `world::settings::BIO_MAX` characters.

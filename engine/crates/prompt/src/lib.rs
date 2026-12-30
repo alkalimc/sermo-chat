@@ -7,6 +7,7 @@ pub mod assemble;
 pub mod guard;
 pub mod leak;
 pub mod persona;
+pub mod relationship;
 pub mod text;
 
 /// The front end the user is on. The host's usage guide covers only that one's operations.

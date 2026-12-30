@@ -2569,19 +2569,26 @@ impl Session {
             Err(e) => return self.fail(&e),
         };
         let Some(text) = text else {
-            return self.term.note(&match settings.bio {
+            return self.term.note(&match settings.bio.or_else(|| {
+                self.names
+                    .player_summary(settings.player_identity.as_deref())
+            }) {
                 Some(b) => self.names.say("cli.bio.show", &[("bio", &b)]),
                 None => self.msg("cli.bio.none"),
             });
         };
+        let warning = self.names.bio_warning(&text).filter(|_| !text.is_empty());
         let next = Settings {
-            bio: Some(text).filter(|t| !t.is_empty()),
+            bio: Some(text).filter(|t| !t.is_empty() && warning.is_none()),
             ..settings
         };
         match self.engine.update_settings(next.clone()).await {
             // A change rolls the channels over, which may ask the model for a summary.
             Ok(()) => {
                 self.interruptible(self.bridge.idle()).await;
+                if let Some(warning) = warning {
+                    return self.term.note(&warning);
+                }
                 self.term.note(&self.msg(if next.bio.is_some() {
                     "cli.bio.saved"
                 } else {

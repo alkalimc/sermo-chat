@@ -158,22 +158,24 @@ impl Engine {
     }
 }
 
+pub(super) fn portrait(image: Option<&ImagePart>) -> ApiResult<Option<(&'static str, Vec<u8>)>> {
+    image
+        .map(|part| {
+            let (ext, bytes) = media::picture::upload(part).map_err(|_| ApiError::Invalid {
+                field: "image".into(),
+            })?;
+            Ok((media::image_mime(ext), bytes))
+        })
+        .transpose()
+}
+
 impl ActiveSave<'_> {
     pub(crate) async fn set_user_avatar_impl(
         &self,
         image: Option<ImagePart>,
         profile: Option<api::views::Settings>,
     ) -> ApiResult<Option<MediaFile>> {
-        let invalid = || ApiError::Invalid {
-            field: "image".into(),
-        };
-        let stored = match &image {
-            Some(image) => {
-                let (ext, bytes) = media::picture::upload(image).map_err(|_| invalid())?;
-                Some((media::image_mime(ext), bytes))
-            }
-            None => None,
-        };
+        let stored = portrait(image.as_ref())?;
         let portrait = stored.as_ref().map(|(m, b)| (*m, b.as_slice()));
         if let Some(profile) = profile {
             self.update_settings_impl(profile, settings::AvatarChange::Replace(portrait))

@@ -166,10 +166,16 @@ async fn the_latest_reply_is_replaced_by_a_new_one_and_the_old_one_leaves_the_mo
     e.fake.push([say("A poor reply."), say("A better reply.")]);
     e.agent.send(ch, "hello there", None).await.unwrap();
     let old = id_of(&e, ch, "A poor reply.");
+    let trust = || {
+        e.agent
+            .with_world(|w| world::bond::user_bond(w, &p("ann")).unwrap().trust_exact)
+    };
+    let before = trust();
     e.sink.take();
 
     e.agent.regenerate(ch, old).await.unwrap();
     assert_eq!(texts(&e, ch), ["hello there", "A better reply."]);
+    assert_eq!(trust(), before);
     assert!(removed(&e).contains(&old.0.to_string()));
     let log = log_bytes(&e.agent, ch);
     assert!(!log.contains("poor") && log.contains("A better reply."));
@@ -195,7 +201,10 @@ async fn a_failed_try_brings_the_old_reply_back() {
     assert_eq!(texts(&e, ch), ["hello there", "The first reply."]);
     assert!(log_bytes(&e.agent, ch).contains("The first reply."));
     // And it can be tried again.
-    e.fake.push([say("The second reply.")]);
+    e.fake.push([
+        call("request_join", json!({"person":"bo"})),
+        say("The second reply."),
+    ]);
     let back = id_of(&e, ch, "The first reply.");
     e.agent.regenerate(ch, back).await.unwrap();
     assert_eq!(texts(&e, ch), ["hello there", "The second reply."]);

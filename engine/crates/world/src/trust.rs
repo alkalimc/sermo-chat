@@ -46,10 +46,8 @@ pub fn tone(trust: u8, params: &Trust) -> Tone {
     }
 }
 
-/// The diminishing factor: full up to the start (100), then shrinking along a parabola to
-/// nothing at 200, so the last stretch to the top is slow. Below the start growth is
-/// full: a pair of colleagues that begins at 0, or a person who has been hurt, builds back
-/// at the ordinary rate.
+/// Progress tapers above the starting level. Significant moments and
+/// existing pair progression use this base curve directly.
 pub fn f(trust: f64) -> f64 {
     if trust <= 100.0 {
         1.0
@@ -64,10 +62,19 @@ pub fn grow(trust: f64, g: f64) -> f64 {
     (trust + g * f(trust)).clamp(0.0, 200.0)
 }
 
-/// How much heavier or lighter a hurt weighs at this trust: half the base where nobody
-/// has anything to lose, one and a half at the top, exactly the base at the start.
+/// Routine conversation matters most around the starting level. At
+/// either extreme it carries less weight than a meaningful interaction.
+/// Use the continuous value, never the displayed, rounded band.
+fn conversation_gain(trust: f64, base: f64) -> f64 {
+    let distance = ((trust - bond::USER_TRUST) / bond::USER_TRUST).clamp(-1.0, 1.0);
+    base * (1.0 - 0.5 * distance * distance)
+}
+
+/// Smoothly interpolate between half and one and a half times the base
+/// loss, with less change near the endpoints. The starting loss is exact.
 fn hurt_weight(trust: f64) -> f64 {
-    0.5 + trust.clamp(0.0, 200.0) / 200.0
+    let x = trust.clamp(0.0, 200.0) / 200.0;
+    0.5 + x * x * (3.0 - 2.0 * x)
 }
 
 /// A talk that left a memory worth keeping (a promise, a change between the two): a step of
@@ -93,6 +100,18 @@ pub fn shared_turn(
     speaker: &PersonId,
     params: &Trust,
 ) -> Result<()> {
+    record_turn(conn, channel, speaker, true, params)
+}
+
+/// A hand-off to another member spends a turn but does not count as an
+/// exchange with the user. A replacement reply is not a new turn at all.
+pub fn record_turn(
+    conn: &Connection,
+    channel: ChannelId,
+    speaker: &PersonId,
+    with_user: bool,
+    params: &Trust,
+) -> Result<()> {
     let ch = channel::get(conn, channel)?;
     if !ch.has(&Actor::Person(speaker.clone())) {
         return Err(Error::NotParticipant {
@@ -100,9 +119,15 @@ pub fn shared_turn(
             channel,
         });
     }
-    bond::ensure_user_bond(conn, speaker)?;
-    let b = bond::user_bond(conn, speaker)?;
-    apply(conn, &b, grow(b.trust_exact, params.g1))?;
+    if with_user {
+        bond::ensure_user_bond(conn, speaker)?;
+        let b = bond::user_bond(conn, speaker)?;
+        apply(
+            conn,
+            &b,
+            grow(b.trust_exact, conversation_gain(b.trust_exact, params.g1)),
+        )?;
+    }
     if ch.kind == ChannelKind::Group || ch.persons().len() > 1 {
         let spoke: Vec<PersonId> = {
             let mut stmt = conn.prepare(
@@ -201,12 +226,15 @@ mod tests {
     #[test]
     fn bands() {
         let t = Trust::default();
-        assert_eq!(tone(0, &t), Tone::Guarded);
-        assert_eq!(tone(59, &t), Tone::Guarded);
-        assert_eq!(tone(60, &t), Tone::Normal);
-        assert_eq!(tone(100, &t), Tone::Close);
-        assert_eq!(tone(150, &t), Tone::Deep);
-        assert_eq!(tone(200, &t), Tone::Deep);
+        for (low, high, band) in [
+            (0, 49, Tone::Guarded),
+            (50, 99, Tone::Normal),
+            (100, 149, Tone::Close),
+            (150, 200, Tone::Deep),
+        ] {
+            assert!((low..=high).all(|n| tone(n, &t) == band));
+        }
+        assert_eq!(tone(bond::USER_TRUST as u8, &t), Tone::Close);
     }
 
     #[test]
@@ -221,6 +249,15 @@ mod tests {
         assert_eq!(f(200.0), 0.0);
         assert_eq!(f(150.0), 0.75, "gentle at first, steep at the end");
         assert_eq!(grow(200.0, 2.0), 200.0);
+        let mut previous = 0.0;
+        for i in 0..=2000 {
+            let t = f64::from(i) / 10.0;
+            let next = grow(t, conversation_gain(t, 0.5));
+            assert!(next >= previous && (t..=200.0).contains(&next));
+            assert!(next <= grow(t, 0.5));
+            assert!(hurt_weight(t) >= hurt_weight(t - 0.1));
+            previous = next;
+        }
         let mut t = 100.0;
         for _ in 0..100_000 {
             t = grow(t, 2.0);
@@ -263,7 +300,7 @@ mod tests {
             shared_turn(&w, c, &p("a"), &params).unwrap();
         }
         let b = bond::user_bond(&w, &p("a")).unwrap();
-        // 0.5 per turn with f shrinking a little away from 100.
+        // The first half point is exact. Later gains shrink smoothly.
         assert!((b.trust_exact - 102.0).abs() < 0.01, "{}", b.trust_exact);
         assert_eq!(b.trust, 102);
     }

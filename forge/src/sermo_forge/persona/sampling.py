@@ -24,7 +24,8 @@ def _van_der_corput(n: int) -> float:
 def select_examples(cands: list[Example], scenes: list[str], rank: dict[str, int],
                     p: Persona, drops: list[re.Pattern[str]], *,
                     exclude: tuple[str, ...] = (),
-                    prefer: tuple[re.Pattern[str], ...] = ()) -> list[Example]:
+                    prefer: tuple[re.Pattern[str], ...] = (),
+                    features: tuple[re.Pattern[str], ...] = ()) -> list[Example]:
     """About `persona.example_lines` of the person's own lines, chosen without the model.
 
     Candidates are in corpus order, `scenes[i]` being the title of the unit of `cands[i]`.
@@ -39,13 +40,18 @@ def select_examples(cands: list[Example], scenes: list[str], rank: dict[str, int
     preferred: dict[str, tuple[int, Example]] = {}
     seen: set[tuple[str, str, str]] = set()
     texts = set()
+    alternatives: list[tuple[Example, str]] = []
     for ex, scene in zip(cands, scenes, strict=True):
         if not p.example_min_tokens <= ex.tokens <= longest:
             continue
         if any(term in ex.text for term in exclude) or any(rx.fullmatch(ex.text) for rx in drops):
             continue
         key = (ex.form_page, ex.kind, scene)
-        if key in seen or ex.text in texts:
+        if ex.text in texts:
+            continue
+        if features:
+            alternatives.append((ex, scene))
+        if key in seen:
             continue
         seen.add(key)
         texts.add(ex.text)
@@ -85,9 +91,56 @@ def select_examples(cands: list[Example], scenes: list[str], rank: dict[str, int
             if cost <= budget:
                 picked[index] = example
                 budget -= cost
+    if features and len(picked) >= 4:
+        _diversify(picked, alternatives, features, {ex for _, ex in preferred.values()}, budget)
     pos = {id(ex): i for i, ex in enumerate(cands)}
     return sorted(picked, key=lambda e: (rank.get(e.form_page, len(rank)), e.kind != "voice",
                                          pos[id(e)]))
+
+
+def _diversify(picked: list[Example], alternatives: list[tuple[Example, str]],
+               features: tuple[re.Pattern[str], ...], preferred: set[Example], room: int) -> None:
+    """Cover recurring registers without teaching isolated mannerisms.
+
+    Keep at least three quarters of the spread sample. Swap within a form
+    and source kind, protecting the preferred trigger and existing coverage.
+    """
+    if len(alternatives) <= len(picked):
+        return
+    scenes = {ex: (ex.form_page, ex.kind, scene) for ex, scene in alternatives}
+    marks = {ex: frozenset(i for i, rx in enumerate(features) if rx.search(ex.text)) for ex in scenes}
+    support = [set() for _ in features]
+    for ex, found in marks.items():
+        for i in found:
+            support[i].add(scenes[ex])
+    supported = {i for i, sources in enumerate(support) if len(sources) >= 3}
+    for _ in range(len(picked) // 4):
+        observed = set().union(*(marks[ex] for ex in picked))
+        missing = supported - observed
+        if not missing:
+            break
+        occupied = {scenes[ex] for ex in picked}
+        used = {ex.text for ex in picked}
+        best = None
+        for i, old in enumerate(picked):
+            if old in preferred:
+                continue
+            keep = (marks[old] & supported).difference(*(marks[ex] for ex in picked if ex != old))
+            for ex, found in marks.items():
+                if (ex.form_page != old.form_page or ex.kind != old.kind or ex.text in used
+                        or ex.tokens > room + old.tokens or not keep <= found
+                        or (scenes[ex] in occupied and scenes[old] != scenes[ex])):
+                    continue
+                gain = len(found & missing)
+                # Prefer a complete conversational turn to a long monologue.
+                score = (gain, -abs(ex.tokens - 22), old.tokens)
+                if gain and (best is None or score > best[0]):
+                    best = score, i, ex
+        if not best:
+            break
+        _, index, replacement = best
+        room += picked[index].tokens - replacement.tokens
+        picked[index] = replacement
 
 
 def _sample(lines: list[Line], budget: int) -> list[Line]:

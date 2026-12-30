@@ -43,6 +43,20 @@ fn export_bindings() {
         contract,
         "regenerate the shared client settings"
     );
+    let limits = path.parent().unwrap().join("../config/biography.json");
+    let policy = format!(
+        "{{ \"min\": {}, \"max\": {} }}\n",
+        application::BIO_MIN,
+        application::BIO_MAX
+    );
+    if std::env::var("SERMO_UPDATE_BINDINGS").as_deref() == Ok("1") {
+        fs::write(&limits, &policy).unwrap();
+    }
+    assert_eq!(
+        fs::read_to_string(limits).unwrap(),
+        policy,
+        "profile limits"
+    );
     let shortcuts = path.parent().unwrap().join("../lib/shortcuts.json");
     let defaults = include_str!("../../../crates/application/src/engine/shortcuts.json");
     if std::env::var("SERMO_UPDATE_BINDINGS").as_deref() == Ok("1") {

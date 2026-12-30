@@ -76,6 +76,9 @@ pub(crate) struct Turn {
     pub authorized: bool,
     /// Deferred until the same transaction as the visible reply.
     pub question: Option<world::message::Message>,
+    /// A non-leading assistant may address the user without replaying
+    /// their question or acquiring authority to act on their behalf.
+    pub group_source: Option<MessageId>,
     pub replaying: bool,
     progress: bool,
     pub(crate) acknowledged: bool,
@@ -157,6 +160,7 @@ impl Turn {
             shape,
             authorized: false,
             question: None,
+            group_source: None,
             replaying: false,
             progress: false,
             acknowledged: false,
@@ -312,6 +316,7 @@ impl Agent {
             tools,
             user: names.user().to_owned(),
             about: names.about().unwrap_or_default().to_owned(),
+            player: names.player().map(str::to_owned),
         }
     }
 
@@ -364,7 +369,7 @@ impl Agent {
             let c_block = assemble::block_c(
                 &ctx,
                 &assemble::Opening {
-                    tones: Vec::new(),
+                    address: None,
                     topic: None,
                     memories: &[],
                     memory_days: Vec::new(),
@@ -421,17 +426,24 @@ impl Agent {
             });
         }
         let b = assemble::block_b(&ctx, &members);
-
-        // These bytes are fixed for the segment's life: a failed read is an error, not a
-        // default tone.
-        let mut tones: Vec<(&str, world::trust::Tone)> = Vec::new();
-        for (p, name) in people.iter().zip(&names_of) {
-            let trust = bond::user_bond(conn, p)?.trust;
-            tones.push((
-                name.as_str(),
-                world::trust::tone(trust, &self.config.world.trust),
-            ));
-        }
+        // The personal address belongs to this segment, not the reusable
+        // member biographies. A shared room has no default addressee.
+        let address = if let Some(me) = c.person() {
+            let bond = bond::user_bond(conn, me)?;
+            let tone = world::trust::tone(bond.trust, &self.config.world.trust);
+            let name = names_of
+                .first()
+                .ok_or_else(|| Error::NoPersona(me.clone()))?;
+            Some(prompt::relationship::direct(
+                &ctx,
+                folio,
+                me.as_str(),
+                name,
+                tone,
+            )?)
+        } else {
+            None
+        };
         let reader = people.first();
         let mut memories = match reader {
             Some(p) => log::opening_memories(conn, ch, Some(p))?,
@@ -479,7 +491,7 @@ impl Agent {
         let c_block = assemble::block_c(
             &ctx,
             &assemble::Opening {
-                tones,
+                address: address.as_deref(),
                 topic: if c.kind == ChannelKind::Group {
                     c.topic.as_deref()
                 } else {
@@ -588,7 +600,8 @@ impl Agent {
             name.as_deref(),
             &self.corpus.wording,
         )
-        .with_about(bio.as_deref()))
+        .with_about(bio.as_deref())
+        .with_player(world::settings::player_identity(conn)?))
     }
 
     /// Open the next segment of a channel. A rollover passes the old segment's summary
@@ -952,7 +965,9 @@ impl Agent {
     pub(crate) fn segment_names(&self, seg: SegmentId) -> Result<Names> {
         let shape = log::shape(&self.db(), seg)?;
         Ok(match request::Shape::parse(&shape) {
-            Some(shape) => Names::fixed(&self.corpus.placeholder, &shape.user),
+            Some(shape) => Names::fixed(&self.corpus.placeholder, &shape.user)
+                .with_about(Some(&shape.about))
+                .with_player(shape.player),
             None => self.names_now(&self.db())?,
         })
     }
@@ -2049,6 +2064,9 @@ impl Agent {
         let mut meta = (!meta.is_empty())
             .then(|| serde_json::to_value(meta))
             .transpose()?;
+        if let Some(source) = turn.group_source {
+            meta.get_or_insert_with(|| serde_json::json!({}))["group_source"] = source.0.into();
+        }
         if (turn.progress || turn.acknowledged)
             && let Some(q) = &turn.question
         {

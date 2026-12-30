@@ -202,9 +202,10 @@ async fn a_persona_carries_the_rules_and_its_own_lines_and_ignores_the_old_fallb
     let e = env(WireApi::Messages);
     let ch = direct(&e, "ann");
     let bo = direct(&e, "bo");
-    e.fake.push([say("a"), say("b")]);
+    e.fake.push([say("a"), say("b"), say("c")]);
     e.agent.send(ch, "hello", None).await.unwrap();
     e.agent.send(bo, "hello", None).await.unwrap();
+    e.agent.send(ch, "hello again", None).await.unwrap();
     let json = e.fake.json();
     let system = |v: &Value| v["system"].to_string();
     let ann = system(&json[0]);
@@ -213,6 +214,11 @@ async fn a_persona_carries_the_rules_and_its_own_lines_and_ignores_the_old_fallb
     // The slot some folios still carry is never sent; no lines means no section.
     assert!(!ann.contains("Not sure"));
     assert!(!system(&json[1]).contains("Lines bo has said"));
+    assert!(!system(&json[1]).contains("Previously said to them"));
+    let continued = json[2].to_string();
+    assert_eq!(continued.matches("Respond to Doc.").count(), 1);
+    assert_eq!(continued.matches("Previously said to them").count(), 1);
+    assert!(ann.contains("Ann said the") && ann.contains("You trust them"));
     // Reply shape and how not knowing is played.
     assert!(
         ann.contains("Follow the latest request for length")
@@ -1561,8 +1567,16 @@ async fn the_placeholder_becomes_the_users_name_and_a_rename_rolls_every_log() {
     );
     let before = [ann, bo, host].map(|c| segments(&e.agent, c));
 
-    e.agent
-        .with_world(|w| assert!(settings::set_user_name(w, Some("Rhea")).unwrap()));
+    e.agent.with_world(|w| {
+        let mut profile = settings::Preferences::read(w).unwrap();
+        profile.user_name = Some("Rhea".into());
+        profile.bio = Some("New apprentice.".into());
+        assert!(
+            profile
+                .save_profile(w, settings::AvatarChange::Keep, Some("Doc"))
+                .unwrap()
+        );
+    });
     e.fake.push([
         call("wrapup", json!({"facts": [], "summary": "tea"})),
         call("wrapup", json!({"facts": [], "summary": "forge"})),
@@ -1575,6 +1589,9 @@ async fn the_placeholder_becomes_the_users_name_and_a_rename_rolls_every_log() {
         assert_eq!(segs[0], old[0]);
         let shape = agent::request::Shape::parse(&segs[1].shape).unwrap();
         assert_eq!(shape.user, "Rhea");
+        let address = body_text(&segs[1].prefix_c);
+        assert!(address.contains("Doc") && address.contains("same person now called Rhea"));
+        assert!(!address.contains("Previously said to them") && !address.contains("Rhea (Doc)"));
         assert!(!body_text(&segs[1].prefix_b).contains("Dr.Doc"));
     }
     assert!(body_text(&segments(&e.agent, ann)[1].prefix_b).contains("Dr.Rhea"));
@@ -2837,6 +2854,15 @@ async fn a_reply_can_hand_the_turn_to_another_member() {
     assert_eq!(json.len(), 2);
     let second = list(&json[1]).last().unwrap().to_string();
     assert!(second.contains("bo answers too"), "{second}");
+    assert!(second.contains("Respond to ann.") && !second.contains("Respond to Doc."));
+    assert!(!json[1].to_string().contains("Previously said to them"));
+    e.agent.with_world(|w| {
+        assert!(bond::user_bond(w, &p("ann")).unwrap().trust_exact > bond::USER_TRUST);
+        assert_eq!(
+            bond::user_bond(w, &p("bo")).unwrap().trust_exact,
+            bond::USER_TRUST
+        );
+    });
     // The group's log explains the line; the stored words never carry it.
     let segs = segments(&e.agent, g);
     assert!(body_text(&segs[0].prefix_a).contains("hand the turn on"));

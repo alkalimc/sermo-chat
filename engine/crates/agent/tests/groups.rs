@@ -602,7 +602,7 @@ async fn explicit_mentions_override_replies_which_override_plain_text() {
     e.fake.push([
         say("My note."),
         say("I can explain."),
-        say("First."),
+        say("First.\n→ ann"),
         say("Second."),
         say("Third."),
     ]);
@@ -633,7 +633,27 @@ async fn explicit_mentions_override_replies_which_override_plain_text() {
         5,
         "neither classification nor duplicate entries"
     );
+    // The host has its own listener cue even when second. It stays
+    // private, so the next speaker adds only their own cue to the log.
+    let count = |i: usize| {
+        e.fake.json()[i]
+            .to_string()
+            .matches("Respond to Doc.")
+            .count()
+    };
+    assert_eq!(count(3), count(2) + 1);
+    assert_eq!(count(4), count(3));
     assert_eq!(log_bytes(&e.agent, g).matches(text).count(), 1);
+
+    e.fake.push([say("Next."), say("Last."), say("Revised.")]);
+    e.agent.send(g, "@dee @Hostess", None).await.unwrap();
+    let last = e.agent.history(g, None, 1).unwrap().pop().unwrap();
+    e.agent
+        .regenerate(g, world::MessageId(last.id.0.parse().unwrap()))
+        .await
+        .unwrap();
+    assert_eq!(count(6), count(5) + 1);
+    assert_eq!(count(7), count(6));
 }
 
 #[tokio::test]

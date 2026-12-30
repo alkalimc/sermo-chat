@@ -36,8 +36,9 @@ _ALL = Persona(material_tokens=10**9, story_tokens=10**9)
 def source_of(mat: Material) -> dict[str, list[str] | dict[str, list[str]]]:
     sent = mat.prompt_units
     omitted = {uid: labels for uid, labels in mat.omitted.items() if uid in sent}
+    signed = {uid: spans for uid, spans in mat.signed.items() if uid in sent}
     return {"sent": sorted(sent), "attributed": sorted(mat.attributed),
-            **({"omitted": omitted} if omitted else {})}
+            **({"omitted": omitted} if omitted else {}), **({"signed": signed} if signed else {})}
 
 
 def current_material(db: sqlite3.Connection, gen: Generator, sep: str
@@ -74,6 +75,29 @@ class Result:
         return [r.subject for r in self.stale]
 
 
+def compare(source: object, material: Material) -> Row | None:
+    """One attribution comparison for the audit and the restore path."""
+    if not isinstance(source, dict) or not all(
+        isinstance(source.get(field), list) and all(isinstance(uid, str) for uid in source[field])
+        for field in ("sent", "attributed")
+    ):
+        return None
+    sent, before = set(source["sent"]), set(source["attributed"])
+    current = material.attributed
+    omitted = source.get("omitted", {})
+    signed = source.get("signed", {})
+    if not isinstance(omitted, dict) or not isinstance(signed, dict):
+        return None
+    # The chunk id is unchanged when another voice in the same turn is
+    # reattributed. Compare only affected units that the model actually saw.
+    changed = sent - current
+    if omitted or material.omitted:
+        changed.update(uid for uid in sent if omitted.get(uid) != material.omitted.get(uid))
+    if signed or material.signed:
+        changed.update(uid for uid in sent if signed.get(uid) != material.signed.get(uid))
+    return Row(material.subject, len(sent), len(changed), len(current - before))
+
+
 def check(db: sqlite3.Connection, cache: RawCache, version: str, subjects: Iterable[str],
           material_of: Callable[[str], Material], *, host_version: str | None = None) -> Result:
     res = Result(version=version)
@@ -88,25 +112,10 @@ def check(db: sqlite3.Connection, cache: RawCache, version: str, subjects: Itera
             res.older_version += 1
             continue
         source = entry.get("source")
-        if not isinstance(source, dict) or not all(
-            isinstance(source.get(field), list) and all(isinstance(uid, str) for uid in source[field])
-            for field in ("sent", "attributed")
-        ):
+        row = compare(source, material_of(subject))
+        if row is None:
             res.no_record.append(subject)
             continue
-        sent, before = set(source["sent"]), set(source["attributed"])
-        material = material_of(subject)
-        current = material.attributed
-        omitted = source.get("omitted", {})
-        if not isinstance(omitted, dict):
-            res.no_record.append(subject)
-            continue
-        # The chunk id is unchanged when another voice in the same turn is
-        # reattributed. Compare only affected units that the model actually saw.
-        changed = sent - current
-        if omitted or material.omitted:
-            changed.update(uid for uid in sent if omitted.get(uid) != material.omitted.get(uid))
-        row = Row(subject, len(sent), len(changed), len(current - before))
         if row.changed:
             res.stale.append(row)
         elif row.new:
