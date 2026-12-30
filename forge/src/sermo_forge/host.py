@@ -2,9 +2,9 @@
 from pathlib import Path
 
 from . import __version__
-from .vocabulary import CONTENT, validate_wording, vocabulary
+from .vocabulary import CONTENT, validate_profile_voice, validate_wording, vocabulary
 
-__all__ = ["CONTENT", "validate_wording", "vocabulary", "pack_options", "register"]
+__all__ = ["CONTENT", "validate_profile_voice", "validate_wording", "vocabulary", "pack_options", "register"]
 
 COMMAND = "forge"
 DESCRIPTION = "Turn a collaborative wiki into a retrieval-grounded character corpus."

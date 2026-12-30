@@ -22,11 +22,22 @@ def language_tag(value):
     raise ValueError("Invalid language tag")
 
 
-_PROFILE = re.compile(r"user\.summary\.([\w-]{1,48})")
+_PROFILE = re.compile(r"user\.(summary|label)\.([\w-]{1,48})")
 
 
 def profile_keys(words):
     return sorted(key for key in words if _PROFILE.fullmatch(key))
+
+
+def validate_profile_voice(words, source):
+    """Catch clear first/second-person presets. Never applied to custom player input."""
+    for key, text in words.items():
+        tag, field = (key.split(".", 2)[1:] if key.startswith("i18n.") else (source, key))
+        if field == "user.summary" or field.startswith("user.summary."):
+            lang = language_tag(tag).split("-")[0]
+            if ((lang == "zh" and re.search(r"(?<!迷)[你您]|(?<!自)我(?!方)", text))
+                    or (lang == "en" and re.search(r"\b(?:I|me|my|we|our|us|you|your)\b", text, re.I))):
+                raise ValueError(f"Expected third person in {key}")
 
 
 def validate_wording(words, *, complete=True):
@@ -38,10 +49,16 @@ def validate_wording(words, *, complete=True):
             _, tag, field = key.split(".", 2)
             if tag != language_tag(tag) or field not in _TRANSLATABLE and not _PROFILE.fullmatch(field):
                 raise ValueError(f"Unsupported localized field: {key}")
-        if _PROFILE.fullmatch(field):
-            if complete and field not in words:
+        if variant := _PROFILE.fullmatch(field):
+            kind, identity = variant.groups()
+            if complete and (field not in words or f"user.summary.{identity}" not in words):
                 raise ValueError(f"Undeclared player identity: {key}")
-            field = "user.summary"
+            if kind == "label":
+                if len(value) > 64 or not value.isprintable():
+                    raise ValueError(f"Invalid player label: {key}")
+                field = "user.you"
+            else:
+                field = "user.summary"
         if field == "user.summary" and (len(value) > 200 or sum(c.isalnum() for c in value) < 4
                                         or any(ord(c) < 32 or 127 <= ord(c) <= 159 for c in value)):
             raise ValueError(f"Invalid player biography: {key}")

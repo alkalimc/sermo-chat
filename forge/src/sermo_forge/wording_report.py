@@ -54,7 +54,7 @@ def _translation(pack: Pack, field: str, target: str, source: str) -> Term:
     # prove that the adapter intentionally approved that spelling.
     if same_language and original:
         return Term(field, original, "source", pack.word_sources.get(field, WordSource(pack.name)), source)
-    keep = original and (field in CONTENT["identity"] or field == "user.summary" or field.startswith("user.summary."))
+    keep = original and (field in CONTENT["identity"] or field == "user.summary" or field.startswith(("user.summary.", "user.label.")))
     return Term(field, original if keep else "", "missing", None, "source" if keep else "client")
 
 

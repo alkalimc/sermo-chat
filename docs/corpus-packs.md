@@ -233,11 +233,21 @@ The field registry lives in [content.json](../engine/crates/api/src/content.json
 | Source | `locale`, `gender.facet`, `gender.female`, `gender.male`, `host.alias` | Describe the original source, facet values and aliases |
 | World | `host.address`, `host.greeting`, `host.manner`, `world.meeting` | Supply voice, address and setting to the built-in model templates |
 
-A game family supplies a factual third-person biography in `user.summary`. A game with several playable identities can add `user.summary.<id>` entries. Match the stable player portrait key to enable automatic selection. IDs have 1–48 letters, numbers, underscores or hyphens. A translation such as `i18n.en.user.summary.pilot` needs an inherited or local `user.summary.pilot`. A layer may translate an inherited identity before the family merges it. Forge validates the merged declaration.
+A game family supplies a factual third-person biography in `user.summary`. A game with several playable identities can add `user.summary.<id>` entries. Match the stable player portrait key to enable automatic selection. An optional `user.label.<id>` sets the display name for an existing variant. Translate this name without changing its ID. Older packs fall back to the ID. IDs have 1–48 letters, numbers, underscores or hyphens. A translation such as `i18n.en.user.summary.pilot` needs an inherited or local `user.summary.pilot`. A layer may translate an inherited identity before the family merges it. Forge validates the merged declaration.
 
 Describe the player from another participant's perspective. Use stable facts about identity, affiliations, duties and relevant history. Keep shared facts in the base profile and distinguish each playable identity in its own complete entry. A preset must leave the player's personality, feelings, current listener and relationship to that listener open.
 
-The current presets are authored in the packs. For future model-assisted presets, reuse Forge's evidence collection and review workflow for characters and assistants. Produce a separate third-person profile for each identity from attributable sources. Review the claims, point of view, length and consistency across translations before publishing the existing fields. No endpoint is needed at runtime.
+The current presets are authored in the packs. Keep the source identity and its display names stable across revisions. To prepare a model-assisted replacement for one declared profile, select relevant unit IDs from the same folio. Include independent evidence for the identity, its responsibilities and relevant events. Keep the evidence list and identity constant across the three commands.
+
+```sh
+forge report profile -p PACK --identity ID --source UNIT_A --source UNIT_B
+forge report profile -p PACK --identity ID --source UNIT_A --source UNIT_B --draft draft.json
+forge report profile -p PACK --identity ID --source UNIT_A --source UNIT_B --draft reviewed.json --check
+```
+
+Omit `--identity` for the base profile. These commands run offline and print JSON to standard output. The first prepares a structured request. The second builds a review request from a model's JSON answer. Each answer must repeat the target and give source IDs and matching language fields for every sentence. The target binds the pack, profile, locales and selected evidence. Neither previous profile text nor save data enters a request.
+
+The last command validates the reviewed answer and prints just the proposed wording. It rejects mismatched identities, missing language fields, unknown source IDs, obvious first or second person and invalid lengths. Check that the cited passages support each claim and that translations preserve its meaning before updating the pack. Only approved wording goes into the folio. Sources and model drafts stay with the maintainer.
 
 A private session presents the speaker's persona, then the listener and their relationship, then the listener's profile. The client labels a preset as background and attributes a custom introduction to its author. A shared room may include a profile without assigning a listener.
 
@@ -416,7 +426,7 @@ Changing a name or biography preserves the bond. After a conversation has begun,
 
 The evidence budget includes headings, source labels and prior turns. At a declared `context_window` of 65,536 tokens or more, the default material ceiling is 80% of the window, capped at 72,000 tokens. The remaining space accommodates instructions, reasoning and the answer. Set `persona.material_tokens` and `persona.story_tokens` to reduce the limits, using their `request_` variants for per-request billing. Check any separate gateway byte limit. Token counts use the pack's reference counter or an estimate.
 
-Set `synthesize_host=True` on a shared rule node to include one in-world assistant in full and probe runs. Use `--only host` to select it alone. Supply its identity, role, address, manner and greeting through source wording. Optionally select attributed passages with `HostSource`. A designed assistant without attributed speech uses only its role description. The shared generator supplies the assistant prompt and output schema. Static assistant layers and custom assistant prompts are incompatible with this mode.
+Set `synthesize_host=True` on a shared rule node to include one in-world assistant in full and probe runs. Use `--only host` to select it alone. Supply its identity, role, address, manner and greeting through source wording. Keep forms of address out of the manner. Only the name, role, manner, organization and meeting place can enter the assistant brief. Greetings and forms of address stay with the client. Optionally select attributed passages with `HostSource`. A designed assistant without attributed speech uses only its role description. The shared generator supplies the assistant prompt and output schema. Static assistant layers and custom assistant prompts are incompatible with this mode.
 
 The assistant uses the same endpoint as the roster and a separate cache version. Only a validated pair replaces the public `in_world` and private `meta` slots. The greeting remains independent. The client supplies common behavior, limits the private layer to the assistant's own conversation and uses `host.manner` when the public layer is absent. Building, updating vocabulary and running reports never request personas.
 

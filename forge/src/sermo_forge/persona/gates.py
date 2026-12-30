@@ -181,6 +181,12 @@ def check(output: dict, *, host: bool, gen: Generator, lex: Lexicons, p: Persona
         if sum(count(r) for r in rules) > p.prompt_tokens:
             add(Finding(STRUCTURE, "tone_rules", "combined rules exceed persona.prompt_tokens"))
 
+    if host and gen.assistant_brief:
+        layers = [output.get(key) for key in ("in_world", "meta")]
+        if (all(isinstance(v, str) for v in layers)
+                and len({"".join(v.split()).casefold() for v in layers}) == 1):
+            add(Finding(STRUCTURE, "meta", "private layer repeats public voice"))
+
     # Managed descriptions are reused across private and group sessions.
     _check_quotes(output, gen, lex, material, v)
     for name in gen.fields(host):

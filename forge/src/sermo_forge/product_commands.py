@@ -56,6 +56,36 @@ def register_commands(cli):
         cli.console.print(f"[green]{out}[/green]  {len(words)} keys")
 
 
+    @cli.report_app.command("profile")
+    def report_profile(
+        source: Annotated[list[str], typer.Option("--source", help="Evidence unit ID. Repeatable.")],
+        pack: PackOpt = "",
+        home: HomeOpt = None,
+        identity: Annotated[str | None, typer.Option(help="Player ID, omitted for the base profile.")] = None,
+        draft: Annotated[Path | None, typer.Option(help="Prepare a review request for this JSON draft.")] = None,
+        check: Annotated[bool, typer.Option(help="Validate --draft and show only its wording.")] = False,
+    ) -> None:
+        """Offline only. Print a structured player profile request, without changing the folio."""
+        from .folio import Folio
+        from .persona.profile import prepare
+
+        pk, paths = cli.resolve(pack, home)
+        cli.need(paths.folio, "folio")
+        try:
+            with Folio(paths.folio, readonly=True) as folio:
+                folio.require_pack(pk.name, pk.version)
+                profile = prepare(folio.db, pk, source, identity)
+            if check and not draft:
+                raise ValueError("--check requires --draft")
+            value = json.loads(draft.read_text(encoding="utf-8")) if draft else None
+            if draft and not isinstance(value, dict):
+                raise ValueError("Expected a profile JSON object")
+            result = profile.wording(value) if check else profile.request(value)
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            cli.die(str(exc))
+            return
+        typer.echo(json.dumps(result, ensure_ascii=False, indent=2))
+
     @cli.report_app.command("vocabulary")
     def report_vocabulary(
         pack: PackOpt = "",

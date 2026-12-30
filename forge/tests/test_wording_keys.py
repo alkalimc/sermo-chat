@@ -90,6 +90,10 @@ def test_catalogs_cover_application_and_project_only_content():
         pack_options({"wording": variant})
     assert pack_options({"wording": {"user.summary.pilot": "我负责领航。", **variant}})["wording"] == {
         "user.summary.pilot": "我负责领航。", **variant}
+    with pytest.raises(ValueError, match="Undeclared player identity"):
+        vocabulary({"user.label.pilot": "Pilot"})
+    pilot = {"user.summary.pilot": "负责航线规划。", "user.label.pilot": "领航员"}
+    assert vocabulary(pilot, {"en": {"user.label.pilot": "Pilot"}})["i18n.en.user.label.pilot"] == "Pilot"
     assert vocabulary(terms) == terms
     assert pack_options({"wording": terms})["version"] == __version__
     assert pack_options({"version": "2.0.0"}) == {"version": "2.0.0"}

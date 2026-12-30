@@ -281,7 +281,7 @@ def prepare(ctx: Context, subject: str, lex: gates.Lexicons,
         available = mat.speech_count
         if not available and limits.min_own_units:
             return Outcome(subject, SKIPPED, reasons=["no attributed speech fits the material budget"])
-        limits = limits.for_speech(available)
+        limits = limits.for_speech(available, contexts=mat.speech_contexts)
 
     def judge(output: dict[str, Any]) -> gates.Verdict:
         return gates.check(output, host=host, gen=ctx.gen, lex=lex, p=limits, count=ctx.count,

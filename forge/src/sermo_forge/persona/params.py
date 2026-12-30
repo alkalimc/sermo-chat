@@ -50,12 +50,14 @@ class Persona:
     #: about them, and a generator can only invent a voice. 0 turns the rule off.
     min_own_units: int = 1
 
-    def for_speech(self, available: int) -> Persona:
+    def for_speech(self, available: int, *, contexts: int | None = None) -> Persona:
         """Sparse evidence cannot support the same number of distinct observations."""
         lo, hi = self.tone_rules
-        if available >= lo:
-            return self
-        return replace(self, tone_rules=(1, max(1, available)))
+        if available < lo:
+            return replace(self, tone_rules=(1, max(1, available)))
+        if contexts is not None and contexts < lo:
+            return replace(self, tone_rules=(1, min(hi, available)))
+        return self
 
     def prompt_values(self) -> dict[str, int]:
         """The budgets a generator prompt may state, by placeholder name. `prompt_chars`

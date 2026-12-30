@@ -99,3 +99,42 @@ def test_credits_go_into_the_folio_without_moving_the_fingerprint(built, pack):
         assert folio.get_meta("credits") == expected
         # Who is credited is not part of what the corpus is.
         assert folio.get_meta("build_fingerprint") == before
+
+
+def test_player_profile_drafts_review_and_projection_are_offline(built, pack, monkeypatch, tmp_path):
+    import json
+    from dataclasses import replace
+
+    from typer.testing import CliRunner
+
+    from sermo_forge import cli
+
+    sample = replace(pack, wording={
+        "locale": "zh-CN", "user.summary.sky": "这段旧简介不能进入请求。", "user.label.sky": "领航员",
+        "i18n.en.user.summary.sky": "Old text.", "i18n.en.user.label.sky": "Pilot",
+    })
+    monkeypatch.setattr(cli, "_resolve", lambda *_: (sample, built))
+    original = built.folio.read_bytes()
+    with Folio(built.folio, readonly=True) as folio:
+        key = folio.db.execute("SELECT id FROM chunks LIMIT 1").fetchone()[0]
+    args = ["report", "profile", "--source", key, "--identity", "sky"]
+    runner = CliRunner()
+    request = runner.invoke(cli.app, args)
+    assert request.exit_code == 0, request.output
+    data = json.loads(json.loads(request.output)["user"])
+    assert data["languages"] == {"zh-cn": "领航员", "en": "Pilot"}
+    assert "旧简介" not in request.output and "Old text" not in request.output
+    path = tmp_path / "draft.json"
+    args += ["--draft", str(path)]
+    row = {"zh-cn": "领航员负责引航。", "en": "The pilot guides ships.", "sources": [key]}
+    result = {"target": data["target"], "sentences": [row]}
+    path.write_text(json.dumps({**result, "target": "other"}))
+    assert runner.invoke(cli.app, args).exit_code == 1
+    path.write_text(json.dumps(result))
+    assert "draft" in json.loads(json.loads(runner.invoke(cli.app, args).output)["user"])
+    assert json.loads(runner.invoke(cli.app, [*args, "--check"]).output) == {
+        "user.summary.sky": row["zh-cn"], "i18n.en.user.summary.sky": row["en"]}
+    for bad in ({"sources": ["unknown"]}, {"zh-cn": "领航员是你在这里的代号。"}, {"en": "X" * 201}, {"en": ""}):
+        path.write_text(json.dumps({**result, "sentences": [dict(row, **bad)]}))
+        assert runner.invoke(cli.app, [*args, "--check"]).exit_code == 1
+    assert built.folio.read_bytes() == original

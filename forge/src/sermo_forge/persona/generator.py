@@ -254,6 +254,7 @@ class Generator:
                 prompts += (self.host_system, self.host_user, repr(self.host))
             if self.identity_fields:
                 limits.pop("capability_chars")
+                limits["tone_by_context"] = 1
             else:
                 limits.update(example_lines=params.example_lines, example_tokens=params.example_tokens,
                               example_min=params.example_min_tokens)

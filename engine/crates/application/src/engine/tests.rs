@@ -465,6 +465,12 @@ fn localized_terms_never_change_protocol_or_application_labels() {
         ("user.summary.sea", "我负责航海。"),
         ("i18n.en.user.summary.sky", "I navigate."),
         ("i18n.en.user.summary.unknown", "Forbidden"),
+        ("user.label.sky", "领航员"),
+        ("i18n.en.user.label.sky", "Pilot"),
+        ("user.label.unknown", "Forbidden"),
+        ("user.summary.empty", " "),
+        ("i18n.en.user.summary.empty", "Forbidden"),
+        ("user.label.empty", "Forbidden"),
         ("person.noun", "成员"),
         ("i18n.en.person.noun", "Member"),
         ("i18n.zh.person.noun", "人"),
@@ -495,6 +501,14 @@ fn localized_terms_never_change_protocol_or_application_labels() {
             })
         );
         assert_eq!(w["user.summary.sea"], "我负责航海。");
+        assert_eq!(
+            w["user.label.sky"],
+            if language == InterfaceLanguage::English {
+                "Pilot"
+            } else {
+                "领航员"
+            }
+        );
         assert_eq!(w["host.name"], host);
         assert!(!w.contains_key("host.alias"));
         assert_eq!(

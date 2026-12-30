@@ -348,6 +348,9 @@ def test_material_budget_drops_and_counts(paths):
     assert mat.tokens == estimate_tokens(mat.render(GEN, ": ")) <= 30
     assert tight.for_speech(1).tone_rules == (1, 1)
     assert tight.for_speech(4) is tight
+    from sermo_forge.persona.evidence import Line, Material
+    scene = Material("Alice", "Alice", [], story=[Line("Alice", "Tea", t, 1) for t in "abc"])
+    assert tight.for_speech(scene.speech_count, contexts=scene.speech_contexts).tone_rules == (1, 3)
     literal = "{user_placeholder} / {prompt_chars}"
     assert generator_mod.fill("{material}", {"material": literal, "prompt_chars": 10}) == literal
     assert mat.dropped and mat.story_found == 3 and len(mat.story) < 3

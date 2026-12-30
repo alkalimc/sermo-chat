@@ -105,6 +105,13 @@ class Material:
         return len(set(self.speech()))
 
     @property
+    def speech_contexts(self) -> int:
+        """Several turns in the same scene provide only one occasion."""
+        voices = {i.unit or i.title or i.text for i in self.items if i.kind == "voice"}
+        scenes = {s.scene or s.unit for s in self.story}
+        return len(voices) + len(scenes)
+
+    @property
     def tokens(self) -> int:
         if self.rendered_tokens is not None:
             return self.rendered_tokens

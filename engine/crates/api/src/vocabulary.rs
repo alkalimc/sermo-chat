@@ -17,6 +17,8 @@ fn entry<'a>(words: &'a Words, key: &str) -> Option<&'a String> {
         .map_or(key, |(_, field)| field);
     words.get(key).filter(|value| {
         !value.trim().is_empty()
+            && (!field.starts_with(PLAYER_LABEL)
+                || (value.chars().take(65).count() <= 64 && !value.chars().any(char::is_control)))
             && (!(field == PLAYER_SUMMARY || field.starts_with(PLAYER_PREFIX))
                 || (value.chars().take(201).count() <= 200 && !value.chars().any(char::is_control)))
     })
@@ -34,12 +36,11 @@ pub fn chinese(words: &Words) -> bool {
 
 pub const PLAYER_SUMMARY: &str = "user.summary";
 const PLAYER_PREFIX: &str = "user.summary.";
+const PLAYER_LABEL: &str = "user.label.";
 
 /// A variant is a source declaration, never a key invented by a translation.
-fn profiles(words: &Words) -> impl Iterator<Item = &String> {
-    words
-        .keys()
-        .filter(|k| k.strip_prefix(PLAYER_PREFIX).is_some_and(valid_player_id))
+fn profile(key: &str) -> bool {
+    key.strip_prefix(PLAYER_PREFIX).is_some_and(valid_player_id)
 }
 
 pub fn valid_player_id(id: &str) -> bool {
@@ -61,7 +62,7 @@ pub fn content(words: &Words) -> Words {
     FIELDS
         .values()
         .flatten()
-        .chain(profiles(words))
+        .chain(words.keys().filter(|key| profile(key)))
         .filter_map(|key| entry(words, key).map(|value| (key.clone(), value.clone())))
         .collect()
 }
@@ -82,7 +83,12 @@ pub fn interface(words: &Words, choice: InterfaceLanguage) -> Words {
         result.insert("locale".into(), "zh-CN-u-hc-h23".into());
     }
     for family in ["identity", "localized"] {
-        let variants = profiles(words).filter(|_| family == "localized");
+        let variants = words.keys().filter(|key| match family {
+            "identity" => key.strip_prefix(PLAYER_LABEL).is_some_and(|id| {
+                valid_player_id(id) && entry(words, &format!("{PLAYER_PREFIX}{id}")).is_some()
+            }),
+            _ => profile(key) && entry(words, key).is_some(),
+        });
         for field in FIELDS[family].iter().chain(variants) {
             let mut tag = target;
             loop {
