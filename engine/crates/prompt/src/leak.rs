@@ -9,10 +9,12 @@ use crate::assemble;
 use crate::text::Wording;
 
 /// Wording keys whose filled text the harness puts in front of a turn.
-const KEYS: [&str; 12] = [
+const KEYS: [&str; 14] = [
     "harness.speaker",
     "harness.interject",
     "harness.chorus",
+    "harness.peer",
+    "harness.relation",
     "harness.low_match",
     "harness.nothing_found",
     "harness.context",
@@ -144,7 +146,7 @@ impl Leaks {
         Self {
             shapes: KEYS
                 .iter()
-                .filter_map(|k| Shape::parse(wording.get(k), placeholder))
+                .filter_map(|k| Shape::parse(wording.get(k).lines().next()?, placeholder))
                 .collect(),
         }
     }

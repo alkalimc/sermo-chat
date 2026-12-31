@@ -79,6 +79,8 @@ pub(crate) struct Turn {
     /// A non-leading assistant may address the user without replaying
     /// their question or acquiring authority to act on their behalf.
     pub group_source: Option<MessageId>,
+    /// An explicit hand-off, independent of the order of answers in a room.
+    pub peer_listener: Option<world::PersonId>,
     pub replaying: bool,
     progress: bool,
     pub(crate) acknowledged: bool,
@@ -161,6 +163,7 @@ impl Turn {
             authorized: false,
             question: None,
             group_source: None,
+            peer_listener: None,
             replaying: false,
             progress: false,
             acknowledged: false,
@@ -1224,6 +1227,20 @@ impl Agent {
         // filename without re-uploading private bytes on every later request.
         let mut sent_document = false;
         let last_item = log.items.iter().rposition(|m| m.role == model::Role::User);
+        // Re-resolve on regeneration. No passage is persisted in a shared log.
+        if let (Some(peer), Some(speaker)) = (&turn.peer_listener, turn.speaker.person())
+            && let Some(notes) = prompt::relationship::precedent(
+                &self.ctx(&names),
+                self.ix().folio(),
+                speaker.as_str(),
+                &Actor::Person(peer.clone()),
+            )?
+            && let Some(entry) = last_item.and_then(|i| log.items.get_mut(i))
+            && let Some(Part::Text(text)) = entry.parts.first_mut()
+        {
+            text.push_str("\n\n");
+            text.push_str(&notes);
+        }
         for (i, m) in log.items.iter_mut().enumerate() {
             for p in &mut m.parts {
                 if let model::Part::Document { name, mime, .. } = p {
@@ -2062,6 +2079,10 @@ impl Agent {
         let mut meta = (!meta.is_empty())
             .then(|| serde_json::to_value(meta))
             .transpose()?;
+        if let Some(peer) = &turn.peer_listener {
+            meta.get_or_insert_with(|| serde_json::json!({}))["peer_listener"] =
+                peer.as_str().into();
+        }
         if let Some(source) = turn.group_source {
             meta.get_or_insert_with(|| serde_json::json!({}))["group_source"] = source.0.into();
         }

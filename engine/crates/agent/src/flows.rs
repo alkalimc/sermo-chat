@@ -1607,20 +1607,8 @@ impl Agent {
         let name = self.display(person.as_str())?;
         let mut turn = Turn::new(ch, Actor::Person(person.clone()), Shape::Interject);
         let mut lines = vec![self.corpus.wording.fill(key, &names, &[("name", &name)])];
-        match listener {
-            Actor::User => lines.push(prompt::relationship::listener(&self.ctx(&names))),
-            other => {
-                let who = match other.person() {
-                    Some(p) => self.display(p.as_str())?,
-                    None => self.corpus.host_name.clone(),
-                };
-                lines.push(
-                    self.corpus
-                        .wording
-                        .fill("harness.peer", &names, &[("listener", &who)]),
-                );
-            }
-        }
+        turn.peer_listener = listener.person().cloned();
+        lines.push(self.listener_line(&names, listener)?);
         lines.push(self.context_line(seg, None)?);
         self.append_user(
             seg,
@@ -1630,6 +1618,22 @@ impl Agent {
         self.run(&mut turn, 1).await?;
         self.replied(ch, person, listener == &Actor::User)?;
         Ok(std::mem::take(&mut turn.hand_off))
+    }
+
+    pub(crate) fn listener_line(
+        &self,
+        names: &prompt::text::Names,
+        listener: &Actor,
+    ) -> Result<String> {
+        let who = match listener {
+            Actor::User => return Ok(prompt::relationship::listener(&self.ctx(names))),
+            Actor::Person(p) => self.display(p.as_str())?,
+            Actor::Host => self.corpus.host_name.clone(),
+        };
+        Ok(self
+            .corpus
+            .wording
+            .fill("harness.peer", names, &[("listener", &who)]))
     }
 
     /// A person's line, asked for by the user in a direct chat, posted in a group he is

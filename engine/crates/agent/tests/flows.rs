@@ -2892,13 +2892,32 @@ async fn a_chain_never_repeats_a_speaker() {
     let e = env(WireApi::Chat);
     let g = three(&e);
     e.fake.push([
-        say("Ann: over to bo.\n\u{2192} bo"),
-        say("Bo: back to ann.\n\u{2192} ann, bo"),
-        say("Ann: never asked."),
+        say("Bo: over to ann.\n\u{2192} ann"),
+        say("Ann: back to bo.\n\u{2192} bo, ann"),
+        say("Bo: next round."),
     ]);
-    e.agent.send(g, "ann, hello", None).await.unwrap();
+    e.agent.send(g, "bo, hello", None).await.unwrap();
     assert_eq!(e.fake.bodies().len(), 2);
     assert_eq!(e.fake.left(), 1);
+    let reply = e
+        .agent
+        .with_world(|db| world::message::last(db, g).unwrap().unwrap());
+    e.agent.regenerate(g, reply.id).await.unwrap();
+    e.fake.push([say("Bo: next question.")]);
+    e.agent.send(g, "bo, another question", None).await.unwrap();
+    let requests = e.fake.json();
+    let cue = "Signed comment about them";
+    for i in [1, 2] {
+        let handoff = list(&requests[i]).last().unwrap().to_string();
+        assert!(
+            handoff.contains("Respond to bo.") && handoff.contains(cue),
+            "{handoff}"
+        );
+        assert!(!handoff.contains("Previously said to them"));
+    }
+    for i in [0, 3] {
+        assert!(!requests[i].to_string().contains(cue));
+    }
 }
 
 #[tokio::test]

@@ -37,6 +37,9 @@ pub fn speech_only(ctx: &Ctx<'_>) -> String {
 
 fn speech_parts(ctx: &Ctx<'_>, rules: &str) -> Vec<String> {
     let mut parts = vec![ctx.fill(rules, &[])];
+    if rules == "harness.rules" {
+        parts.push(ctx.fill("harness.present", &[]));
+    }
     parts.push(ctx.fill(
         if rules == "harness.rules.host" {
             "harness.output.host"
@@ -82,7 +85,9 @@ pub fn block_a(ctx: &Ctx<'_>, group: bool, proposing: bool) -> String {
 fn block_a_with(ctx: &Ctx<'_>, rules: &str, group: bool, proposing: bool) -> String {
     let mut parts = speech_parts(ctx, rules);
     parts.push(ctx.fill("harness.grounding", &[]));
-    parts.push(ctx.fill("harness.present", &[]));
+    if rules == "harness.rules.host" {
+        parts.push(ctx.fill("harness.present", &[]));
+    }
     parts.push(ctx.fill("harness.citation", &[]));
     // Only a person quotes; the host's own turns have no such line.
     if rules == "harness.rules" {

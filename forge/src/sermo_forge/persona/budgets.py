@@ -19,5 +19,5 @@ class Writing:
 def writing(tag: str) -> Writing:
     language = tag.lower().replace("_", "-").partition("-")[0]
     if language in {"zh", "ja"}:
-        return Writing(140, 220, 55, 120, 80)
-    return Writing(320, 480, 130, 280, 180)
+        return Writing(140, 280, 68, 120, 80)
+    return Writing(320, 620, 155, 280, 180)

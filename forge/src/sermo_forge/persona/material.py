@@ -130,20 +130,48 @@ class _Rules:
 
 
 def _speaker_lines(text: str, names: set[str],
-                   sep: str) -> Iterable[tuple[str, str, str]]:
+                   sep: str) -> Iterable[tuple[int, str, str, str]]:
     """(speaker, words, before) for each line of a dialogue unit spoken by one of `names`;
     `before` is the preceding line unless that one is theirs too."""
     before = ""
-    for raw in text.splitlines():
+    for position, raw in enumerate(text.splitlines(), 1):
         raw = raw.strip()
         if not raw:
             continue
         speaker, found, words = raw.partition(sep)
         if found and speaker in names and words.strip():
-            yield speaker, words.strip(), before
+            yield position, speaker, words.strip(), before
             before = ""
         else:
             before = raw
+
+
+def _speaker_labels(text: str, sep: str) -> Iterable[str]:
+    """Only explicit bylines in this unit, including non-roster interlocutors."""
+    for raw in text.splitlines():
+        label, found, words = raw.strip().partition(sep)
+        if found and label and words.strip():
+            yield label
+
+
+def _sentences(text: str, sentence: re.Pattern[str],
+               quotes: tuple[tuple[str, str], ...]) -> Iterable[str]:
+    """An interior sentence of a quotation may contain no quotation marks."""
+    pairs = dict(quotes)
+    marks = re.compile("|".join(re.escape(q) for pair in quotes for q in pair)) if pairs else None
+    closing: list[str] = []
+    for match in sentence.finditer(text):
+        part = match.group().strip()
+        if marks and (found := marks.findall(part)):
+            for mark in found:
+                if closing and mark == closing[-1]:
+                    closing.pop()
+                elif mark in pairs:
+                    closing.append(pairs[mark])
+                else:
+                    return  # Unbalanced source. Do not guess where the quotation ends.
+        elif not closing and part.isprintable():
+            yield part
 
 
 class Source:
@@ -187,19 +215,30 @@ class _Speech:
         self.story: list[Line] = []
         self.candidates: list[Example] = []
         self.scenes: list[str] = []
+        self.rejected: list[tuple[Example, str, frozenset[str]]] = []
         self.seen: set[tuple[str, str]] = set()
         self.examples = examples
         self.omitted: dict[str, list[str]] = {}
 
-    def add_example(self, uid: str, form: str, kind: str, scene: str, text: str) -> None:
-        if self.examples and not self.source.attribution_only:
-            quote = " ".join(text.split())
-            address = self.source.rules.address
-            if address and any(not m[1] or m[1] in self.source.roster for m in address.finditer(quote)):
-                return
-            if any(rx.fullmatch(quote) for rx in self.source.rules.example_drops):
-                return
-            self.candidates.append(Example(form, kind, quote, self.source.count(quote), uid))
+    def _blocked(self, text: str, speakers: frozenset[str]) -> bool:
+        rules = self.source.rules
+        if rules.address and any(not m[1] or m[1] in self.source.roster or m[1] in speakers
+                                 for m in rules.address.finditer(text)):
+            return True
+        return any(rx.fullmatch(text) for rx in rules.example_drops)
+
+    def add_example(self, uid: str, form: str, kind: str, scene: str, text: str, *,
+                    reply: bool = False, speakers: frozenset[str] = frozenset()) -> None:
+        if not self.examples or self.source.attribution_only:
+            return
+        quote = " ".join(text.split())
+        blocked = self._blocked(quote, speakers)
+        gen = self.source.gen
+        if gen.example_ends and (blocked or any(term in quote for term in gen.listener_terms)):
+            # Defer splitting and tokenizing until we know there are no whole lines.
+            self.rejected.append((Example(form, kind, text, 0, uid, reply), scene, speakers))
+        if not blocked:
+            self.candidates.append(Example(form, kind, quote, self.source.count(quote), uid, reply))
             self.scenes.append(scene)
 
     def dialogue(self, uid: str, scene: str, text: str, names: set[str], span: str | None,
@@ -207,14 +246,17 @@ class _Speech:
         if span and (excluded := self.source.gen.excluded_speakers.get(span)):
             overlap = names.intersection(excluded)
             if overlap:
-                present = {label for label, _, _ in _speaker_lines(text, overlap, self.source.sep)}
+                present = {label for _, label, _, _ in _speaker_lines(text, overlap, self.source.sep)}
                 if present:
                     self.omitted[uid] = sorted(present)
                 names = names.difference(overlap)
         rules = self.source.rules
         drops = rules.drops if self.examples else rules.host_drops
         group = next((label for rx, label in rules.groups if rx.search(header)), "")
-        for speaker, words, before in _speaker_lines(text, names, self.source.sep):
+        speakers: frozenset[str] = frozenset()
+        if rules.address and self.examples and not self.source.attribution_only:
+            speakers = frozenset(_speaker_labels(text, self.source.sep))
+        for position, speaker, words, before in _speaker_lines(text, names, self.source.sep):
             if any(rx.fullmatch(words) for rx in drops):
                 continue
             if before and any(rx.fullmatch(before) or rx.fullmatch(before.partition(self.source.sep)[2].strip())
@@ -227,9 +269,10 @@ class _Speech:
                 continue
             self.seen.add(key)
             tokens = self.source.count(before + words)
-            line = Line(form, scene, words, tokens, before, uid, group)
+            line = Line(form, scene, words, tokens, before, uid, group, position)
             self.story.append(line)
-            self.add_example(uid, form, "story", line.occasion, words)
+            self.add_example(uid, form, "story", line.occasion, words,
+                             reply=bool(before and self.source.sep in before), speakers=speakers)
 
     def references(self, subject: str) -> list[Example]:
         gen, params = self.source.gen, self.source.params
@@ -261,18 +304,15 @@ class _Speech:
         ends = re.escape(gen.example_ends)
         sentence = re.compile(rf"[^{ends}]+[{ends}]+")
         excerpts, scenes = [], []
-        for ex, scene in zip(self.candidates, self.scenes, strict=True):
-            if (not any(term in ex.text for term in gen.listener_terms)
-                    or any(rx.fullmatch(ex.text) for rx in drops)):
+        for ex, scene, speakers in self.rejected:
+            if any(rx.fullmatch(ex.text) for rx in drops):
                 continue
-            for match in sentence.finditer(ex.text):
-                text = match.group().strip()
-                if any(left in text or right in text for left, right in gen.quotes):
+            for text in _sentences(ex.text, sentence, gen.quotes):
+                if self._blocked(text, speakers):
                     continue
                 excerpts.append(replace(ex, text=text, tokens=self.source.count(text)))
                 scenes.append(scene)
-        return select_examples(excerpts, scenes, self.rank, params,
-                               [*drops, *self.source.rules.example_drops],
+        return select_examples(excerpts, scenes, self.rank, params, drops,
                                exclude=gen.listener_terms, prefer=self.source.rules.example_titles)
 
 
@@ -342,6 +382,9 @@ def _person(src: Source, person_id: str, *, enough: int | None = None) -> Materi
     for quote in src.signed.get(person_id, ()):
         start, end = quote.span
         mat.signed.setdefault(quote.unit, []).append(f"{start}:{end}")
+    if src.gen.study:
+        origins = Material(person_id, display, forms, items, speech.story)
+        mat.single_context_source = origins.speech_contexts == 1
     if src.attribution_only:
         mat.items, mat.story = items, speech.story
         return mat

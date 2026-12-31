@@ -1,5 +1,7 @@
 """Source records, reference examples and their single model-facing layout."""
 
+from __future__ import annotations
+
 import math
 import unicodedata
 from collections.abc import Callable, Iterator
@@ -52,6 +54,12 @@ class Line:
     before: str = ""
     unit: str = ""
     group: str = ""
+    # Raw line number inside this unit, before filtering or deduplication.
+    position: int = 0
+
+    def follows(self, previous: Line) -> bool:
+        return bool(self.unit and self.unit == previous.unit and previous.position
+                    and self.position == previous.position + 1 + bool(self.before))
 
     @property
     def occasion(self) -> str:
@@ -67,6 +75,7 @@ class Example:
     text: str
     tokens: int
     unit: str
+    reply: bool = False
 
 
 @dataclass
@@ -96,6 +105,8 @@ class Material:
     #: JSON pointers to past exchanges. Never sent to the synthesis model.
     relations: str = ""
     members: tuple[str, ...] = ()
+    # Before sampling, so cache auditing and restoration see the same boundary.
+    single_context_source: bool = False
 
     @property
     def empty(self) -> bool:
@@ -153,10 +164,14 @@ class Material:
             blocks.append(f"## {gen.label_for(kind)}\n{body}")
         if self.story:
             body, scene = [], None
+            previous = None
             for s in self.story:
                 if s.scene != scene:
                     scene = s.scene
                     body.append(f"### {s.group} / {scene}" if s.group else f"### {scene}")
+                elif previous and s.position and not s.follows(previous):
+                    body.append("")  # Separate excerpts with omitted intervening dialogue.
+                previous = s
                 if s.before:
                     body.append(f"  {s.before}")
                 body.append(f"[{s.form_page}] {s.text}")

@@ -216,6 +216,19 @@ impl<A: Deref<Target = Agent>> Pending<A> {
         };
         let mut turn = Turn::new(ch, m.author.clone(), shape);
         turn.replaying = true;
+        if shape == Shape::Interject
+            && let Some(peer) = m
+                .attachment
+                .as_ref()
+                .and_then(|v| v.get("peer_listener")?.as_str())
+        {
+            let peer = world::PersonId::from(peer);
+            if m.author.person() != Some(&peer)
+                && channel::get(&agent.db(), ch)?.has(&Actor::Person(peer.clone()))
+            {
+                turn.peer_listener = Some(peer);
+            }
+        }
         turn.acknowledged = m
             .attachment
             .as_ref()
@@ -396,14 +409,20 @@ impl Agent {
         let w = &self.corpus.wording;
         let Some(asked) = &taken.asked else {
             let key = match turn.shape {
+                Shape::Interject if turn.peer_listener.is_some() => "harness.chorus",
                 Shape::Interject => "harness.interject",
                 Shape::Host => "harness.chorus",
                 _ => "harness.opening",
             };
             let line = w.fill(key, &names, &[("name", &name)]);
+            let mut lines = vec![line];
+            if let Some(peer) = &turn.peer_listener {
+                lines.push(self.listener_line(&names, &Actor::Person(peer.clone()))?);
+            }
+            lines.push(self.context_line(seg, None)?);
             return self.append_user(
                 seg,
-                &assemble::entry(&[&line, &self.context_line(seg, None)?]),
+                &assemble::entry(&lines.iter().map(String::as_str).collect::<Vec<_>>()),
                 None,
             );
         };

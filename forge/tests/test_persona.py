@@ -322,6 +322,11 @@ def test_story_lines_carry_what_they_answer(paths, tmp_path):
     filtered = for_person(db, "Alice", borrowed, Persona(), estimate_tokens, ": ")
     assert not any("boats are late" in s.text for s in filtered.story)
     assert any("boats are late" in s.before for s in filtered.story)
+    solo = replace(filtered, members=())
+    one = replace(solo, single_context_source=True)
+    for old, new in [(solo, filtered), (filtered, solo), (one, solo), (solo, one)]:
+        diff = stale_mod.compare(stale_mod.source_of(old), new)
+        assert diff.changed == diff.sent > 0 and not diff.new
     cache = RawCache(tmp_path / "mixed")
     current = stale_mod.current_material(db, borrowed, ": ")
     cache.save("Alice", "v1", {}, {}, {}, stale_mod.source_of(for_person(
@@ -382,6 +387,27 @@ def test_story_budget_is_reserved_before_the_items(paths):
         budget(mat, [], candidates, Persona(material_tokens=500, story_tokens=cap), GEN, len, ": ")
         assert len(mat.render(GEN, ": ")) <= cap
         assert mat.story == (candidates[:1] if cap > 1 else [])
+
+    # Reserved exchanges must be contiguous in the original unit. A skipped
+    # response cannot turn two fragments into one apparent conversation.
+    from sermo_forge.persona.sampling import _sample
+
+    lines = [Line("A", "dock", str(i), 1, "B: Ready?", "u", position=i)
+             for i in (2, 6, 8, 11, 15, 19, 23, 29, 33, 35, 39, 45)]
+    assert set(lines[1:3]) <= set(_sample(lines, 8, ": "))
+    mat = Material("A", "A", ["A"], story=lines[:3])
+    assert "[A] 2\n\n  B" in mat.render(GEN, ": ")
+    assert "[A] 6\n  B" in mat.render(GEN, ": ")
+
+    from sermo_forge.persona.evidence import Item
+
+    managed = replace(GEN, identity_fields=("place",))
+    mat = Material("A", "A", ["A"])
+    # An uncuttable dossier must release its reservation to actual dialogue.
+    items = [Item("dossier", "A", "", "d" * 500, 500)]
+    budget(mat, items, lines, Persona(material_tokens=198, story_tokens=198), managed, len, ": ")
+    assert 160 <= mat.tokens == len(mat.render(managed, ": ")) <= 198
+    assert mat.dropped == {"dossier": 1, "story": len(lines) - len(mat.story)}
 
 
 def test_thin_people_send_everything_under_the_default_budget(paths):
@@ -605,6 +631,31 @@ def test_source_review_uses_the_same_evidence_and_only_publishes_the_final(toy, 
     assert error.outcomes[0].status == ERROR and error.outcomes[0].attempts == 2
     assert error.usage.input == 1200
     assert rows(paths) == before
+    # Selection mode admits only uniquely located own words. Extra draft
+    # fields, invented words and the preceding speaker never become evidence.
+    selection = recorded("responses_ok.json")
+    msg = next(i for i in selection["output"] if i["type"] == "message")
+    msg["content"][0]["text"] = json.dumps({
+        "anchors": ["Then we wait", "The boats", "invented", 1, "Then we wait", "Good"],
+        "system_prompt": "forged",
+    })
+    ep = FakeEndpoint(selection, recorded("responses_ok.json"))
+    study = generator_mod.SpeechStudy("Find excerpts.", "Single.", "Group.")
+    with pytest.raises(ValueError, match="requires selection and review"):
+        replace(GEN, study=study)
+    assert study.guidance(members=("A", "B"), contexts=1).split() == ["Group.", "Single."]
+    source = replace(gen, study=study)
+    picked = run(toy, paths, endpoints_file, ep, gen=source, only=["Alice"]).report
+    first, last = (body["input"] for body in ep.bodies)
+    assert first[0]["content"] == source.study.selection
+    evidence, notes = last[1]["content"].rsplit("\n\n", 1)
+    assert evidence == first[1]["content"] and "forged" not in notes
+    passages = json.loads(notes)["excerpts"]
+    assert [(r["before"], r["speech"]) for r in passages] == [
+        ("Bob: The boats are late again.", "Then we wait.")]
+    assert picked.outcomes[0].status == WRITTEN and picked.version != report.version
+    assert rows(paths)["Alice", "system"][0] == before["Alice", "system"][0]
+
 
 
 def test_run_writes_passing_people_and_reports_the_rest(toy, paths, endpoints_file):
@@ -832,7 +883,7 @@ def test_request_billing_selects_the_larger_budgets():
     assert Persona().billed(False) == Persona()
     for billed in (False, True):
         roomy = Persona.load(None, context_window=90000, per_request=billed)
-        assert roomy.material_tokens == roomy.story_tokens == 72000
+        assert roomy.material_tokens == roomy.story_tokens == 74000
         assert Persona.load(None, context_window=32000, per_request=billed) == Persona().billed(billed)
     token = Endpoints.from_toml(ENDPOINTS.format(wire="chat"))
     assert not token.per_request(token.roles.persona)
@@ -1180,6 +1231,16 @@ def test_material_picks_examples_from_the_folio_and_counts_their_units_as_sent(p
     assert [(e.unit, e.text) for e in mat.examples] == [("voice:0004", "The lamp is lit.")]
     blocked = replace(sparse, example_drops=(r"The lamp.*",))
     assert not for_person(db, "Alice", blocked, Persona(), estimate_tokens, ": ").examples
+    sparse = replace(sparse, example_address=r"(?:^| )([A-Z][a-z]+),", quotes=(("«", "»"),))
+    db.execute("UPDATE chunks SET text=? WHERE id='voice:0004'",
+               ("Alice, «Stop. Borrowed sentence. Wait.» End. The lamp is still lit.",))
+    mat = for_person(db, "Alice", sparse, Persona(example_min_tokens=1), estimate_tokens, ": ")
+    assert [ex.text for ex in mat.examples] == ["The lamp is still lit."]
+    db.execute("UPDATE chunks SET template='dialogue',text=? WHERE id='voice:0004'",
+               ("Guide: Come.\nAlice: Guide, take care.\nAlice: I saw Guide earlier.",))
+    mat = for_person(db, "Alice", sparse, Persona(example_min_tokens=1), estimate_tokens, ": ")
+    assert [ex.text for ex in mat.examples] == ["I saw Guide earlier."]
+
 
 
 def test_lines_are_stored_with_the_rows_and_restored_from_the_cache(toy, paths, endpoints_file):

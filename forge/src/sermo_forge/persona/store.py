@@ -26,6 +26,8 @@ from typing import Any
 
 from .generator import HOST_FIELDS
 
+SourceRecord = dict[str, list[str] | dict[str, list[str]] | bool]
+
 #: Output field -> prompts slot.
 SLOTS = {
     "system_prompt": "system",
@@ -192,7 +194,7 @@ class RawCache:
 
     def save(self, subject: str, version: str, output: dict[str, Any],
              raw: dict[str, Any], usage: dict[str, int],
-             source: dict[str, list[str] | dict[str, list[str]]] | None = None,
+             source: SourceRecord | None = None,
              lines: list[str] | None = None) -> Path:
         self.root.mkdir(parents=True, exist_ok=True)
         path = self.path(subject)

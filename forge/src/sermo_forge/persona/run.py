@@ -44,7 +44,7 @@ from typing import Any
 from . import gates, stale, store
 from .client import CallError, Client, Reply, Usage
 from .generator import Generator, fill
-from .grounding import assemble, references
+from .grounding import assemble, references, review_passages
 from .material import HOST, Counter, Material, Source, speech_units
 from .params import Persona
 
@@ -342,8 +342,10 @@ def prepare(ctx: Context, subject: str, lex: gates.Lexicons,
 def call(ctx: Context, p: Pending) -> Reply | CallError:
     """One worker owns both passes. Neither touches the database or writes a draft."""
     client = ctx.client()
+    instructions, schema = ctx.gen.draft(p.host, p.system, p.schema)
+    p.out.prompt = instructions, p.user
     try:
-        draft = client.call(p.system, p.user, p.schema)
+        draft = client.call(instructions, p.user, schema)
     except CallError as exc:
         return exc
     review = ctx.gen.reviewer(p.host)
@@ -351,13 +353,23 @@ def call(ctx: Context, p: Pending) -> Reply | CallError:
         return draft
     # Only the model-facing fields can enter review. Never forward raw API data,
     # reasoning, runtime fields or an unbounded response into the second request.
-    candidate = {k: draft.output.get(k) for k in p.schema["properties"]}
-    text = json.dumps(candidate, ensure_ascii=False, separators=(",", ":"))
     spent = draft.usage + draft.wasted
-    if len(text) > 8 * ctx.params.prompt_tokens + 512:
+    study = None if p.host else ctx.gen.study
+    if study:
+        # Compose independently. A model's hypothesis is not a source.
+        mat = p.out.material
+        sources = review_passages(mat, draft.output.get("anchors")) if mat else []
+        members = mat.members if mat else ()
+        contexts = mat.speech_contexts if mat else 0
+        review += study.guidance(members=members, contexts=contexts)
+        candidate = {"members": members, "contexts": contexts, "excerpts": sources}
+    else:
+        candidate = {k: draft.output.get(k) for k in p.schema["properties"]}
+    text = json.dumps(candidate, ensure_ascii=False, separators=(",", ":"))
+    if not study and len(text) > 8 * ctx.params.prompt_tokens + 512:
         return CallError("draft too long to review", usage=spent, attempts=draft.attempts)
     system, user = p.system + "\n\n" + review, p.user + "\n\n" + text
-    if caps := ctx.gen.character_limits(p.host):
+    if not study and (caps := ctx.gen.character_limits(p.host)):
         lengths = {k: [len(v) for v in gates.texts(candidate, k)] for k in caps}
         hint = "初稿各项实际字符数" if ctx.gen.language.startswith("zh") else "Draft character counts"
         system += f"\n{hint} {json.dumps(lengths)}"

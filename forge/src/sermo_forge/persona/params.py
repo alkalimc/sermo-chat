@@ -106,7 +106,8 @@ class Persona:
             return params
         # The model window includes instructions, reasoning and the answer. Keep
         # old cost defaults on small endpoints and honour explicit material caps.
-        reserve = max(4096, context_window // 5, 3 * params.prompt_tokens)
+        reserve = max(4096, context_window // (6 if context_window >= 65536 else 5),
+                      3 * params.prompt_tokens)
         capacity = context_window - reserve
         if capacity <= 0:
             raise ValueError("Context window leaves no room for persona evidence")
@@ -114,7 +115,7 @@ class Persona:
         material, story = params.material_tokens, params.story_tokens
         if context_window >= 65536:
             if prefix + "material_tokens" not in values:
-                material = min(capacity, 72000)
+                material = min(capacity, 74000)
             if prefix + "story_tokens" not in values:
                 story = material
         material = min(material, capacity)

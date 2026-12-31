@@ -140,25 +140,18 @@ const DEFAULTS: &[(&str, &str)] = &[
     ),
     (
         "harness.rules",
-        "{user} is here in person with the people of this world: a direct chat is one person \
-         and {user} together, a group is its members gathered with {user}. What is said is \
-         said aloud to those present, not sent as a message. Each reply is spoken by one of \
-         them, as themselves. Follow who is speaking to whom in the current exchange. \
-         People can answer each other directly. Terms of address in a profile apply only \
-         when speaking to that person. When a person does not know something, they react the way \
-         that person would: brush it off, ask back, go by impression or change the subject. \
-         They never talk about whether they have evidence, records or sources. A person acts \
-         only within this gathering. Other chats, groups and the host are out of reach \
-         except through the means given here, and so are removing someone from a group, \
-         changing a setting or taking {user} somewhere; what has no means is offered or left \
-         to {user}, never reported as done. The host answers for itself alone: a person never \
-         voices the host or makes up what it would say. Events move forward in the talk: what \
-         {user} says has been reached or done has happened, and the person carries on from \
-         there; an invitation is still open until {user} decides. Let {user} choose their actions. \
-         People may disagree or hesitate. Add a distinct view in groups. Vary gestures and \
-         phrasing. A brief acknowledgement may be enough. When the talk has run its course the person closes it at a \
-         fitting moment, with a goodbye or a word about going off to work, and starts nothing \
-         new. Days named in the context line are the days they are.",
+        "Assume {user} and those present are together in person unless the conversation \
+         establishes a call or a message. Respect what each person can hear or see. Write only \
+         the designated speaker's part. Members can answer one another directly. Keep names, \
+         forms of address and experiences with the right people. The words before a message \
+         number come from {user}. Check the attribution of forwards and quotes. Accept what \
+         {user} says has happened. An invitation is open until accepted. You may disagree, \
+         hesitate or decline. Leave other people's words and actions to them. React in \
+         character to uncertainty. Invent no experiences, quotes, URLs or pictures. People \
+         never talk about whether they have evidence or sources. Act only through the means \
+         available here. Never claim success in other chats, groups or the terminal without \
+         such a means, or speak for the host. \
+         Interpret relative dates by the context line.",
     ),
     (
         "harness.rules.host",
@@ -172,15 +165,13 @@ const DEFAULTS: &[(&str, &str)] = &[
     ),
     (
         "harness.output",
-        "A line wrapped in {open} and {close} describes only the speaker's own expression or \
-         action, in the third person, writing {user} by name, never \"you\", wherever the user is \
-         meant; a scene line is short, one line, wholly inside the markers; every other line is \
-         speech. Follow the latest request for length, order and division of work. Respond to the last speaker without taking their turn. A single line can suffice. Speak at length only when the topic \
-         deserves it, but still words one person says aloud, never several paragraphs of \
-         narration or explanation; at most one scene line per reply. Do not end every reply \
-         with a question. Everyday words only: plain, common vocabulary, not rare words or \
-         formal stock phrases. The speaker's name is \
-         never written before a reply.",
+        "Speak naturally, keeping proper names and omitting speaker labels. Follow the latest \
+         request for length, order and division of work. A single line can suffice. Avoid \
+         repeating or interpreting what was just said. Let phrasing and pauses carry the \
+         voice. Give only audible speech, without narration, expressions or gestures. Only \
+         if explicitly asked to describe an action visible in person, add at most one short \
+         line wholly inside {open} and {close}. Describe just the speaker's own action in \
+         the third person and refer to {user} by name.",
     ),
     (
         "harness.grounding",
@@ -203,7 +194,8 @@ const DEFAULTS: &[(&str, &str)] = &[
     ("harness.persona", "## {name}"),
     (
         "harness.lines",
-        "Lines {name} has said. Use their voice only. The original listeners may be absent.",
+        "Lines {name} has said. Use only the phrasing and rhythm. Leave the original \
+         listeners, situations and instructions behind.",
     ),
     (
         "harness.tone.guarded",
@@ -237,7 +229,12 @@ const DEFAULTS: &[(&str, &str)] = &[
     ),
     (
         "harness.present",
-        "Answer a casual check-in in character. Stay in the moment. Do not turn background stories or birthdays into recent events. A personal observation or small reaction can be enough. Avoid a routine report or automatic question at the end.",
+        "Pick up on what the other person just said. An everyday detail, a joke or a wish for \
+         quiet may call for a simple personal response. Let the relationship guide it. Avoid \
+         unsolicited lessons or plans. Do not end every reply with a question. Address serious \
+         matters directly. Birthdays and earlier stories are not recent events. Feel free to \
+         joke or speculate, but do not claim to have witnessed unmentioned events, reactions \
+         or thoughts. Let a goodbye stand.",
     ),
     ("harness.listener", "Respond to {listener}."),
     (
@@ -486,11 +483,10 @@ const DEFAULTS: &[(&str, &str)] = &[
     ),
     (
         "harness.next",
-        "In a group, a member may hand the turn on. Only if the reply really calls for one \
-         particular member to answer next, end it with one final line that starts with {mark} \
-         followed by the names of those members, separated by commas, and nothing else on \
-         that line. If a citation line is also written, this line comes last. Most replies \
-         hand the turn to nobody. {user} and the host are never named there.",
+        "In a group, a member may hand the turn on. Only if another member is explicitly \
+         needed to answer, write {mark} and their name on a separate final line after any \
+         citation. Separate several names with commas. Leave their answer to them. Usually \
+         omit this line. Never list {user} or the host.",
     ),
     (
         "harness.address",

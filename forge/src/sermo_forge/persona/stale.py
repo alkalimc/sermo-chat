@@ -27,17 +27,19 @@ from pathlib import Path
 from .generator import Generator
 from .material import HOST, Material, Source
 from .params import Persona
-from .store import RawCache
+from .store import RawCache, SourceRecord
 
 #: Budgets large enough to keep everything, so a material pass reports every unit.
 _ALL = Persona(material_tokens=10**9, story_tokens=10**9)
 
 
-def source_of(mat: Material) -> dict[str, list[str] | dict[str, list[str]]]:
+def source_of(mat: Material) -> SourceRecord:
     sent = mat.prompt_units
     omitted = {uid: labels for uid, labels in mat.omitted.items() if uid in sent}
     signed = {uid: spans for uid, spans in mat.signed.items() if uid in sent}
     return {"sent": sorted(sent), "attributed": sorted(mat.attributed),
+            **({"members": list(mat.members)} if mat.members else {}),
+            **({"single_context": True} if mat.single_context_source else {}),
             **({"omitted": omitted} if omitted else {}), **({"signed": signed} if signed else {})}
 
 
@@ -90,7 +92,12 @@ def compare(source: object, material: Material) -> Row | None:
         return None
     # The chunk id is unchanged when another voice in the same turn is
     # reattributed. Compare only affected units that the model actually saw.
+    # A change of speaker grouping changes the interpretation of every
+    # previously supplied passage, even when no unit id has changed.
     changed = sent - current
+    if (source.get("members", []) != list(material.members)
+            or source.get("single_context", False) != material.single_context_source):
+        changed.update(sent)
     if omitted or material.omitted:
         changed.update(uid for uid in sent if omitted.get(uid) != material.omitted.get(uid))
     if signed or material.signed:

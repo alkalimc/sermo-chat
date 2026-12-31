@@ -27,7 +27,7 @@ from .params import Persona
 
 #: Bump when the framework changes how prompts are assembled, which material is selected,
 #: or how outputs are read: none of that is in the pack text the digest also covers.
-CODE_VERSION = "5"
+CODE_VERSION = "6"
 
 #: Stored roster fields, including the optionally code-derived identity.
 PERSON_FIELDS = ("system_prompt", "tone_rules", "capability_line")
@@ -131,6 +131,19 @@ class Addressing:
 
 
 @dataclass(frozen=True)
+class SpeechStudy:
+    """Optional first-pass evidence selection. Source metadata chooses the guidance."""
+
+    selection: str
+    single_context: str = ""
+    ensemble: str = ""
+
+    def guidance(self, *, members: tuple[str, ...], contexts: int) -> str:
+        hints = (self.ensemble if members else "", self.single_context if contexts <= 1 else "")
+        return "".join("\n" + hint for hint in hints if hint)
+
+
+@dataclass(frozen=True)
 class Generator:
     #: Human label prefixed to the derived version.
     label: str
@@ -209,6 +222,12 @@ class Generator:
     #: Additional source filters specific to the assistant's register.
     host_line_drops: tuple[str, ...] = ()
     addressing: Addressing | None = None
+    # Optional source selection instead of a speculative first draft.
+    study: SpeechStudy | None = None
+
+    def __post_init__(self) -> None:
+        if self.study and not (self.study.selection.strip() and self.review.strip()):
+            raise ValueError("SpeechStudy requires selection and review instructions")
 
     def reviewer(self, host: bool) -> str:
         return self.host_review if host else self.review
@@ -246,6 +265,16 @@ class Generator:
         return {"type": "object", "properties": props, "required": generated,
                 "additionalProperties": False}
 
+    def draft(self, host: bool, system: str, schema: dict) -> tuple[str, dict]:
+        """Extend only the first pass. The public voice contract stays unchanged."""
+        if host or not self.review or not self.study:
+            return system, schema
+        fields = {"anchors": {"type": "array", "items": {"type": "string"}}}
+        return self.study.selection, {
+            "type": "object", "properties": fields, "required": list(fields),
+            "additionalProperties": False,
+        }
+
     def user_line(self, placeholder: str) -> str:
         return fill(self.user_rule, {"user_placeholder": placeholder}) if placeholder else ""
 
@@ -280,7 +309,8 @@ class Generator:
         if not managed and self.host_line_drops:
             spec += (self.host_line_drops,)
         if not (assistant and managed):
-            spec += (self.dialogue_voice, asdict(self.evidence) if self.evidence else None)
+            spec += (self.dialogue_voice, asdict(self.evidence) if self.evidence else None,
+                     asdict(self.study) if self.study else None)
         data = json.dumps(spec, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
         return f"{self.label}-{hashlib.sha256(data.encode()).hexdigest()[:12]}"
 

@@ -582,7 +582,7 @@ pub fn corpus_with_metadata(
             r#"
         CREATE TABLE prompt_extras(subject TEXT, slot TEXT, body TEXT, PRIMARY KEY(subject,slot));
         INSERT INTO prompt_extras VALUES
-          ('ann','relations.v1','{"v":1,"user":[["address","u2",0,12],["address","u3",0,11]]}'),
+          ('ann','relations.v1','{"v":1,"user":[["address","u2",0,12],["address","u3",0,11]],"peers":{"bo":[["about","u4",0,14]]}}'),
           ('bo','relations.v1','{"v":2,"user":[["address","u4",0,14]]}');
     "#,
         )
