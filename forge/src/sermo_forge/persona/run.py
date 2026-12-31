@@ -2,11 +2,10 @@
 
 Resume rule, per subject, in order:
 
-1. Rows in the folio carry the current generator version and still pass the gates:
-   skip. (Gates are re-checked because the lexicons may have been tightened.)
-2. The raw cache holds a reply for the current version: recheck it before
-   writing, with no call. `forge build` recreates the folio, so this restores a whole run
-   for free.
+1. A verified same-version cache is the recovery record, including a replacement
+   interrupted before the database commit. Reassemble and recheck it locally.
+2. Without that record, recheck the current folio rows. A matching projection
+   can be resumed without a write.
 3. Otherwise generate a draft and, when configured, review it against the same evidence.
    A person with no material is not called at all: a generator
    given nothing will invent someone.
@@ -150,7 +149,9 @@ def resolve_subject(db: sqlite3.Connection, name: str) -> str | None:
 def ineligible(db: sqlite3.Connection, p: Persona, gen: Generator | None = None,
                sep: str = "") -> dict[str, str]:
     """Roster persons below `persona.min_own_units`, each with the reason."""
-    units = speech_units(db, gen, sep)
+    if not p.min_own_units:
+        return {}
+    units = speech_units(db, gen, sep, enough=p.min_own_units)
     return {person: (f"{units.get(person, 0)} voice or dialogue unit(s) of their own, fewer "
                      f"than persona.min_own_units {p.min_own_units}")
             for person in roster(db) if units.get(person, 0) < p.min_own_units}
@@ -231,6 +232,10 @@ def prompts_for(ctx: Context, mat: Material, host: bool, *,
     }
     system = ctx.gen.host_system if host else ctx.gen.system
     user = (ctx.gen.host_user or ctx.gen.user) if host else ctx.gen.user
+    if caps := ctx.gen.character_limits(host):
+        hint = ("每段或每条的字符上限（含空格，勿凑满）" if ctx.gen.language.startswith("zh")
+                else "Character limits including spaces, per string or array item")
+        system += f"\n{hint} {json.dumps(caps)}"
     return fill(system, values), fill(user, values)
 
 
@@ -307,6 +312,10 @@ def prepare(ctx: Context, subject: str, lex: gates.Lexicons,
                 diff = stale.compare(source, mat)
                 if diff is None or diff.changed:
                     return Outcome(subject, ERROR, reasons=["changed evidence, check --stale before restoring"])
+                if isinstance(cached := entry.get("output"), dict):
+                    lines = [] if local or (host and ctx.gen.assistant_brief) else ctx.cache.lines(subject, version)
+                    out = Outcome(subject, RESTORED, output=cached, raw_path=ctx.cache.path(subject), lines=lines)
+                    return _settle(ctx, out, judge, fields, material=mat)
         if stored is not None and stored[0] == version:
             lines = store.read_lines(ctx.db, subject)
             out = Outcome(subject, RESUMED, output=stored[1], lines=lines)
@@ -348,6 +357,10 @@ def call(ctx: Context, p: Pending) -> Reply | CallError:
     if len(text) > 8 * ctx.params.prompt_tokens + 512:
         return CallError("draft too long to review", usage=spent, attempts=draft.attempts)
     system, user = p.system + "\n\n" + review, p.user + "\n\n" + text
+    if caps := ctx.gen.character_limits(p.host):
+        lengths = {k: [len(v) for v in gates.texts(candidate, k)] for k in caps}
+        hint = "初稿各项实际字符数" if ctx.gen.language.startswith("zh") else "Draft character counts"
+        system += f"\n{hint} {json.dumps(lengths)}"
     p.out.prompt = system, user
     try:
         final = client.call(system, user, p.schema)
@@ -389,9 +402,11 @@ def _settle(ctx: Context, out: Outcome, judge: Callable[[dict], gates.Verdict],
         out.raw_path = ctx.cache.save(out.subject, version, reply.output, reply.raw,
                                       out.usage.as_dict(), stale.source_of(out.material), lines)
     relations = material.relations
-    if out.status == RESUMED and not ctx.adopt:
-        if (original == out.output and lines == out.lines
+    if out.status in (RESUMED, RESTORED) and not ctx.adopt:
+        if (store.read(ctx.db, out.subject, fields) == (version, out.output)
+                and store.read_lines(ctx.db, out.subject) == out.lines
                 and store.read_relations(ctx.db, out.subject) == relations):
+            out.status = RESUMED
             return out
         out.status = RESTORED
     # Like a new reply, commit the recoverable cache first. If SQLite is

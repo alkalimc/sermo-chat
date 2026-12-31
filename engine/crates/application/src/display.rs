@@ -10,8 +10,6 @@
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Namer(prompt::text::Names);
 
-/// The wording key used when the user has not given a name.
-pub const USER_YOU: &str = "user.you";
 impl Namer {
     pub fn new(placeholder: &str, user_name: Option<&str>, you: Option<&str>) -> Self {
         Self(prompt::text::Names::resolve(placeholder, user_name, you))

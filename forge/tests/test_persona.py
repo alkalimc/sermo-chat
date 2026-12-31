@@ -567,7 +567,9 @@ def test_designed_assistant_uses_the_same_run_and_keeps_last_good_layers(toy, pa
     assert set(cache.load("Alice", report.version)) == {"system_prompt", "tone_rules"}
     with open_db(paths) as db:
         db.execute("UPDATE prompts SET body='Wrong' WHERE subject='Alice' AND slot IN ('capability','lines')")
-        db.execute("UPDATE prompts SET body='' WHERE subject='Alice' AND slot='system'")
+        # A crash after replacing the same-version cache can leave *valid*
+        # older text in the database. Restoring must still prefer the cache.
+        db.execute("UPDATE prompts SET body='Earlier voice.' WHERE subject='Alice' AND slot='system'")
     local = run(pack, paths, endpoints_file, FakeEndpoint(), only=["Alice"], gen=gen,
                 lookup=key_lookup(None)).report
     assert local.outcomes[0].status == RESTORED and rows(paths) == before

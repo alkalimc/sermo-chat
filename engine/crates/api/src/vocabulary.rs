@@ -20,7 +20,7 @@ fn entry<'a>(words: &'a Words, key: &str) -> Option<&'a String> {
             && (!field.starts_with(PLAYER_LABEL)
                 || (value.chars().take(65).count() <= 64 && !value.chars().any(char::is_control)))
             && (!(field == PLAYER_SUMMARY || field.starts_with(PLAYER_PREFIX))
-                || (value.chars().take(201).count() <= 200 && !value.chars().any(char::is_control)))
+                || (value.chars().take(321).count() <= 320 && !value.chars().any(char::is_control)))
     })
 }
 
@@ -37,6 +37,7 @@ pub fn chinese(words: &Words) -> bool {
 pub const PLAYER_SUMMARY: &str = "user.summary";
 const PLAYER_PREFIX: &str = "user.summary.";
 const PLAYER_LABEL: &str = "user.label.";
+const PLAYER_DEFAULT: &str = "user.default";
 
 /// A variant is a source declaration, never a key invented by a translation.
 fn profile(key: &str) -> bool {
@@ -51,8 +52,27 @@ pub fn valid_player_id(id: &str) -> bool {
             .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_'))
 }
 
+pub fn player_identity<'a>(words: &'a Words, id: Option<&'a str>) -> Option<&'a str> {
+    let declared =
+        |id: &&str| valid_player_id(id) && entry(words, &format!("{PLAYER_PREFIX}{id}")).is_some();
+    id.filter(declared).or_else(|| {
+        entry(words, PLAYER_DEFAULT)
+            .map(String::as_str)
+            .filter(declared)
+    })
+}
+
+/// Display names and occupational titles are independent. Older packs can
+/// still offer a generic profile with no named default.
+pub fn player_label<'a>(words: &'a Words, id: Option<&str>) -> Option<&'a str> {
+    player_identity(words, id)
+        .and_then(|id| entry(words, &format!("{PLAYER_LABEL}{id}")))
+        .or_else(|| entry(words, "user.you"))
+        .map(String::as_str)
+}
+
 pub fn player_summary<'a>(words: &'a Words, id: Option<&str>) -> Option<&'a str> {
-    id.filter(|id| valid_player_id(id))
+    player_identity(words, id)
         .and_then(|id| entry(words, &format!("{PLAYER_PREFIX}{id}")))
         .or_else(|| entry(words, PLAYER_SUMMARY))
         .map(String::as_str)
@@ -62,7 +82,12 @@ pub fn content(words: &Words) -> Words {
     FIELDS
         .values()
         .flatten()
-        .chain(words.keys().filter(|key| profile(key)))
+        .chain(words.keys().filter(|key| {
+            profile(key)
+                || key.strip_prefix(PLAYER_LABEL).is_some_and(|id| {
+                    valid_player_id(id) && entry(words, &format!("{PLAYER_PREFIX}{id}")).is_some()
+                })
+        }))
         .filter_map(|key| entry(words, key).map(|value| (key.clone(), value.clone())))
         .collect()
 }
@@ -115,6 +140,9 @@ pub fn interface(words: &Words, choice: InterfaceLanguage) -> Words {
     // Aliases describe how an existing group is addressed, not a UI label.
     if let Some(alias) = entry(words, "host.alias") {
         result.insert("host.alias".into(), alias.clone());
+    }
+    if let Some(id) = player_identity(words, None) {
+        result.insert(PLAYER_DEFAULT.into(), id.to_owned());
     }
     result
 }

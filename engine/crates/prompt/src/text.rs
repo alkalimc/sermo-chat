@@ -1040,9 +1040,20 @@ pub struct Names {
 }
 
 impl Names {
-    /// `name` is the user's setting; without one the corpus's `user.you` stands in.
+    /// A nickname wins over the portrait identity and the corpus role.
     pub fn new(placeholder: &str, name: Option<&str>, wording: &Wording) -> Self {
-        Self::resolve(placeholder, name, Some(wording.get("user.you")))
+        Self::for_player(placeholder, name, wording, None)
+    }
+
+    pub fn for_player(
+        placeholder: &str,
+        name: Option<&str>,
+        wording: &Wording,
+        id: Option<String>,
+    ) -> Self {
+        let label = api::vocabulary::player_label(&wording.entries, id.as_deref())
+            .unwrap_or_else(|| wording.get("user.you"));
+        Self::resolve(placeholder, name, Some(label)).with_player(id)
     }
 
     /// The same placeholder resolution for interface text without loading
@@ -1072,7 +1083,8 @@ impl Names {
     }
 
     pub fn player(&self) -> Option<&str> {
-        self.player.as_deref().filter(|_| self.about.is_none())
+        // A custom biography overrides the text, never the saved identity.
+        self.player.as_deref()
     }
 
     /// A segment's names: what its bytes already say the user is called.

@@ -59,7 +59,10 @@ def validate_wording(words, *, complete=True):
                 field = "user.you"
             else:
                 field = "user.summary"
-        if field == "user.summary" and (len(value) > 200 or sum(c.isalnum() for c in value) < 4
+        if field == "user.default" and (not _PROFILE.fullmatch(f"user.summary.{value}")
+                                        or complete and f"user.summary.{value}" not in words):
+            raise ValueError("Default player identity must name a declared profile")
+        if field == "user.summary" and (len(value) > 320 or sum(c.isalnum() for c in value) < 4
                                         or any(ord(c) < 32 or 127 <= ord(c) <= 159 for c in value)):
             raise ValueError(f"Invalid player biography: {key}")
         if field not in _FIELDS:

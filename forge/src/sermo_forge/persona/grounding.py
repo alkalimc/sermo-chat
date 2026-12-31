@@ -9,7 +9,8 @@ from .material import HOST
 
 
 def references(material: Material) -> list[str]:
-    return [example.text for example in material.examples]
+    return [f"[{ex.form_page}] {ex.text}" if ex.form_page in material.members else ex.text
+            for ex in material.examples]
 
 
 def identity_line(db: sqlite3.Connection, gen: Generator, subject: str, limit: int) -> str:

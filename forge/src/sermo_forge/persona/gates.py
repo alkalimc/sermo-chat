@@ -73,7 +73,9 @@ class Lexicons:
         self.quoted = [re.compile(f"{re.escape(o)}([^{re.escape(c)}\n]*){re.escape(c)}")
                        for o, c in gen.quotes]
         self.placeholder = placeholder
-        self.listener = [(p, re.compile(p, re.IGNORECASE)) for p in gen.listener_patterns]
+        titles = "|".join(re.escape(t) for t in gen.listener_terms if t)
+        self.listener = [(p, re.compile(p.replace("{listener}", f"(?:{titles})"), re.IGNORECASE))
+                         for p in gen.listener_patterns if titles or "{listener}" not in p]
         self.user_names = [(p, re.compile(p)) for p in gen.user_name_patterns]
         # The placeholder's word outside a whole placeholder, in any case, means the model
         # rewrote the token, which assembly then cannot substitute. A corpus's placeholder
@@ -106,7 +108,7 @@ class Lexicons:
         return self._hits(text, self.prescriptive)
 
 
-def _texts(output: dict, slot: str) -> list[str]:
+def texts(output: dict, slot: str) -> list[str]:
     value = output.get(slot)
     if isinstance(value, list):
         return [v for v in value if isinstance(v, str)]
@@ -121,7 +123,7 @@ def _check_quotes(output: dict, gen: Generator, lex: Lexicons, material: Materia
         return
     fragments = []
     for slot in ("system_prompt", "tone_rules", "in_world", "meta"):
-        for text in _texts(output, slot):
+        for text in texts(output, slot):
             spans = [q for rx in lex.quoted for q in rx.findall(text)]
             fragments.extend((slot, q, len(spans) > 1) for q in spans)
     if (len(fragments) > budget.fragments
@@ -130,11 +132,19 @@ def _check_quotes(output: dict, gen: Generator, lex: Lexicons, material: Materia
         return
     # Two variants together must recur independently. A pair of once-only replies
     # in the same sentence is easily mistaken for a script.
+    def own_words(line: str, fragment: str) -> bool:
+        # Do not borrow speech that the speaker is quoting from somebody else.
+        if fragment not in line:
+            return False
+        for rx in lex.quoted:
+            line = rx.sub(" ", line)
+        return fragment in line
+
     for slot, q, grouped in fragments:
-        examples = (line for line in material.speech() if q in line
+        examples = (line for line in material.speech() if own_words(line, q)
                     and not any(re.fullmatch(rx, line) for rx in gen.example_drops)) if material else iter(())
         first = next(examples, None)
-        if (not q.strip() or any(t in q for t in gen.listener_terms)
+        if ((budget.slots and slot not in budget.slots) or not q.strip() or any(t in q for t in gen.listener_terms)
                 or not first or (grouped and not any(line != first for line in examples))):
             verdict.findings.append(Finding(STRUCTURE, slot, "not a reusable attributed quotation"))
 
@@ -156,6 +166,11 @@ def check(output: dict, *, host: bool, gen: Generator, lex: Lexicons, p: Persona
     extra = sorted(set(output) - set(gen.fields(host)))
     if extra:
         add(Finding(STRUCTURE, "*", f"unexpected field(s): {', '.join(extra)}"))
+
+    for name, limit in gen.character_limits(host).items():
+        for text in texts(output, name):
+            if len(text) > limit:
+                add(Finding(STRUCTURE, name, f"{len(text)} characters > {limit}"))
 
     budgeted = ("system_prompt", "in_world", "meta") if host else ("system_prompt",)
     for name in budgeted:
@@ -190,7 +205,7 @@ def check(output: dict, *, host: bool, gen: Generator, lex: Lexicons, p: Persona
     # Managed descriptions are reused across private and group sessions.
     _check_quotes(output, gen, lex, material, v)
     for name in gen.fields(host):
-        for text in _texts(output, name):
+        for text in texts(output, name):
             if name != "capability_line" and (gen.assistant_brief or lex.listener):
                 if any(t and t in text for t in ("{host}", "{user}", lex.placeholder)):
                     add(Finding(STRUCTURE, name, "conversation placeholders belong to the session"))
@@ -200,17 +215,20 @@ def check(output: dict, *, host: bool, gen: Generator, lex: Lexicons, p: Persona
                 add(Finding(STRUCTURE, name, f"names the user other than by the placeholder: "
                                              f"{hit}"))
 
-    # ② every slot that reaches a session other than the host's own meta layer.
+    # The managed assistant's private layer is voice too. Only legacy packs
+    # used it for software instructions.
     for name in gen.fields(host):
-        if name == "meta":
+        if name == "meta" and not gen.assistant_brief:
             continue
-        for text in _texts(output, name):
+        for text in texts(output, name):
             for hit in lex.meta_hits(text):
                 add(Finding(META, name, f"meta-layer term {hit!r}"))
 
     # ⑥ the prompt proper: what the speaking model is told it is.
-    for name in ("system_prompt", "tone_rules") + (("in_world",) if host else ()):
-        for text in _texts(output, name):
+    for name in gen.fields(host):
+        if name == "capability_line" or (name == "meta" and not gen.assistant_brief):
+            continue
+        for text in texts(output, name):
             for hit in lex.prescriptive_hits(text):
                 add(Finding(PRESCRIPTIVE, name, f"prescriptive phrasing {hit!r}"))
     return v

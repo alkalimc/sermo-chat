@@ -40,10 +40,14 @@ def _shapes(db: sqlite3.Connection) -> dict[str, str]:
 
 
 def speech_units(db: sqlite3.Connection, gen: Generator | None = None,
-                 sep: str = "") -> dict[str, int]:
-    """Per person, the voice and dialogue units attributed to them. A dialogue unit is
-    attributed to every speaker in it, so each one counted holds at least a line of theirs.
-    Templates are matched by their declared shape, as everywhere in this module."""
+                 sep: str = "", *, enough: int | None = None) -> dict[str, int]:
+    """Count attributed units. Eligibility only needs a lower bound for passing subjects."""
+    if gen and sep and (gen.excluded_speakers or gen.line_drops or gen.dialogue_voice):
+        # A whole-unit association can survive even if every relevant turn was
+        # removed. Use the same filtering as synthesis, stopping at the threshold.
+        source = Source(db, gen, Persona(), lambda _: 0, sep, attribution_only=True)
+        return {person: _person(source, person, enough=enough).speech_units or 0
+                for (person,) in db.execute("SELECT person_id FROM persons")}
     shapes = _shapes(db)
     templates = [t for (t,) in db.execute("SELECT DISTINCT template FROM chunks")
                  if shapes.get(t, t) in SPEECH_SHAPES]
@@ -58,16 +62,6 @@ def speech_units(db: sqlite3.Connection, gen: Generator | None = None,
         "SELECT u.person_id, COUNT(*) FROM unit_persons u JOIN chunks c ON c.id = u.chunk_id "
         f"WHERE c.template IN ({marks}) GROUP BY u.person_id", templates):
         counts[person] = counts.get(person, 0) + count
-    # Only the few affected people need a full attribution pass. Keep the
-    # fast count for everyone else and never count a rejected label twice.
-    if gen and gen.excluded_speakers and sep:
-        scenes = tuple(gen.excluded_speakers)
-        affected = db.execute(
-            "SELECT DISTINCT u.person_id FROM unit_persons u JOIN chunks c ON c.id=u.chunk_id "
-            f"WHERE c.span_of IN ({','.join('?' * len(scenes))})", scenes)
-        source = Source(db, gen, Persona(), lambda _: 0, sep, attribution_only=True)
-        for (person,) in affected:
-            counts[person] = source.read(person).speech_units or 0
     return counts
 
 
@@ -89,6 +83,8 @@ class _Rules:
         self.kinds = [(src, re.compile(rx), dst) for src, rx, dst in gen.title_kinds]
         self.drops = [re.compile(rx) for rx in gen.line_drops]
         self.host_drops = [*self.drops, *map(re.compile, gen.host_line_drops)]
+        self.dialogue_voice = re.compile(gen.dialogue_voice) if gen.dialogue_voice else None
+        self.groups = [(re.compile(rx), label) for rx, label in gen.evidence.scene_groups] if gen.evidence else []
         self.background = gen.evidence
         self.skip_titles = tuple(map(re.compile, gen.evidence.skip_titles)) if gen.evidence else ()
         self.skip_lines = tuple(map(re.compile, gen.evidence.skip_lines)) if gen.evidence else ()
@@ -206,7 +202,8 @@ class _Speech:
             self.candidates.append(Example(form, kind, quote, self.source.count(quote), uid))
             self.scenes.append(scene)
 
-    def dialogue(self, uid: str, scene: str, text: str, names: set[str], span: str | None) -> None:
+    def dialogue(self, uid: str, scene: str, text: str, names: set[str], span: str | None,
+                 header: str = "") -> None:
         if span and (excluded := self.source.gen.excluded_speakers.get(span)):
             overlap = names.intersection(excluded)
             if overlap:
@@ -214,9 +211,15 @@ class _Speech:
                 if present:
                     self.omitted[uid] = sorted(present)
                 names = names.difference(overlap)
+        rules = self.source.rules
+        drops = rules.drops if self.examples else rules.host_drops
+        group = next((label for rx, label in rules.groups if rx.search(header)), "")
         for speaker, words, before in _speaker_lines(text, names, self.source.sep):
-            if not self.examples and any(rx.fullmatch(words) for rx in self.source.rules.host_drops):
+            if any(rx.fullmatch(words) for rx in drops):
                 continue
+            if before and any(rx.fullmatch(before) or rx.fullmatch(before.partition(self.source.sep)[2].strip())
+                              for rx in drops):
+                before = ""
             self.attributed.add(uid)
             form = speaker if speaker in self.rank else self.primary
             key = (form, words)
@@ -224,8 +227,9 @@ class _Speech:
                 continue
             self.seen.add(key)
             tokens = self.source.count(before + words)
-            self.story.append(Line(form, scene, words, tokens, before, uid))
-            self.add_example(uid, form, "story", scene, words)
+            line = Line(form, scene, words, tokens, before, uid, group)
+            self.story.append(line)
+            self.add_example(uid, form, "story", line.occasion, words)
 
     def references(self, subject: str) -> list[Example]:
         gen, params = self.source.gen, self.source.params
@@ -277,7 +281,7 @@ def for_person(db: sqlite3.Connection, person_id: str, gen: Generator, p: Person
     return _person(Source(db, gen, p, count, sep), person_id)
 
 
-def _person(src: Source, person_id: str) -> Material:
+def _person(src: Source, person_id: str, *, enough: int | None = None) -> Material:
     db, rules, shapes = src.db, src.rules, src.shapes
     row = db.execute("SELECT display, primary_page, forms FROM persons WHERE person_id=?",
                      (person_id,)).fetchone()
@@ -301,21 +305,27 @@ def _person(src: Source, person_id: str) -> Material:
         speech.attributed.add(quote.unit)
     signed = speech.attributed.copy()
     spoken = {i.unit for i in items if i.kind == "voice"}
+    order = " ORDER BY c.ord" if enough is None else ""
     units = db.execute(
-        "SELECT c.id, c.template, c.page, c.title, c.text, c.span_of FROM unit_persons u "
-        "JOIN chunks c ON c.id = u.chunk_id WHERE u.person_id=? ORDER BY c.ord", (person_id,))
-    for uid, template, page, title, text, span_of in units:
+        "SELECT c.id, c.template, c.page, c.title, c.text, c.span_of, c.header FROM unit_persons u "
+        "JOIN chunks c ON c.id = u.chunk_id WHERE u.person_id=?" + order, (person_id,))
+    for uid, template, page, title, text, span_of, header in units:
+        if enough is not None and len(spoken) >= enough:
+            break
         shape = shapes.get(template, template)
         if shape == "dialogue":
             speakers = names
             if local := src.scoped.get(span_of):
                 speakers = (names - local.keys()) | {k for k, owner in local.items() if owner == person_id}
-            speech.dialogue(uid, title or page, text, speakers, span_of)
+            speech.dialogue(uid, title or page, text, speakers, span_of, header or "")
             if uid in speech.attributed:
                 spoken.add(uid)
             continue
         kind = rules.kind(_kind(shape, span_of), title)
         if kind is None or uid in signed:
+            continue
+        if kind == "voice" and rules.dialogue_voice and rules.dialogue_voice.search(text):
+            # The source is still searchable, but is not a single speaker's line.
             continue
         body = rules.background_text(kind, title or "", rules.body(text))
         if not body:
@@ -328,7 +338,7 @@ def _person(src: Source, person_id: str) -> Material:
             spoken.add(uid)
             speech.add_example(uid, form, "voice", title or "", body)
     mat = Material(person_id, display, forms, attributed=speech.attributed, omitted=speech.omitted,
-                   speech_units=len(spoken))
+                   speech_units=len(spoken), members=tuple(src.groups.get(person_id, ())))
     for quote in src.signed.get(person_id, ()):
         start, end = quote.span
         mat.signed.setdefault(quote.unit, []).append(f"{start}:{end}")

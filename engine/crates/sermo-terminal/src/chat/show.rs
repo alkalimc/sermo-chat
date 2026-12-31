@@ -108,9 +108,16 @@ impl Names {
 
     /// Read the user's name again, after it was changed.
     pub async fn refresh_user(&self, engine: &Engine) -> ApiResult<()> {
-        let name = engine.settings().await?.user_name;
-        *self.user.write().unwrap_or_else(|e| e.into_inner()) =
-            name.unwrap_or_else(|| self.word("user.you", "you"));
+        let settings = engine.settings().await?;
+        let name = settings
+            .user_name
+            .or_else(|| {
+                let words = self.wording.read().unwrap_or_else(|e| e.into_inner());
+                api::vocabulary::player_label(&words, settings.player_identity.as_deref())
+                    .map(str::to_owned)
+            })
+            .unwrap_or_else(|| self.word("user.you", "you"));
+        *self.user.write().unwrap_or_else(|e| e.into_inner()) = name;
         Ok(())
     }
 

@@ -99,7 +99,7 @@ class Contacts:
                         (line.unit, target)).fetchone():
                     continue
                 peer = target
-            scene = line.scene if isinstance(line, Line) else line.title
+            scene = line.occasion if isinstance(line, Line) else line.title
             byline = ""
             if members and isinstance(line, Line):
                 # An ensemble entry is not one voice. A quotation is useful

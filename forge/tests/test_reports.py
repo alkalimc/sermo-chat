@@ -134,7 +134,11 @@ def test_player_profile_drafts_review_and_projection_are_offline(built, pack, mo
     assert "draft" in json.loads(json.loads(runner.invoke(cli.app, args).output)["user"])
     assert json.loads(runner.invoke(cli.app, [*args, "--check"]).output) == {
         "user.summary.sky": row["zh-cn"], "i18n.en.user.summary.sky": row["en"]}
-    for bad in ({"sources": ["unknown"]}, {"zh-cn": "领航员是你在这里的代号。"}, {"en": "X" * 201}, {"en": ""}):
+    long = dict(row, en="X" * 240)
+    path.write_text(json.dumps({**result, "sentences": [long]}))
+    assert runner.invoke(cli.app, [*args, "--check"]).exit_code == 0
+    for bad in ({"sources": ["unknown"]}, {"zh-cn": "领航员是你在这里的代号。"}, {"en": "X" * 321},
+                {"zh-cn": "甲" * 141}, {"zh-cn": "领航员负责引航。船员负责划桨。"}, {"en": ""}):
         path.write_text(json.dumps({**result, "sentences": [dict(row, **bad)]}))
         assert runner.invoke(cli.app, [*args, "--check"]).exit_code == 1
     assert built.folio.read_bytes() == original

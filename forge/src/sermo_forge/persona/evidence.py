@@ -51,6 +51,11 @@ class Line:
     #: dialogue says little about how someone speaks until you see what it replies to.
     before: str = ""
     unit: str = ""
+    group: str = ""
+
+    @property
+    def occasion(self) -> str:
+        return self.group or self.scene or self.unit
 
 
 @dataclass(frozen=True)
@@ -90,6 +95,7 @@ class Material:
 
     #: JSON pointers to past exchanges. Never sent to the synthesis model.
     relations: str = ""
+    members: tuple[str, ...] = ()
 
     @property
     def empty(self) -> bool:
@@ -108,7 +114,7 @@ class Material:
     def speech_contexts(self) -> int:
         """Several turns in the same scene provide only one occasion."""
         voices = {i.unit or i.title or i.text for i in self.items if i.kind == "voice"}
-        scenes = {s.scene or s.unit for s in self.story}
+        scenes = {s.occasion for s in self.story}
         return len(voices) + len(scenes)
 
     @property
@@ -150,7 +156,7 @@ class Material:
             for s in self.story:
                 if s.scene != scene:
                     scene = s.scene
-                    body.append(f"### {scene}")
+                    body.append(f"### {s.group} / {scene}" if s.group else f"### {scene}")
                 if s.before:
                     body.append(f"  {s.before}")
                 body.append(f"[{s.form_page}] {s.text}")

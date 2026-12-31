@@ -1561,6 +1561,45 @@ mod tests {
     }
 
     #[test]
+    fn named_profiles_share_a_default_but_preserve_a_custom_bio_and_nickname() {
+        let words = BTreeMap::from([
+            ("user.default".into(), "sea".into()),
+            ("user.you".into(), "Pilot".into()),
+            ("user.label.sea".into(), "Marin".into()),
+            ("user.summary.sea".into(), "Marin sails.".into()),
+            ("user.label.sky".into(), "Rae".into()),
+            ("user.summary.sky".into(), "Rae flies.".into()),
+            ("i18n.en.user.summary.sea".into(), "x".repeat(280)),
+        ]);
+        let w = Wording::new(&words);
+        for (id, label, summary) in [
+            (None, "Marin", "Marin sails."),
+            (Some("old"), "Marin", "Marin sails."),
+            (Some("sky"), "Rae", "Rae flies."),
+        ] {
+            let n = Names::for_player("<U>", None, &w, id.map(str::to_owned));
+            assert_eq!(n.user(), label);
+            assert_eq!(w.biography(&n), Some(summary));
+        }
+        let n = Names::for_player("<U>", Some("Kit"), &w, Some("sky".into()));
+        assert_eq!(n.user(), "Kit");
+        assert_eq!(w.biography(&n), Some("Rae flies."));
+        let custom = n.with_about(Some("My story."));
+        assert_eq!(w.biography(&custom), Some("My story."));
+        assert_eq!(custom.player(), Some("sky"));
+        let restored = Names::for_player("<U>", None, &w, custom.player().map(str::to_owned))
+            .with_about(custom.about());
+        assert_eq!(restored.user(), "Rae");
+        assert!(w.uses_default_role(&restored));
+        assert_eq!(w.biography(&restored), Some("My story."));
+        let ui = api::vocabulary::interface(&words, api::views::InterfaceLanguage::English);
+        assert_eq!(
+            api::vocabulary::player_summary(&ui, None).unwrap().len(),
+            280
+        );
+    }
+
+    #[test]
     fn host_meta_only_in_its_own_block() {
         let corpus = BTreeMap::from([
             ("host.manner".into(), "BRIEF".into()),

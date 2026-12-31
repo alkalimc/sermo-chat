@@ -30,7 +30,8 @@ impl Wording {
     /// A nickname alone preserves the pack's role. A new name and
     /// biography together can describe a different identity.
     pub(crate) fn uses_default_role(&self, names: &Names) -> bool {
-        names.about().is_none() || self.term("user.you") == Some(names.user())
+        names.about().is_none()
+            || api::vocabulary::player_label(&self.entries, names.player()) == Some(names.user())
     }
 
     // Existing packs can include the former title anywhere in their

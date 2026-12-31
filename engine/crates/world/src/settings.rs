@@ -88,7 +88,8 @@ impl Preferences {
             if let AvatarChange::Replace(image) = avatar {
                 set_user_avatar(db, image)?;
             }
-            Ok(renamed || rebio || (switched && user_bio(db)?.is_none()))
+            // A different identity can change the name even with the same custom bio.
+            Ok(renamed || rebio || switched)
         })
     }
 }
@@ -362,6 +363,13 @@ mod tests {
         assert!(set_user_bio(&w, Some("  likes tea ")).unwrap());
         assert_eq!(user_bio(&w).unwrap().as_deref(), Some("likes tea"));
         assert!(!set_user_bio(&w, Some("likes tea")).unwrap());
+        let mut profile = Preferences::read(&w).unwrap();
+        for id in ["sea", "sky"] {
+            profile.player_identity = Some(id.into());
+            assert!(profile.save(&w).unwrap());
+            assert!(!profile.save(&w).unwrap());
+            assert_eq!(user_bio(&w).unwrap().as_deref(), Some("likes tea"));
+        }
         assert!(!valid_bio("... 空  白 。"));
         assert!(valid_bio("见习医师"));
         assert!(set_user_bio(&w, Some("短")).is_err());

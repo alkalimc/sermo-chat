@@ -593,13 +593,13 @@ impl Agent {
     pub(crate) fn names_now(&self, conn: &world::Connection) -> Result<Names> {
         let name = world::settings::user_name(conn)?;
         let bio = world::settings::user_bio(conn)?;
-        Ok(Names::new(
+        Ok(Names::for_player(
             &self.corpus.placeholder,
             name.as_deref(),
             &self.corpus.wording,
+            world::settings::player_identity(conn)?,
         )
-        .with_about(bio.as_deref())
-        .with_player(world::settings::player_identity(conn)?))
+        .with_about(bio.as_deref()))
     }
 
     /// Open the next segment of a channel. A rollover passes the old segment's summary

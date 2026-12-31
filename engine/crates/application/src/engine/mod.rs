@@ -39,7 +39,7 @@ use world::clock::Now;
 
 use crate::clock::{Clock, LocalClock};
 use crate::corpus::{self, Corpus};
-use crate::display::{self, Namer};
+use crate::display::Namer;
 use crate::home::{Home, Start};
 use crate::lock::SaveLock;
 use crate::params::Params;
@@ -400,11 +400,14 @@ impl Engine {
 
     /// How the user is named in corpus text right now.
     pub(crate) fn namer(&self) -> ApiResult<Namer> {
-        let name = world::settings::user_name(&self.w()).map_err(world_err)?;
+        let conn = self.w();
+        let name = world::settings::user_name(&conn).map_err(world_err)?;
+        let player = world::settings::player_identity(&conn).map_err(world_err)?;
         let (placeholder, you) = match &self.corpus {
             Some(c) => (
                 c.conversation.user_placeholder.clone(),
-                c.conversation.wording.get(display::USER_YOU).cloned(),
+                api::vocabulary::player_label(&c.conversation.wording, player.as_deref())
+                    .map(str::to_owned),
             ),
             None => (String::new(), None),
         };
@@ -594,9 +597,14 @@ impl ActiveSave<'_> {
 impl Engine {
     fn settings_impl(&self) -> ApiResult<Settings> {
         let values = world::settings::Preferences::read(&self.w()).map_err(world_err)?;
+        let default = || {
+            self.corpus.as_ref().and_then(|c| {
+                api::vocabulary::player_identity(&c.conversation.wording, None).map(str::to_owned)
+            })
+        };
         Ok(Settings {
             user_name: values.user_name,
-            player_identity: values.player_identity,
+            player_identity: values.player_identity.or_else(default),
             birthday: values.birthday.map(|d| MonthDay {
                 month: d.month,
                 day: d.day,
@@ -642,14 +650,14 @@ impl ActiveSave<'_> {
         s: Settings,
         avatar: world::settings::AvatarChange<'_>,
     ) -> ApiResult<()> {
+        let previous = world::settings::player_identity(&self.w()).map_err(world_err)?;
         let renamed = profile_preferences(s)?
             .save_profile(
                 &self.w(),
                 avatar,
-                self.corpus
-                    .as_ref()
-                    .and_then(|c| c.conversation.wording.get(display::USER_YOU))
-                    .map(String::as_str),
+                self.corpus.as_ref().and_then(|c| {
+                    api::vocabulary::player_label(&c.conversation.wording, previous.as_deref())
+                }),
             )
             .map_err(world_err)?;
         if renamed {

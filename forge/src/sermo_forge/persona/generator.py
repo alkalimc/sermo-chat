@@ -22,11 +22,12 @@ from dataclasses import asdict, dataclass, field, replace
 from typing import Any
 
 from ..pack import Pack, pack_component
+from .budgets import writing
 from .params import Persona
 
 #: Bump when the framework changes how prompts are assembled, which material is selected,
 #: or how outputs are read: none of that is in the pack text the digest also covers.
-CODE_VERSION = "4"
+CODE_VERSION = "5"
 
 #: Stored roster fields, including the optionally code-derived identity.
 PERSON_FIELDS = ("system_prompt", "tone_rules", "capability_line")
@@ -77,6 +78,7 @@ class InlineQuotes:
 
     fragments: int
     characters: int
+    slots: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -107,6 +109,8 @@ class PersonEvidence:
     background: tuple[str, ...] = ("dossier", "quote", "char_ref", "lore")
     skip_titles: tuple[str, ...] = ()
     skip_lines: tuple[str, ...] = ()
+    # Branches can have different unit IDs while sharing a single occasion.
+    scene_groups: tuple[tuple[str, str], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -154,10 +158,12 @@ class Generator:
     #: folio tells a dossier section from an archive quote only by title, and some units
     #: (an item description, a menu caption) are about something other than the person.
     title_kinds: tuple[tuple[str, str, str], ...] = ()
-    #: Regular expressions matched in full against each line of a non-dialogue unit;
+    #: Regular expressions matched in full against body lines and dialogue turns;
     #: matching lines are left out of the material (a stat row on an identity card, a
     #: provenance note). What the model never sees it cannot repeat.
     line_drops: tuple[str, ...] = ()
+    #: Recordings containing a dialogue without reliable individual attribution.
+    dialogue_voice: str = ""
     #: The prompt line about addressing the user, filled into `{user_rule}` when the corpus
     #: declares a user-name placeholder (`{user_placeholder}` is replaced by it). Material
     #: and output keep the placeholder verbatim; only runtime assembly substitutes it.
@@ -171,6 +177,8 @@ class Generator:
     corrections: Mapping[str, Correction] = field(default_factory=dict)
     #: Private synthesis input for the product's two-layer assistant contract.
     assistant_brief: str = ""
+    # Empty for legacy generators without character budgets.
+    language: str = ""
     #: Permanent voice text must not assign a recipient to future conversations.
     listener_patterns: tuple[str, ...] = ()
     #: Names for the player that disqualify a quote as a reusable voice sample.
@@ -219,6 +227,9 @@ class Generator:
             return self.evidence.written_label
         return self.labels.get(kind) or DEFAULT_LABELS.get(kind, kind)
 
+    def character_limits(self, host: bool) -> dict[str, int]:
+        return writing(self.language).voice(host) if self.language else {}
+
     def fields(self, host: bool) -> tuple[str, ...]:
         if host and self.assistant_brief:
             return HOST_FIELDS
@@ -263,13 +274,13 @@ class Generator:
         if any(reviews):
             prompts += reviews
         drops = self.line_drops + (self.host_line_drops if assistant and managed else ())
-        spec = (CODE_VERSION, prompts, self.schema(assistant or not managed), dict(self.labels),
-                self.title_kinds, drops, placeholder, model, reasoning or "",
+        spec = (CODE_VERSION, prompts, self.character_limits(assistant), self.schema(assistant or not managed), dict(self.labels),
+                self.title_kinds, drops, dict(self.excluded_speakers), placeholder, model, reasoning or "",
                 limits, params.material_tokens, params.story_tokens)
         if not managed and self.host_line_drops:
             spec += (self.host_line_drops,)
-        if self.evidence and not (assistant and managed):
-            spec += (asdict(self.evidence),)
+        if not (assistant and managed):
+            spec += (self.dialogue_voice, asdict(self.evidence) if self.evidence else None)
         data = json.dumps(spec, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
         return f"{self.label}-{hashlib.sha256(data.encode()).hexdigest()[:12]}"
 
